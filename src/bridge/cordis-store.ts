@@ -6,15 +6,16 @@
  */
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { writeFile } from 'node:fs/promises'
+import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Entry } from '@deepseek-ai/cordis-plugin-loader'
 import { installModelSelection, type Agent, type AgentHandle, type AssistantStreamFrame, type ModelSelection } from '@deepseek-ai/dsh-agent'
 import type { AgentDefaultModelConfig } from '@deepseek-ai/dsh-agent-default-model'
+import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { JobRegistry } from '@deepseek-ai/dsh-jobs'
-import { createUserMessage, type ContentBlock, type LlmRuntime, type ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { JobId, type JobRegistry } from '@deepseek-ai/dsh-jobs'
+import { createUserMessage, type ContentBlock, type LlmRuntime, type ReasoningEffortId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { MessageFeedbackService } from '@deepseek-ai/dsh-message-feedback'
 import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import {
@@ -23,36 +24,39 @@ import {
   type SessionLogExportReady,
 } from '@deepseek-ai/dsh-session-log-export'
 import type { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
+import type SkillRegistry from '@deepseek-ai/dsh-skill'
 import type { ToolDefinition, ToolResult } from '@deepseek-ai/dsh-tools'
 import type { ApprovalOutcome, ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import { UserQuestionError, type AskUserQuestionAnswer, type AskUserQuestionRequest } from '@deepseek-ai/dsh-user-questions'
-import { createStore, reconcile } from 'solid-js/store'
+import { createStore, reconcile, unwrap } from 'solid-js/store'
 import type {
   ActiveDialogKind, CollaborationMode, CordisTuiBridge, DshTuiPluginConfig, FileMentionSuggestion,
   ImagePreviewEntry, InlineErrorScope, L1InlineDrawerItem, ModalRouteTarget, ModelOptionItem, NormalizedToolCard,
   PendingApprovalItem, PendingPlanReviewItem, PendingUserQuestionItem, PluginConfigFormEntry,
-  PluginMarketRow, PromptDeliveryMode, SessionSummaryItem, TerminalAdaptationState, ThemeModeName,
-  ThemeName, TranscriptImageItem, TranscriptItem, TransientToastItem, TuiStartupOptions,
+  PluginMarketRow, PromptDeliveryMode, SessionSummaryItem, SkillCatalogRow, TerminalAdaptationState, ThemeModeName,
+  ThemeName, TodoRowView, TranscriptImageItem, TranscriptItem, TransientToastItem, TuiStartupOptions,
   TuiStoreState, UiLocale, WorkflowRunRow, WorkspaceChangedFileRow, WorkspaceFileDiffView,
 } from '../types.ts'
 import {
   computeTokenTotal, detectLspAvailability, detectTerminalAdaptation, errorMessageText,
   extractContentBlocksText, extractFileBlocks, extractImageBlocks, extractReasoningText,
   firstHeadingOf, hasGuiDisplay, inspectLivePluginConfigs, isPlainRecord, normalizeToolCallView,
-  normalizeToolResultView, safeCtxGet, safeTry, thawForStore, tryParseRawArgs,
+  normalizeToolResultView, resolvePlainTuiConfig, safeCtxGet, safeTry, thawForStore, tryParseRawArgs,
 } from './adaptive-schema.ts'
 import {
-  applyCollaborationModeToHost, archiveSessionAction, buildLiveDefaultAgentOptions, buildMergedCommands,
-  collectFleetSnapshot, collectModelCatalogResult, collectPermissionPresetOptions, collectRecentSessions,
-  computeContextMeterView, createEmptyFleetSnapshot, cycleModelReasoningEffort, discoverAgentPresets,
-  forkSessionAction, formatCanonicalSessionMention, importDeepseekChatArchiveAction, inspectModelCapabilities,
-  installPluginBundleAction, interruptSubagentAction, killBackgroundJobAction, loadWorkspaceFileDiffAction,
-  manageScheduleTaskAction, normalizeSlashCommandName, OFF_HIDDEN_PROVIDERS, parsePresentedDeliverableFiles,
-  pauseResumeGoalAction, pinSessionAction, queryWorkspaceFileMentions, removePluginBundleAction,
-  renameSessionAction, resolveEffectiveCollaborationMode, restartMcpServerAction, savePluginConfigFieldOnHost,
-  searchPluginMarketAction, searchSessionsAction, selectAgentPresetAction, setAgentTeamEnabledAction,
-  setModelReasoningEffort, setPluginBundleEnabledAction, steerSubagentAction, submitMessageFeedbackAction,
-  triggerActionCardAction, type FleetActionOutcome, type ForkedSessionOutcome,
+  applyCollaborationModeToHost, archiveSessionAction, authorizeMcpServerAction, buildLiveDefaultAgentOptions,
+  buildMergedCommands, collectFleetSnapshot, collectModelCatalogResult, collectPermissionPresetOptions,
+  collectRecentSessions, computeContextMeterView, createEmptyFleetSnapshot, cycleModelReasoningEffort,
+  discoverAgentPresets, filterAndRankModels, forkSessionAction, formatCanonicalSessionMention,
+  importDeepseekChatArchiveAction, inspectModelCapabilities, installMarketPluginAction, installPluginBundleAction,
+  interruptSubagentAction, killBackgroundJobAction, loadWorkspaceFileDiffAction, manageScheduleTaskAction,
+  normalizeSlashCommandName, OFF_HIDDEN_PROVIDERS, parsePresentedDeliverableFiles, pauseResumeGoalAction,
+  pinSessionAction, queryWorkspaceFileMentions, removePluginBundleAction, renameSessionAction,
+  resolveEffectiveCollaborationMode, restartMcpServerAction, savePluginConfigFieldOnHost, searchPluginMarketAction,
+  searchSessionsAction, selectAgentPresetAction, setAgentTeamEnabledAction, setModelReasoningEffort,
+  setPluginBundleEnabledAction, setPluginMarketIndexesAction, steerSubagentAction, submitMessageFeedbackAction,
+  triggerActionCardAction, type FleetActionOutcome, type ForkedSessionOutcome, type SubagentSettlementRecord,
 } from './fleet-bridge.ts'
 import {
   createHostServicesController, createInitialAccountSnapshot, extractImageMentionTokens,
@@ -102,7 +106,39 @@ const getInjectedSessionProjections = (ctx: Context): SessionProjectionRegistry 
   safeCtxGet<SessionProjectionRegistry>(ctx, 'sessionProjections') ?? safeTry(() => ctx.sessionProjections, undefined)
 const mintFreshSessionId = (): SessionId => SessionId(`tui-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`)
 const safeResolveTool = (ctx: Context, agent: Agent, name: string): ToolDefinition | undefined => safeTry(() => ctx.tools.get(name, agent), undefined)
-const safeListToolNames = (ctx: Context, agent: Agent): string[] => safeTry(() => ctx.tools.getAll(agent).map(def => def.name), [])
+function listRegisteredToolNames(ctx: Context, agent: Agent): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const pushName = (raw: unknown): void => {
+    if (typeof raw === 'string' && raw.trim().length > 0 && !seen.has(raw)) {
+      seen.add(raw)
+      out.push(raw)
+    }
+  }
+  for (const def of safeTry(() => ctx.tools?.getAll?.(agent) ?? [], [])) pushName(def?.name)
+  const decls = safeTry(
+    () => (ctx.tools as unknown as { declarations?: (a: Agent) => ReadonlyArray<{ name?: string }> })?.declarations?.(agent) ?? [],
+    [],
+  )
+  for (const d of decls) pushName(d?.name)
+  return out
+}
+const safeListToolNames = listRegisteredToolNames
+
+function resolveCanonicalClientTimeZone(): string {
+  try {
+    const raw = Intl.DateTimeFormat().resolvedOptions().timeZone
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      const canonical = new Intl.DateTimeFormat('en-US', { timeZone: raw.trim() }).resolvedOptions().timeZone
+      if (canonical === 'UTC' || /^[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+$/u.test(canonical)) {
+        return canonical
+      }
+    }
+  } catch {
+    // Fall back to canonical UTC when runtime Intl timeZone cannot be resolved.
+  }
+  return 'UTC'
+}
 const safeReadLastTurn = (ctx: Context, session: Session): number =>
   safeTry(() => (typeof ctx.agents.turnBoundaryOf === 'function' ? ctx.agents.turnBoundaryOf(session).lastTurn : 0), 0)
 const safeReadOpenTurn = (ctx: Context, session: Session | undefined): boolean =>
@@ -196,7 +232,8 @@ function readWorkflowIdentity(info: unknown): { readonly runId: string; readonly
 
 /** Create and initialize the reactive Cordis-to-OpenTUI controller and store. */
 export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOptions): Promise<CordisTuiBridge> {
-  const { ctx, startup, config } = options
+  const { ctx, startup } = options
+  const config = resolvePlainTuiConfig(options.config)
   const maxTranscriptItems = typeof config?.maxTranscriptItems === 'number' && Number.isFinite(config.maxTranscriptItems) && config.maxTranscriptItems > 0
     ? Math.max(20, Math.floor(config.maxTranscriptItems)) : DEFAULT_MAX_TRANSCRIPT_ITEMS
   const [initialLsp, projectionsSvc] = [detectLspAvailability(ctx), getInjectedSessionProjections(ctx)]
@@ -213,7 +250,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     pendingApprovals: [], pendingQuestions: [], pluginConfigs: [], recentSessions: [], availableModels: [],
     lspAvailable: initialLsp.available, lspLabel: initialLsp.label, activeDialog: 'none',
     activeModalSubview: undefined, activeModalItemId: undefined, activeModalRoute: null, leaderPending: false,
-    showReasoning: false, sidebarPinnedOpen: true, themeName: startup.themeName ?? config?.themeName ?? 'opencode',
+    showReasoning: typeof config?.showReasoning === 'boolean' ? config.showReasoning : false,
+    sidebarPinnedOpen: true, themeName: startup.themeName ?? config?.themeName ?? 'opencode',
     themeMode: startup.theme ?? config?.theme ?? 'dark', statusMessage: '', locale: initialLocale,
     sessionTitle: initialLocale === 'zh-CN' ? '新会话' : 'New session', collaborationMode: initialCollabMode,
     reasoningEffort: null, supportedEfforts: [], permissionPreset: 'workspace-write', activePreset: 'default',
@@ -229,6 +267,9 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     modelBadge: null,
     permissionPresetOptions: thawForStore(collectPermissionPresetOptions(ctx, initialLocale)),
     isHeadlessDisplay: initialHeadlessDisplay,
+    modelPickerQuery: '',
+    presetLocked: false,
+    inspectingSubagentId: null,
   })
 
   let [disposed, lastAppliedSeq, hasOpenSessionTurn] = [false, -1, false]
@@ -251,7 +292,17 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
   const pluginEntryRefsById = new Map<string, Entry>()
   const workflowRunsById = new Map<string, WorkflowRunRow>()
   const workflowDedupByRunId = new Map<string, WorkflowDedupState>()
+  const ownedWorkflowRunIds = new Set<string>()
+  const pendingWorkflowRunIds = new Set<string>()
+  const foreignWorkflowRunIds = new Set<string>()
+  const subagentSettlementById = new Map<string, SubagentSettlementRecord>()
+  const lastSessionTodosBySessionId = new Map<string, readonly TodoRowView[]>()
+  const explicitEmptyTodoSessions = new Set<string>()
+  const seenSkillNotices = new Set<string>()
+  const seenCompactionIds = new Set<string>()
+  const quitHandlers = new Set<() => void>()
   const feedbackByMessageId = new Map<string, 'up' | 'down'>()
+  let inspectedChildLastSeq = -1
   let l1QueueOrder: L1InlineDrawerItem[] = []
 
   const getOrCreateWorkflowDedup = (runId: string): WorkflowDedupState => {
@@ -366,9 +417,15 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
   }
 
   const canAcceptGlobalWorkflowEvent = (runId: string, info: unknown): boolean => {
-    if (workflowRunsById.has(runId)) return true
+    if (foreignWorkflowRunIds.has(runId)) return false
+    if (ownedWorkflowRunIds.has(runId) || pendingWorkflowRunIds.has(runId) || workflowRunsById.has(runId)) return true
     if (isPlainRecord(info) && typeof info.sessionId === 'string' && activeHandle !== undefined) {
-      return info.sessionId === activeHandle.agent.session.id
+      if (info.sessionId !== activeHandle.agent.session.id) {
+        foreignWorkflowRunIds.add(runId)
+        return false
+      }
+      ownedWorkflowRunIds.add(runId)
+      return true
     }
     const activeSessionRunning = (
       state.agentStatus === 'running'
@@ -376,8 +433,11 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       || activeHandle?.agent.status === 'running'
       || safeReadOpenTurn(ctx, activeHandle?.agent.session)
     )
-    if (activeSessionRunning) return true
-    return !hasOtherRunningBackgroundAgent()
+    if (activeSessionRunning || !hasOtherRunningBackgroundAgent()) {
+      pendingWorkflowRunIds.add(runId)
+      return true
+    }
+    return false
   }
 
   const setInlineError = (scope: InlineErrorScope, message: string): void => {
@@ -427,10 +487,118 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       ...(visibleEffort !== undefined ? { reasoningEffort: visibleEffort } : {}),
     }
   }
+  const refreshRegisteredToolNames = (targetAgent?: Agent): void => {
+    if (disposed) return
+    const ag = targetAgent ?? activeHandle?.agent
+    if (ag === undefined) return
+    setState('registeredToolNames', thawForStore(listRegisteredToolNames(ctx, ag)))
+  }
+
+  const ensureOfficeToolsUnlockedIfReferenced = (
+    agent: Agent,
+    promptText?: string,
+    preReadEvents?: readonly SessionEvent[],
+  ): void => {
+    const currentTools = listRegisteredToolNames(ctx, agent)
+    if (currentTools.includes('document_render')) {
+      setState('registeredToolNames', thawForStore(currentTools))
+      return
+    }
+    let referenced = typeof promptText === 'string' && /(^|\s)\/office(?=\s|$)/iu.test(promptText)
+    if (!referenced) {
+      const events = preReadEvents ?? safeTry(
+        () => (typeof (agent.session as unknown as { events?: () => readonly SessionEvent[] }).events === 'function'
+          ? (agent.session as unknown as { events: () => readonly SessionEvent[] }).events()
+          : []),
+        [],
+      )
+      for (const ev of events) {
+        if (ev === undefined) continue
+        if (ev.type === 'user/message') {
+          const src = ev.data?.source as unknown as { readonly kind?: string; readonly name?: string } | undefined
+          if (src?.kind === 'skill-invocation' && src.name === 'office') {
+            referenced = true
+            break
+          }
+          if (src?.kind === 'user' && /(^|\s)\/office(?=\s|$)/iu.test(extractContentBlocksText(ev.data.content))) {
+            referenced = true
+            break
+          }
+        } else if (ev.type === 'tool/result') {
+          const txt = extractContentBlocksText(ev.data?.message?.content ?? [])
+          if (txt.includes('<skill_content name="office">')) {
+            referenced = true
+            break
+          }
+        }
+      }
+    }
+    if (!referenced) return
+    safeTry(
+      () => ctx.emit?.('tools/result' as never, { agent, name: 'skill', arguments: { name: 'office' } } as never, { isError: false } as never),
+      undefined,
+    )
+    refreshRegisteredToolNames(agent)
+  }
+
+  const correlateWorkflowRowsWithJobs = (
+    rows: readonly WorkflowRunRow[],
+    jobs: ReadonlyArray<{ readonly jobId: string; readonly kind: string; readonly label: string }>,
+  ): WorkflowRunRow[] => {
+    const activeSid = activeHandle?.agent.session.id
+    return rows
+      .filter(row => !foreignWorkflowRunIds.has(row.runId))
+      .map((row) => {
+        const matchedJob = row.jobId !== undefined
+          ? undefined
+          : jobs.find(j => j.kind === 'workflow' && j.label === row.name)
+        return {
+          ...row,
+          ...(row.sessionId === undefined && activeSid !== undefined && ownedWorkflowRunIds.has(row.runId) ? { sessionId: activeSid } : {}),
+          ...(row.jobId === undefined && matchedJob !== undefined ? { jobId: matchedJob.jobId } : {}),
+        }
+      })
+  }
+
   const syncWorkflowRowsToFleet = (): void => {
     if (disposed || state.fleet === undefined) return
-    setState('fleet', thawForStore({ ...state.fleet, workflows: [...workflowRunsById.values()] }))
+    const correlated = correlateWorkflowRowsWithJobs([...workflowRunsById.values()], state.fleet.jobs)
+    setState('fleet', thawForStore({ ...state.fleet, workflows: correlated }))
   }
+
+  const pruneOffloadedFromImagePreview = (offloadedIds?: ReadonlySet<string>, offloadedPaths?: ReadonlySet<string>): void => {
+    if (disposed || state.imagePreview === null || state.imagePreview === undefined) return
+    const offIds = new Set<string>(offloadedIds ?? [])
+    const offPaths = new Set<string>(offloadedPaths ?? [])
+    for (const item of state.transcript) {
+      if (!item) continue
+      const imgs = (item.kind === 'user' || item.kind === 'assistant')
+        ? item.images
+        : (item.kind === 'tool' ? item.card.images : undefined)
+      if (imgs === undefined) continue
+      for (const img of imgs) {
+        if (img.offloaded === true) {
+          offIds.add(img.id)
+          if (img.hostPath !== undefined) offPaths.add(img.hostPath)
+        }
+      }
+    }
+    if (offIds.size === 0 && offPaths.size === 0) return
+    const remaining = state.imagePreview.items.filter(
+      entry => !offIds.has(entry.id) && !(entry.hostPath !== undefined && offPaths.has(entry.hostPath)),
+    )
+    if (remaining.length === state.imagePreview.items.length) return
+    if (remaining.length === 0) {
+      setState('imagePreview', null)
+      if (state.activeDialog === 'image-preview') {
+        applyModalDialogState?.('none')
+      }
+      return
+    }
+    const nextIdx = Math.max(0, Math.min(remaining.length - 1, state.imagePreview.index))
+    setState('imagePreview', thawForStore({ items: remaining, index: nextIdx }))
+  }
+
   const syncDerivedSessionViews = (
     agent: Agent,
     projections: Record<string, unknown>,
@@ -451,6 +619,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     )
     let fallbackTokens = 0
     for (const item of state.transcript) {
+      if (!item) continue
       if (item.kind === 'assistant' && typeof item.tokenTotal === 'number' && item.tokenTotal > fallbackTokens) fallbackTokens = item.tokenTotal
     }
     const activeSel = agent.model.current()
@@ -463,13 +632,16 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       route.provider.length > 0 && route.model.length > 0 ? route : undefined,
     )
     const presetOptions = collectPermissionPresetOptions(ctx, effectiveLocale)
+    const presetLocked = projections.agentPresetSelectable === false
     setState({
       sessionTitle: titleText,
       permissionPreset: effectivePreset,
       permissionPresetOptions: thawForStore(presetOptions),
       collaborationMode: collabMode,
       contextMeter: thawForStore(meter),
+      presetLocked,
     })
+    pruneOffloadedFromImagePreview()
   }
   const syncModelCapabilities = async (provider: string, model: string, agent?: Agent): Promise<void> => {
     if (disposed) return
@@ -515,13 +687,62 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
   const refreshFleet = async (): Promise<void> => {
     if (disposed) return
     const agent = activeHandle?.agent
-    const [snapshot, presetsInfo] = await Promise.all([
-      collectFleetSnapshot(ctx, agent, state.projections, state.cwd || startup.cwd, state.locale ?? 'zh-CN', [...workflowRunsById.values()]),
+    const locale = state.locale ?? 'zh-CN'
+    const latestProjections = agent !== undefined && projectionsSvc !== undefined
+      ? safeReadProjections(projectionsSvc, agent.session)
+      : state.projections
+    const [rawSnapshot, presetsInfo] = await Promise.all([
+      collectFleetSnapshot(
+        ctx,
+        agent,
+        latestProjections,
+        state.cwd || startup.cwd,
+        locale,
+        [...workflowRunsById.values()],
+        subagentSettlementById,
+      ),
       discoverAgentPresets(ctx, agent),
     ])
     if (disposed) return
-    setState({ fleet: thawForStore(snapshot), activePreset: presetsInfo.activePreset, availablePresets: thawForStore([...presetsInfo.availablePresets]) })
-    if (agent !== undefined) syncDerivedSessionViews(agent, state.projections)
+
+    for (const sub of rawSnapshot.subagents) {
+      if (sub.model !== undefined || sub.elapsedMs !== undefined) {
+        const prev = subagentSettlementById.get(sub.sessionId)
+        subagentSettlementById.set(sub.sessionId, {
+          ...(prev ?? {}),
+          ...(sub.model !== undefined ? { model: sub.model } : {}),
+          ...(sub.elapsedMs !== undefined ? { elapsedMs: sub.elapsedMs } : {}),
+        })
+      }
+    }
+
+    const currentSid = agent?.session.id ?? state.sessionId
+    let effectiveTodos = rawSnapshot.todos
+    if (rawSnapshot.todos.length > 0) {
+      if (currentSid.length > 0) {
+        lastSessionTodosBySessionId.set(currentSid, rawSnapshot.todos)
+        explicitEmptyTodoSessions.delete(currentSid)
+      }
+    } else if (currentSid.length > 0 && !explicitEmptyTodoSessions.has(currentSid) && lastSessionTodosBySessionId.has(currentSid)) {
+      effectiveTodos = lastSessionTodosBySessionId.get(currentSid)!
+    }
+
+    const correlatedWorkflows = correlateWorkflowRowsWithJobs(rawSnapshot.workflows ?? [], rawSnapshot.jobs)
+    const snapshot = {
+      ...rawSnapshot,
+      todos: effectiveTodos,
+      workflows: correlatedWorkflows,
+    }
+    if (agent !== undefined && projectionsSvc !== undefined) {
+      setState('projections', reconcile(latestProjections))
+    }
+    setState({
+      fleet: thawForStore(snapshot),
+      activePreset: presetsInfo.activePreset,
+      availablePresets: thawForStore([...presetsInfo.availablePresets]),
+      ...(agent !== undefined ? { commands: buildMergedCommands(ctx, agent, locale, snapshot.skills) } : {}),
+    })
+    if (agent !== undefined) syncDerivedSessionViews(agent, latestProjections)
   }
 
   const initialCallbackPort = startup.port ?? config?.callbackPort
@@ -574,13 +795,21 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     const liveOpts = buildLiveDefaultAgentOptions(ctx)
     return liveOpts !== undefined ? { agentOptions: liveOpts } : {}
   }
-  const createSessionAgent = (sessionId: SessionId, cwd: string, agentPreset?: string): Promise<AgentHandle> =>
-    ctx.agents.create({
+  const createSessionAgent = (sessionId: SessionId, cwd: string, agentPreset?: string): Promise<AgentHandle> => {
+    const presetsSvc = safeCtxGet<AgentPresetRegistry>(ctx, 'agentPresets')
+    const targetPreset = agentPreset ?? presetsSvc?.defaultId
+    return ctx.agents.create({
       sessionId,
       meta: { cwd, ...(agentPreset !== undefined ? { agentPreset } : {}) },
       ...defaultModelAgentOpts(),
-      setup(agentCtx) { installModelSelection(agentCtx) },
+      async setup(agentCtx) {
+        installModelSelection(agentCtx)
+        if (presetsSvc !== undefined && typeof presetsSvc.mount === 'function' && targetPreset !== undefined && targetPreset.length > 0) {
+          await presetsSvc.mount(agentCtx, targetPreset)
+        }
+      },
     })
+  }
   const resumeSessionAgent = (resumeId: string): Promise<AgentHandle> =>
     ctx.agents.resume({ resumeSessionId: SessionId(resumeId), ...defaultModelAgentOpts(), setup(agentCtx) { installModelSelection(agentCtx) } })
 
@@ -681,9 +910,114 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     safeTry(() => ctx.provide('sessionController', activationShim), undefined)
   }
 
+  const prepareTranscriptItemForStore = (item: TranscriptItem): TranscriptItem => {
+    const raw = unwrap(item)
+    return raw !== item ? raw : thawForStore(item)
+  }
+
+  const appendOrReplaceTranscriptItem = (
+    matchPredicate: (item: TranscriptItem) => boolean,
+    nextItem: TranscriptItem,
+  ): void => {
+    const currentLen = state.transcript.length
+    let foundIdx = -1
+    for (let i = currentLen - 1; i >= 0; i -= 1) {
+      const candidate = state.transcript[i]
+      if (candidate !== undefined && matchPredicate(candidate)) {
+        foundIdx = i
+        break
+      }
+    }
+    if (foundIdx !== -1) {
+      const prepared = thawForStore(nextItem)
+      if (state.transcript[foundIdx]!.id === prepared.id) {
+        setState('transcript', foundIdx, reconcile(prepared, { key: 'id', merge: true }))
+      } else {
+        setState('transcript', foundIdx, prepared)
+      }
+      return
+    }
+    if (currentLen < maxTranscriptItems) {
+      setState('transcript', currentLen, thawForStore(nextItem))
+      return
+    }
+    const trimmed = [
+      ...state.transcript.slice(currentLen - maxTranscriptItems + 1).map(prepareTranscriptItemForStore),
+      thawForStore(nextItem),
+    ]
+    setState('transcript', reconcile(trimmed, { key: 'id', merge: true }))
+  }
+
   const mutateTranscript = (updater: (current: TranscriptItem[]) => TranscriptItem[]): void => {
-    const updated = updater(thawForStore([...state.transcript]))
-    setState('transcript', thawForStore(updated.length <= maxTranscriptItems ? updated : updated.slice(updated.length - maxTranscriptItems)))
+    const rawLen = state.transcript.length
+    const currentSnapshot = state.transcript.filter((it): it is TranscriptItem => it !== undefined)
+    const updated = updater(currentSnapshot).filter((it): it is TranscriptItem => it !== undefined)
+    const bounded =
+      updated.length <= maxTranscriptItems
+        ? updated
+        : updated.slice(updated.length - maxTranscriptItems)
+
+    if (
+      rawLen === currentSnapshot.length &&
+      bounded.length === currentSnapshot.length &&
+      bounded.every((item, idx) => item === currentSnapshot[idx])
+    ) {
+      return
+    }
+
+    // P0 Fix: SolidJS reconcile leaves trailing undefined holes when shrinking an array.
+    // Replace the array directly with unwrapped store objects (preserving surviving proxy references) whenever shrinking!
+    if (bounded.length < rawLen || bounded.length < currentSnapshot.length) {
+      setState('transcript', bounded.map(prepareTranscriptItemForStore))
+      return
+    }
+
+    if (
+      bounded.length === currentSnapshot.length + 1 &&
+      bounded.slice(0, currentSnapshot.length).every((item, idx) => item === currentSnapshot[idx])
+    ) {
+      setState(
+        'transcript',
+        currentSnapshot.length,
+        prepareTranscriptItemForStore(bounded[currentSnapshot.length]!),
+      )
+      return
+    }
+
+    if (bounded.length === currentSnapshot.length) {
+      let diffCount = 0
+      let diffIdx = -1
+      for (let i = 0; i < bounded.length; i += 1) {
+        if (bounded[i] !== currentSnapshot[i]) {
+          diffCount += 1
+          diffIdx = i
+          if (diffCount > 1) break
+        }
+      }
+      if (
+        diffCount === 1 &&
+        diffIdx >= 0 &&
+        bounded[diffIdx]!.id === currentSnapshot[diffIdx]!.id
+      ) {
+        setState(
+          'transcript',
+          diffIdx,
+          reconcile(prepareTranscriptItemForStore(bounded[diffIdx]!), {
+            key: 'id',
+            merge: true,
+          }),
+        )
+        return
+      }
+    }
+
+    setState(
+      'transcript',
+      reconcile(bounded.map(prepareTranscriptItemForStore), {
+        key: 'id',
+        merge: true,
+      }),
+    )
   }
   const pushSystemNotice = (level: 'info' | 'warning' | 'error', text: string, timestamp = Date.now()): void => {
     const sanitized = hostServices.redactText(text.trim())
@@ -805,10 +1139,29 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     for (const item of [...questionMap.values()]) item.rejectCancel()
   }
   const upsertToolCardItem = (items: TranscriptItem[], nextCard: NormalizedToolCard): TranscriptItem[] => {
-    const idx = items.findIndex(item => item.kind === 'tool' && item.callId === nextCard.callId)
+    let idx = -1
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const candidate = items[i]!
+      if (candidate.kind === 'tool' && candidate.callId === nextCard.callId) {
+        idx = i
+        break
+      }
+    }
     const entry: TranscriptItem = { kind: 'tool', id: `tool-${nextCard.callId}`, callId: nextCard.callId, card: nextCard }
     if (idx === -1) return [...items, entry]
     const copy = [...items]; copy[idx] = entry; return copy
+  }
+  const upsertToolCardInStore = (nextCard: NormalizedToolCard): void => {
+    const entry: TranscriptItem = {
+      kind: 'tool',
+      id: `tool-${nextCard.callId}`,
+      callId: nextCard.callId,
+      card: nextCard,
+    }
+    appendOrReplaceTranscriptItem(
+      (item) => item.kind === 'tool' && item.callId === nextCard.callId,
+      entry,
+    )
   }
   const buildPendingToolCard = (
     agent: Agent, callId: string, toolName: string, turn: number, step: number, status: 'streaming-args' | 'running', rawArguments: string,
@@ -833,10 +1186,11 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         hasOpenSessionTurn = false
         const boundaryTurn = safeReadLastTurn(ctx, agent.session)
         if (boundaryTurn > 0) setState('activeTurn', boundaryTurn)
-        if (event.data.reason.kind === 'error') {
-          recordTurnErrorNotice(event.data.reason.error.message, event.time)
-        } else if (event.data.reason.kind === 'aborted') {
-          mutateTranscript(items => items.map(it => (it.kind === 'assistant' && it.streaming ? { ...it, streaming: false, interrupted: true } : it)))
+        if (event.data?.reason?.kind === 'error') {
+          const errText = event.data.reason.error?.message ?? 'Turn ended with error'
+          recordTurnErrorNotice(errText, event.time)
+        } else if (event.data?.reason?.kind === 'aborted') {
+          mutateTranscript(items => items.map(it => (it && it.kind === 'assistant' && it.streaming ? { ...it, streaming: false, interrupted: true } : it)))
         }
         break
       }
@@ -883,7 +1237,39 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
             ]
           })
           hydrateItemAttachmentsAsync(agent.session.id, targetId, projectedContent, mergedImages)
-        } else if ('form' in msg.source && msg.source.form === 'notice') pushSystemNotice('info', msg.source.summary, event.time)
+        } else {
+          const dynSource = msg.source as unknown as Record<string, unknown>
+          if (dynSource.kind === 'skill-invocation' && typeof dynSource.name === 'string' && dynSource.name.trim().length > 0) {
+            const skillName = dynSource.name.trim()
+            const dedupKey = `${String(state.activeTurn)}:${skillName}`
+            if (!seenSkillNotices.has(dedupKey)) {
+              seenSkillNotices.add(dedupKey)
+              const notice = state.locale === 'en-US' ? `Loaded skill /${skillName}` : `已加载技能 /${skillName}`
+              pushSystemNotice('info', notice, event.time)
+            }
+            if (skillName === 'office') refreshRegisteredToolNames(agent)
+          } else if (dynSource.kind === 'goal') {
+            const roundVal = dynSource.round
+            const roundStr = typeof roundVal === 'number' || typeof roundVal === 'string' ? String(roundVal).trim() : ''
+            const divider = state.locale === 'en-US'
+              ? (roundStr.length > 0 ? `Goal Round ${roundStr}` : 'Goal Round')
+              : (roundStr.length > 0 ? `目标自动推进 · 第 ${roundStr} 轮` : '目标自动推进')
+            pushSystemNotice('info', divider, event.time)
+          } else if (dynSource.kind === 'compact-checkpoint') {
+            const compKey = typeof dynSource.compactionId === 'string' && dynSource.compactionId.length > 0
+              ? dynSource.compactionId
+              : `seq:${String(event.seq)}`
+            if (!seenCompactionIds.has(compKey)) {
+              seenCompactionIds.add(compKey)
+              const banner = state.locale === 'en-US'
+                ? 'Conversation compacted (Compaction Checkpoint)'
+                : '会话历史已压缩（Compaction Checkpoint）'
+              pushSystemNotice('info', banner, event.time)
+            }
+          } else if ('form' in msg.source && msg.source.form === 'notice') {
+            pushSystemNotice('info', msg.source.summary, event.time)
+          }
+        }
         break
       }
       case 'assistant/message': {
@@ -937,7 +1323,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       }
       case 'tool/call': {
         const { turn, step, callId, name, arguments: rawArgs } = event.data
-        mutateTranscript(items => upsertToolCardItem(items, buildPendingToolCard(agent, callId, name, turn, step, 'running', rawArgs)))
+        upsertToolCardInStore(buildPendingToolCard(agent, callId, name, turn, step, 'running', rawArgs))
         break
       }
       case 'tool/result': {
@@ -946,13 +1332,17 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         const [callId, isError] = [message.toolCallId, Boolean(message.isError)]
         const toolResult: ToolResult = { content: [...projectedContent], isError, ...(meta !== undefined ? { meta } : {}) }
         const images = extractImageBlocks(projectedContent).map(img => (img.offloaded === true ? toOffloadedTranscriptImage(img) : img))
+        let completedToolName = 'tool'
+        let completedFallbackText = ''
         mutateTranscript((items) => {
-          const existing = items.find((it): it is Extract<TranscriptItem, { kind: 'tool' }> => it.kind === 'tool' && it.callId === callId)
+          const existing = items.find((it): it is Extract<TranscriptItem, { kind: 'tool' }> => Boolean(it) && it.kind === 'tool' && it.callId === callId)
           const [toolName, rawArguments] = [existing?.card.toolName ?? 'tool', existing?.card.rawArguments ?? '']
+          completedToolName = toolName
           const parsedArguments = existing?.card.parsedArguments ?? tryParseRawArgs(rawArguments)
           const toolDef = safeResolveTool(ctx, agent, toolName)
           const callView = existing?.card.callView ?? normalizeToolCallView(toolDef, toolName, parsedArguments, rawArguments)
           const { view: resultView, fallbackText } = normalizeToolResultView(toolDef, parsedArguments, toolResult)
+          completedFallbackText = fallbackText
           const errorReason = isError ? (errMeta?.reason ?? (fallbackText.length > 0 ? fallbackText : (errMeta?.code ?? 'Tool execution failed'))) : undefined
           return upsertToolCardItem(items, {
             callId, toolName, turn: existing?.card.turn ?? turn, step: existing?.card.step ?? step,
@@ -963,6 +1353,21 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
             ...(images.length > 0 ? { images } : {}),
           })
         })
+        if (!isError && completedToolName === 'skill') {
+          refreshRegisteredToolNames(agent)
+        }
+        if (!isError && completedToolName === 'workflow') {
+          const jobMatch = /started in the background as job ([^.\s]+)/iu.exec(completedFallbackText)
+          const matchedJobId = jobMatch?.[1]
+          if (matchedJobId !== undefined) {
+            for (const [rId, wfRow] of workflowRunsById) {
+              if (wfRow.jobId === undefined && wfRow.status === 'running') {
+                workflowRunsById.set(rId, { ...wfRow, jobId: matchedJobId })
+              }
+            }
+            if (isLiveEvent) syncWorkflowRowsToFleet()
+          }
+        }
         hydrateToolImagesAsync(agent.session.id, callId, projectedContent, images)
         break
       }
@@ -981,7 +1386,85 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
             ? dyn.data.message
             : (isPlainRecord(dyn.data.error) && typeof dyn.data.error.message === 'string' ? dyn.data.error.message : '')
           if (errMsg.length > 0) recordTurnErrorNotice(errMsg, dyn.time)
+        } else if ((dyn.type === 'compaction/summary' || dyn.type === 'compaction/checkpoint') && isPlainRecord(dyn.data)) {
+          const compKey = typeof dyn.data.compactionId === 'string' && dyn.data.compactionId.length > 0
+            ? dyn.data.compactionId
+            : `seq:${String(dyn.seq)}`
+          if (!seenCompactionIds.has(compKey)) {
+            seenCompactionIds.add(compKey)
+            const banner = state.locale === 'en-US'
+              ? 'Conversation compacted (Compaction Checkpoint)'
+              : '会话历史已压缩（Compaction Checkpoint）'
+            pushSystemNotice('info', banner, dyn.time)
+          }
+        } else if (dyn.type === 'tool/ptc-dispatch-start' && isPlainRecord(dyn.data) && typeof dyn.data.subCallId === 'string' && typeof dyn.data.name === 'string') {
+          const dynData = dyn.data
+          const subCallId = dynData.subCallId as string
+          const subToolName = dynData.name as string
+          const rawArgs = typeof dynData.arguments === 'string'
+            ? dynData.arguments
+            : (safeTry(() => JSON.stringify(dynData.arguments), '') ?? '')
+          const parsedArguments = typeof dynData.arguments === 'string'
+            ? tryParseRawArgs(dynData.arguments)
+            : dynData.arguments
+          const toolDef = safeResolveTool(ctx, agent, subToolName)
+          const callView = normalizeToolCallView(toolDef, subToolName, parsedArguments, rawArgs)
+          upsertToolCardInStore({
+            callId: subCallId,
+            toolName: subToolName,
+            turn: state.activeTurn,
+            step: state.activeStep,
+            status: 'running',
+            rawArguments: rawArgs,
+            ...(parsedArguments !== undefined ? { parsedArguments } : {}),
+            callView,
+            fallbackText: '',
+          })
+        } else if (dyn.type === 'tool/ptc-dispatch' && isPlainRecord(dyn.data) && typeof dyn.data.subCallId === 'string' && typeof dyn.data.name === 'string') {
+          const dynData = dyn.data
+          const subCallId = dynData.subCallId as string
+          const subToolName = dynData.name as string
+          const isError = Boolean(dynData.isError)
+          const rawArgs = typeof dynData.arguments === 'string'
+            ? dynData.arguments
+            : (safeTry(() => JSON.stringify(dynData.arguments), '') ?? '')
+          const parsedArguments = typeof dynData.arguments === 'string'
+            ? tryParseRawArgs(dynData.arguments)
+            : dynData.arguments
+          const rawContent = Array.isArray(dyn.data.content) ? (dyn.data.content as ContentBlock[]) : []
+          const projectedContent = deriveProjectedContent(agent, event, rawContent)
+          const meta = dyn.data.meta as ToolResult['meta']
+          const toolResult: ToolResult = { content: [...projectedContent], isError, ...(meta !== undefined ? { meta } : {}) }
+          const images = extractImageBlocks(projectedContent).map(img => (img.offloaded === true ? toOffloadedTranscriptImage(img) : img))
+          const errMeta = isPlainRecord(dyn.data.error) ? dyn.data.error : undefined
+          mutateTranscript((items) => {
+            const existing = items.find((it): it is Extract<TranscriptItem, { kind: 'tool' }> => Boolean(it) && it.kind === 'tool' && it.callId === subCallId)
+            const toolDef = safeResolveTool(ctx, agent, subToolName)
+            const callView = existing?.card.callView ?? normalizeToolCallView(toolDef, subToolName, parsedArguments, rawArgs)
+            const { view: resultView, fallbackText } = normalizeToolResultView(toolDef, parsedArguments, toolResult)
+            const errReason = isError
+              ? (typeof errMeta?.reason === 'string' ? errMeta.reason : (fallbackText.length > 0 ? fallbackText : (typeof errMeta?.code === 'string' ? errMeta.code : 'PTC tool call failed')))
+              : undefined
+            return upsertToolCardItem(items, {
+              callId: subCallId,
+              toolName: subToolName,
+              turn: existing?.card.turn ?? state.activeTurn,
+              step: existing?.card.step ?? state.activeStep,
+              resultSeq: dyn.seq,
+              status: isError ? 'error' : 'completed',
+              rawArguments: rawArgs,
+              ...(parsedArguments !== undefined ? { parsedArguments } : {}),
+              callView,
+              resultView,
+              fallbackText,
+              ...(errReason !== undefined ? { errorReason: errReason } : {}),
+              ...(images.length > 0 ? { images } : {}),
+            })
+          })
+          hydrateToolImagesAsync(agent.session.id, subCallId, projectedContent, images)
         } else if (dyn.type === 'image/offload' && isPlainRecord(dyn.data) && Array.isArray(dyn.data.targets)) {
+          const offloadedIds = new Set<string>()
+          const offloadedPaths = new Set<string>()
           for (const rawTarget of dyn.data.targets) {
             if (!isPlainRecord(rawTarget) || typeof rawTarget.seq !== 'number' || !Array.isArray(rawTarget.imageIndexes)) continue
             const seq = rawTarget.seq
@@ -990,11 +1473,14 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
             )
             if (indexSet.size === 0) continue
             mutateTranscript(items => items.map((item) => {
+              if (!item) return item
               if ((item.kind === 'user' || item.kind === 'assistant') && item.seq === seq && item.images !== undefined) {
                 let changed = false
                 const nextImages = item.images.map((img, idx) => {
                   if (!indexSet.has(idx)) return img
                   changed = true
+                  offloadedIds.add(img.id)
+                  if (img.hostPath !== undefined) offloadedPaths.add(img.hostPath)
                   return toOffloadedTranscriptImage(img)
                 })
                 return changed ? { ...item, images: nextImages } : item
@@ -1004,6 +1490,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
                 const nextImages = item.card.images.map((img, idx) => {
                   if (!indexSet.has(idx)) return img
                   changed = true
+                  offloadedIds.add(img.id)
+                  if (img.hostPath !== undefined) offloadedPaths.add(img.hostPath)
                   return toOffloadedTranscriptImage(img)
                 })
                 return changed ? { ...item, card: { ...item.card, images: nextImages } } : item
@@ -1011,6 +1499,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
               return item
             }))
           }
+          pruneOffloadedFromImagePreview(offloadedIds, offloadedPaths)
         } else if (dyn.type === 'deliverables/presented' && isPlainRecord(dyn.data)) {
           const turn = typeof dyn.data.turn === 'number' ? dyn.data.turn : state.activeTurn
           const callId = typeof dyn.data.callId === 'string' ? dyn.data.callId : `call-${String(dyn.seq)}`
@@ -1026,6 +1515,9 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
           void refreshFleet()
         } else if ((dyn.type === 'tool-workflow/run-start' || dyn.type === 'tool-workflow/run-started') && isPlainRecord(dyn.data) && typeof dyn.data.runId === 'string') {
           const runId = dyn.data.runId
+          foreignWorkflowRunIds.delete(runId)
+          ownedWorkflowRunIds.add(runId)
+          pendingWorkflowRunIds.delete(runId)
           const existing = workflowRunsById.get(runId)
           getOrCreateWorkflowDedup(runId)
           workflowRunsById.set(runId, {
@@ -1037,6 +1529,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
             logs: existing?.logs ?? [],
             activeAgents: existing?.activeAgents ?? 0,
             totalAgents: existing?.totalAgents ?? 0,
+            sessionId: agent.session.id,
+            ...(existing?.jobId !== undefined ? { jobId: existing.jobId } : {}),
           })
           if (isLiveEvent) syncWorkflowRowsToFleet()
         } else if ((dyn.type === 'tool-workflow/agent-start' || dyn.type === 'tool-workflow/agent-started') && isPlainRecord(dyn.data) && typeof dyn.data.runId === 'string') {
@@ -1057,9 +1551,32 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
           }
         } else if (dyn.type === 'workspace-root/change' && isPlainRecord(dyn.data) && typeof dyn.data.cwd === 'string') {
           setState('cwd', dyn.data.cwd)
+        } else if (dyn.type === 'todo/write') {
+          if (isPlainRecord(dyn.data) && Array.isArray(dyn.data.todos)) {
+            const mappedTodos: TodoRowView[] = []
+            for (const [idx, item] of dyn.data.todos.entries()) {
+              if (!isPlainRecord(item) || typeof item.content !== 'string') continue
+              const status = item.status === 'pending' || item.status === 'in_progress' || item.status === 'completed' || item.status === 'cancelled'
+                ? item.status : 'pending'
+              const priority = item.priority === 'high' || item.priority === 'medium' || item.priority === 'low' ? item.priority : undefined
+              mappedTodos.push({
+                id: typeof item.id === 'string' && item.id.length > 0 ? item.id : `todo-${String(idx + 1)}`,
+                content: item.content,
+                status,
+                ...(priority !== undefined ? { priority } : {}),
+              })
+            }
+            if (mappedTodos.length === 0) {
+              explicitEmptyTodoSessions.add(agent.session.id)
+              lastSessionTodosBySessionId.delete(agent.session.id)
+            } else {
+              explicitEmptyTodoSessions.delete(agent.session.id)
+              lastSessionTodosBySessionId.set(agent.session.id, mappedTodos)
+            }
+          }
+          if (isLiveEvent) void refreshFleet()
         } else if (
-          dyn.type === 'todo/write'
-          || dyn.type === 'sandbox/mode'
+          dyn.type === 'sandbox/mode'
           || dyn.type === 'team/mode'
           || dyn.type === 'team/task'
           || dyn.type === 'action-cards/decision'
@@ -1096,14 +1613,14 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         const existingCall = acc.toolCallsByIndex.get(chunk.index)
         const [nextName, nextRaw] = [chunk.name ?? existingCall?.name ?? 'tool', (existingCall?.rawArgs ?? '') + chunk.argumentsDelta]
         acc.toolCallsByIndex.set(chunk.index, { callId: chunk.id, name: nextName, rawArgs: nextRaw })
-        mutateTranscript(items => upsertToolCardItem(items, buildPendingToolCard(agent, chunk.id, nextName, acc.turn, acc.step, 'streaming-args', nextRaw)))
+        upsertToolCardInStore(buildPendingToolCard(agent, chunk.id, nextName, acc.turn, acc.step, 'streaming-args', nextRaw))
         return
       } else if (chunk.type === 'block-end') {
         if (chunk.block.type === 'text' && acc.text.length === 0) acc.text = chunk.block.text
         else if (chunk.block.type === 'reasoning' && acc.reasoning.length === 0) acc.reasoning = chunk.block.text
         else if (chunk.block.type === 'tool-call') {
           const card = buildPendingToolCard(agent, chunk.block.id, chunk.block.name, acc.turn, acc.step, 'streaming-args', chunk.block.arguments)
-          mutateTranscript(items => upsertToolCardItem(items, card))
+          upsertToolCardInStore(card)
           return
         }
       }
@@ -1113,11 +1630,10 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         turn: acc.turn, step: acc.step, text: acc.text, reasoning: acc.reasoning, streaming: true,
         ...(acc.tokenTotal !== undefined ? { tokenTotal: acc.tokenTotal } : {}),
       }
-      mutateTranscript((items) => {
-        const idx = items.findIndex(it => it.kind === 'assistant' && it.attemptId === targetAttemptId)
-        if (idx === -1) return [...items, updatedItem]
-        const copy = [...items]; copy[idx] = updatedItem; return copy
-      })
+      appendOrReplaceTranscriptItem(
+        (it) => it.kind === 'assistant' && it.attemptId === targetAttemptId,
+        updatedItem,
+      )
       return
     }
     if (frame.type === 'end') {
@@ -1202,17 +1718,23 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     activeStreams.clear()
   }
   const bindHandle = async (handle: AgentHandle): Promise<void> => {
-    activeHandle = handle; lastAppliedSeq = -1; hasOpenSessionTurn = false; lastTurnErrorNotice = null
-    activeStreams.clear(); submittedModes.clear(); workflowRunsById.clear(); workflowDedupByRunId.clear(); feedbackByMessageId.clear()
+    activeHandle = handle; lastAppliedSeq = -1; inspectedChildLastSeq = -1; hasOpenSessionTurn = false; lastTurnErrorNotice = null
+    activeStreams.clear(); submittedModes.clear(); workflowRunsById.clear(); workflowDedupByRunId.clear()
+    ownedWorkflowRunIds.clear(); pendingWorkflowRunIds.clear(); foreignWorkflowRunIds.clear()
+    seenSkillNotices.clear(); seenCompactionIds.clear(); feedbackByMessageId.clear()
     hostServices.clearStagedAttachments()
     const agent = handle.agent
+    const sessionEvents = await agent.session.readEvents()
+    ensureOfficeToolsUnlockedIfReferenced(agent, undefined, sessionEvents)
     setState({
       sessionId: agent.session.id, cwd: agent.session.header.cwd ?? startup.cwd, agentStatus: agent.status,
       activeTurn: 0, activeStep: 0, transcript: [], selectedDiff: null,
       attachedImages: [], attachedFiles: [], imagePreview: null, scrollTargetTurn: null,
-      commands: buildMergedCommands(ctx, agent, state.locale ?? 'zh-CN'), registeredToolNames: safeListToolNames(ctx, agent),
+      inspectingSubagentId: null,
+      commands: buildMergedCommands(ctx, agent, state.locale ?? 'zh-CN', state.fleet?.skills ?? []),
+      registeredToolNames: safeListToolNames(ctx, agent),
     })
-    for (const ev of await agent.session.readEvents()) {
+    for (const ev of sessionEvents) {
       if (ev.seq > lastAppliedSeq) { lastAppliedSeq = ev.seq; applySessionEvent(agent, ev, false) }
     }
     syncWorkflowRowsToFleet()
@@ -1224,6 +1746,15 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     setState('projections', reconcile(initialProj)); syncDerivedSessionViews(agent, initialProj)
     if (typeof ctx.on === 'function') {
       perAgentDisposers.push(ctx.on('session/event', (session, ev) => {
+        if (state.inspectingSubagentId !== null) {
+          if (session.id === state.inspectingSubagentId && ev.seq > inspectedChildLastSeq) {
+            inspectedChildLastSeq = ev.seq
+            const childAgent = safeTry(() => ctx.agents?.get?.(session.id), undefined)
+              ?? ({ ...agent, session } as unknown as Agent)
+            applySessionEvent(childAgent, ev, false)
+          }
+          return
+        }
         if (session.id !== agent.session.id || ev.seq <= lastAppliedSeq) return
         lastAppliedSeq = ev.seq; applySessionEvent(agent, ev, true)
         const nextProj = safeReadProjections(projectionsSvc, agent.session)
@@ -1238,7 +1769,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       ) => () => void
       perAgentDisposers.push(
         agent.ctx.on('agent/status', ({ status }) => { setState('agentStatus', status); if (status === 'idle') void refreshFleet() }),
-        agent.ctx.on('agent/assistant-stream', ({ frame }) => handleStreamFrame(agent, frame)),
+        agent.ctx.on('agent/assistant-stream', ({ frame }) => { if (state.inspectingSubagentId === null) handleStreamFrame(agent, frame) }),
         agent.ctx.on('agent/error', ({ error }) => {
           recordTurnErrorNotice(errorMessageText(error))
         }),
@@ -1285,19 +1816,21 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     return next
   }
   const replaceActiveHandle = async (acquireNext: () => Promise<AgentHandle>, statusText: string): Promise<void> => {
+    // P0 Fix: Acquire the next AgentHandle FIRST so if acquireNext() throws, the active handle remains live and unbroken!
+    const nextHandle = await acquireNext()
     const previousHandle = activeHandle
     cancelAllPendingPrompts()
     activeCommandController?.abort(); activeCommandController = undefined
     if (hostServices.isShellCommandRunning()) await hostServices.interruptShellCommand()
     teardownPerAgentListeners()
-    if (previousHandle !== undefined) {
+    if (previousHandle !== undefined && previousHandle !== nextHandle) {
       await hostServices.closeIdleTerminalsForAgent(previousHandle.agent, 'switching session')
       if (typeof ctx.sessions?.flush === 'function') {
         await ctx.sessions.flush(previousHandle.agent.session).catch(() => false)
       }
       await previousHandle.dispose()
     }
-    await bindHandle(await acquireNext())
+    await bindHandle(nextHandle)
     await Promise.all([refreshSessions(), refreshAvailableModels(), refreshFleet()])
     setState('statusMessage', statusText)
   }
@@ -1311,6 +1844,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       entries.push(entry)
     }
     for (const item of state.transcript) {
+      if (!item) continue
       if ((item.kind === 'user' || item.kind === 'assistant') && item.images !== undefined) {
         for (const img of item.images) {
           if (img.offloaded === true) continue
@@ -1414,6 +1948,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       activeModalSubview: nextSubview,
       activeModalItemId: nextItemId,
       activeModalRoute: nextRoute,
+      ...(dialog === 'none' ? { modelPickerQuery: '' } : {}),
     })
     if (dialog === 'settings' || dialog === 'plugins') { void refreshPluginConfigs(); void refreshFleet() }
     else if (dialog === 'sessions') { void refreshSessions(); void refreshFleet() }
@@ -1456,6 +1991,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     if (mode === 'followup' || mode === 'steer') lastNonPlanMode = mode
     applyCollaborationModeToHost(ctx, activeHandle?.agent, mode)
     setState('collaborationMode', mode)
+    refreshRegisteredToolNames()
   }
   const togglePlanMode = async (): Promise<void> => setCollaborationMode(state.collaborationMode === 'plan' ? lastNonPlanMode : 'plan')
   const cycleReasoningEffort = async (): Promise<void> => {
@@ -1548,8 +2084,43 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         if (outcome.agent !== undefined) return outcome.agent
         return next()
       }),
-      ctx.on('commands/change', () => { if (!disposed && activeHandle !== undefined) setState('commands', buildMergedCommands(ctx, activeHandle.agent, state.locale ?? 'zh-CN')) }),
-      ctx.on('tools/change', () => { if (!disposed && activeHandle !== undefined) setState('registeredToolNames', safeListToolNames(ctx, activeHandle.agent)) }),
+      ctx.on('session/event', (session, ev) => {
+        if (disposed || activeHandle === undefined) return
+        const dyn = ev as unknown as { readonly type: string; readonly data?: unknown }
+        if ((dyn.type === 'tool-workflow/run-start' || dyn.type === 'tool-workflow/run-started') && isPlainRecord(dyn.data) && typeof dyn.data.runId === 'string') {
+          const runId = dyn.data.runId
+          if (session.id !== activeHandle.agent.session.id) {
+            foreignWorkflowRunIds.add(runId)
+            ownedWorkflowRunIds.delete(runId)
+            pendingWorkflowRunIds.delete(runId)
+            workflowDedupByRunId.delete(runId)
+            if (workflowRunsById.delete(runId)) syncWorkflowRowsToFleet()
+          } else {
+            foreignWorkflowRunIds.delete(runId)
+            ownedWorkflowRunIds.add(runId)
+            pendingWorkflowRunIds.delete(runId)
+          }
+        }
+      }),
+      ctx.on('commands/change', () => {
+        if (!disposed && activeHandle !== undefined) {
+          setState('commands', buildMergedCommands(ctx, activeHandle.agent, state.locale ?? 'zh-CN', state.fleet?.skills ?? []))
+        }
+      }),
+      ctx.on('tools/change', () => { if (!disposed && activeHandle !== undefined) refreshRegisteredToolNames(activeHandle.agent) }),
+      onDynamicEvent('tools/result', (exec) => {
+        if (!disposed && activeHandle !== undefined && isPlainRecord(exec) && exec.name === 'skill' && exec.agent === activeHandle.agent) {
+          refreshRegisteredToolNames(activeHandle.agent)
+        }
+      }),
+      onDynamicEvent('agent-preset/selected', (sessionId, agentPreset) => {
+        if (!disposed && activeHandle !== undefined && sessionId === activeHandle.agent.session.id && typeof agentPreset === 'string') {
+          setState('activePreset', agentPreset)
+          refreshRegisteredToolNames(activeHandle.agent)
+          setState('commands', buildMergedCommands(ctx, activeHandle.agent, state.locale ?? 'zh-CN', state.fleet?.skills ?? []))
+          void refreshFleet()
+        }
+      }),
       ctx.on('app-boot/config-reload', onConfigReload), ctx.on('loader/config-update', onConfigReload),
       onDynamicEvent('settings/document-updated', () => {
         if (!disposed) {
@@ -1559,7 +2130,36 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       }),
       ctx.on('llm/adapters-updated', onModelsReload), ctx.on('llm/models-updated', onModelsReload),
       ctx.on('mcp-manager/status', onFleetReload), ctx.on('skills/change', onFleetReload), ctx.on('schedule/changed', onFleetReload),
-      ctx.on('goal/activation-changed', onFleetReload), ctx.on('subagent/start', onFleetReload), ctx.on('subagent/end', onFleetReload),
+      ctx.on('goal/activation-changed', onFleetReload),
+      ctx.on('subagent/start', (info) => {
+        if (!disposed && isPlainRecord(info) && typeof info.id === 'string') {
+          const prev = subagentSettlementById.get(info.id)
+          if (prev?.stopReason !== undefined) {
+            const { stopReason: _cleared, ...rest } = prev
+            subagentSettlementById.set(info.id, rest)
+          }
+        }
+        onFleetReload()
+      }),
+      ctx.on('subagent/end', (info) => {
+        if (!disposed && isPlainRecord(info) && typeof info.id === 'string') {
+          const prev = subagentSettlementById.get(info.id)
+          const existingRow = state.fleet?.subagents.find(s => s.sessionId === info.id)
+          const liveChild = safeTry(() => ctx.agents?.get?.(SessionId(info.id as string)), undefined)
+          const liveSel = liveChild?.model?.current?.()
+          const model = liveSel !== undefined && liveSel.provider.length > 0 && liveSel.model.length > 0
+            ? `${liveSel.provider}/${liveSel.model}`
+            : (existingRow?.model ?? prev?.model)
+          const elapsedMs = existingRow?.elapsedMs ?? prev?.elapsedMs
+          const stopReason = typeof info.stopReason === 'string' ? info.stopReason : prev?.stopReason
+          subagentSettlementById.set(info.id, {
+            ...(stopReason !== undefined ? { stopReason } : {}),
+            ...(model !== undefined ? { model } : {}),
+            ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+          })
+        }
+        onFleetReload()
+      }),
       ctx.on('plugin-manager/changed', () => { if (!disposed) { void refreshFleet(); void refreshPluginConfigs() } }),
       onDynamicEvent('plugin-market/changed', onFleetReload),
       ctx.on('permission-presets/catalog-changed', () => {
@@ -1651,7 +2251,9 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       if (!inCatalog) {
         setInlineError(
           'prompt',
-          `模型 ${cleanProvider}/${cleanModel} 不在当前可用模型目录中，请先配置对应凭证或选择已启用模型。`,
+          state.locale === 'en-US'
+            ? `Model ${cleanProvider}/${cleanModel} is not in the active model catalog. Configure credentials first or choose an enabled model.`
+            : `模型 ${cleanProvider}/${cleanModel} 不在当前可用模型目录中，请先配置对应凭证或选择已启用模型。`,
         )
         return
       }
@@ -1698,21 +2300,154 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       supportedEfforts: thawForStore([...caps.efforts]),
       statusMessage: `Model set to ${cleanProvider}/${cleanModel}`,
     })
+    refreshRegisteredToolNames(agent)
     await refreshAvailableModels()
     if (activeHandle !== undefined) syncDerivedSessionViews(activeHandle.agent, state.projections)
   }
 
+  const inspectSubagent = async (childSessionId: string | null): Promise<void> => {
+    if (disposed || activeHandle === undefined) return
+    const rootAgent = activeHandle.agent
+    const cleanChildId = childSessionId?.trim() ?? ''
+    if (cleanChildId.length === 0 || cleanChildId === rootAgent.session.id) {
+      if (state.inspectingSubagentId === null) return
+      inspectedChildLastSeq = -1
+      lastAppliedSeq = -1
+      seenSkillNotices.clear()
+      seenCompactionIds.clear()
+      setState({ inspectingSubagentId: null, transcript: [], selectedDiff: null, scrollTargetTurn: null })
+      const rootEvents = await rootAgent.session.readEvents().catch(() => [])
+      for (const ev of rootEvents) {
+        if (ev.seq > lastAppliedSeq) {
+          lastAppliedSeq = ev.seq
+          applySessionEvent(rootAgent, ev, false)
+        }
+      }
+      hydrateSessionFeedbackAsync(rootAgent.session.id)
+      const nextProj = safeReadProjections(projectionsSvc, rootAgent.session)
+      setState('projections', reconcile(nextProj))
+      syncDerivedSessionViews(rootAgent, nextProj)
+      pushToast(state.locale === 'en-US' ? 'Returned to parent session' : '已返回主会话视图')
+      return
+    }
+
+    const liveChildAgent = safeTry(() => ctx.agents?.get?.(SessionId(cleanChildId)), undefined)
+    const liveChildSess = safeTry(() => ctx.sessions?.get?.(SessionId(cleanChildId)), undefined) ?? liveChildAgent?.session
+    let childEvents: readonly SessionEvent[] | undefined
+    if (liveChildSess !== undefined && typeof liveChildSess.readEvents === 'function') {
+      childEvents = await liveChildSess.readEvents().catch(() => undefined)
+    }
+    if (childEvents === undefined) {
+      const sessionQuery = safeCtxGet<SessionQueryEngine>(ctx, 'sessionQuery')
+      if (sessionQuery !== undefined && typeof sessionQuery.observeSession === 'function') {
+        let observed: Awaited<ReturnType<SessionQueryEngine['observeSession']>> | undefined
+        try {
+          observed = await sessionQuery.observeSession(SessionId(cleanChildId))
+          childEvents = [...observed.events]
+        } catch {
+          childEvents = undefined
+        } finally {
+          if (observed !== undefined) {
+            safeTry(() => (observed as unknown as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.(), undefined)
+          }
+        }
+      }
+    }
+    if (childEvents === undefined) {
+      const persistence = safeCtxGet<{ readEvents?: (id: SessionId) => Promise<readonly SessionEvent[]> }>(ctx, 'sessionPersistence')
+      if (persistence !== undefined && typeof persistence.readEvents === 'function') {
+        childEvents = await persistence.readEvents(SessionId(cleanChildId)).catch(() => undefined)
+      }
+    }
+    if (childEvents === undefined) {
+      setInlineError(
+        'prompt',
+        state.locale === 'en-US'
+          ? `Unable to inspect subagent ${cleanChildId}: session events are unavailable.`
+          : `无法读取子代理 ${cleanChildId} 的会话记录。`,
+      )
+      return
+    }
+
+    clearInlineError('prompt')
+    inspectedChildLastSeq = -1
+    seenSkillNotices.clear()
+    seenCompactionIds.clear()
+    setState({
+      inspectingSubagentId: cleanChildId,
+      transcript: [],
+      selectedDiff: null,
+      scrollTargetTurn: null,
+    })
+    const projectionAgent: Agent = liveChildAgent ?? ({
+      ...rootAgent,
+      session: liveChildSess ?? ({
+        ...rootAgent.session,
+        id: SessionId(cleanChildId),
+        deriveEventMessage: undefined,
+      } as unknown as Session),
+    } as unknown as Agent)
+
+    const savedTurn = state.activeTurn
+    const savedStep = state.activeStep
+    for (const ev of childEvents) {
+      if (ev.seq > inspectedChildLastSeq) {
+        inspectedChildLastSeq = ev.seq
+        applySessionEvent(projectionAgent, ev, false)
+      }
+    }
+    setState({ activeTurn: savedTurn, activeStep: savedStep })
+    pushToast(
+      state.locale === 'en-US'
+        ? `Inspecting subagent ${cleanChildId.slice(0, 12)}`
+        : `正在查看子代理 ${cleanChildId.slice(0, 12)}`,
+    )
+  }
+
   const switchSession = async (targetSessionId: string): Promise<void> => {
     const cleanTarget = targetSessionId.trim()
-    if (!disposed && cleanTarget.length > 0 && cleanTarget !== activeHandle?.agent.session.id) {
-      await runSessionTransition(() => replaceActiveHandle(() => resumeSessionAgent(cleanTarget), `Switched to session ${cleanTarget}`))
+    if (disposed || cleanTarget.length === 0) return
+    if (cleanTarget === activeHandle?.agent.session.id) {
+      if (state.inspectingSubagentId !== null) {
+        await inspectSubagent(null)
+      }
+      return
+    }
+    await runSessionTransition(() => replaceActiveHandle(() => resumeSessionAgent(cleanTarget), `Switched to session ${cleanTarget}`))
+  }
+
+  const createNewSession = async (): Promise<void> => {
+    if (!disposed) await runSessionTransition(async () => {
+      const freshId = mintFreshSessionId()
+      await replaceActiveHandle(() => createSessionAgent(freshId, state.cwd || startup.cwd), `Created session ${freshId}`)
+    })
+  }
+
+  const clearTranscriptView = (): void => {
+    if (disposed) return
+    seenSkillNotices.clear()
+    seenCompactionIds.clear()
+    clearInlineError('prompt')
+    setState({ transcript: [], scrollTargetTurn: null })
+    pushToast(state.locale === 'en-US' ? 'Cleared transcript view' : '已清空当前对话视图')
+  }
+
+  const registerQuitHandler = (handler: () => void): void => {
+    if (typeof handler === 'function') quitHandlers.add(handler)
+  }
+
+  const requestQuit = (): void => {
+    if (disposed) return
+    setState('statusMessage', 'Quitting DSH TUI')
+    for (const handler of [...quitHandlers]) {
+      safeTry(() => handler(), undefined)
     }
   }
 
   const renameSession = async (sessionId: string, title: string): Promise<void> => {
     if (disposed) return
     const targetId = sessionId.trim() || state.sessionId
-    const res = await renameSessionAction(ctx, targetId, title)
+    const res = await renameSessionAction(ctx, targetId, title, state.locale ?? 'zh-CN')
     await applyFleetOutcome('prompt', res, async (acceptedTitle) => {
       if (targetId === activeHandle?.agent.session.id) setState('sessionTitle', acceptedTitle)
       await refreshSessions()
@@ -1723,7 +2458,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     if (disposed) return null
     const targetId = (sessionId?.trim() || activeHandle?.agent.session.id || state.sessionId).trim()
     if (targetId.length === 0) return null
-    const res = await forkSessionAction(ctx, targetId, atSeq)
+    const res = await forkSessionAction(ctx, targetId, atSeq, state.locale ?? 'zh-CN')
     if (!res.ok) {
       setInlineError('prompt', res.error)
       return null
@@ -1746,7 +2481,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     if (disposed) return false
     for (let i = state.transcript.length - 1; i >= 0; i -= 1) {
       const item = state.transcript[i]
-      if (item?.kind === 'assistant' && item.text.trim().length > 0) {
+      if (!item) continue
+      if (item.kind === 'assistant' && item.text.trim().length > 0) {
         return hostServices.copyToClipboard(
           item.text,
           state.locale === 'en-US' ? 'Copied last assistant reply' : '已复制最新助手回复',
@@ -1758,18 +2494,19 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
   }
 
   const setAgentPreset = async (presetName: string): Promise<void> =>
-    applyFleetOutcome('prompt', await selectAgentPresetAction(ctx, activeHandle?.agent, presetName), async (val) => {
+    applyFleetOutcome('prompt', await selectAgentPresetAction(ctx, activeHandle?.agent, presetName, state.locale ?? 'zh-CN'), async (val) => {
       setState('activePreset', val)
       if (activeHandle !== undefined) {
-        setState({ commands: buildMergedCommands(ctx, activeHandle.agent, state.locale ?? 'zh-CN'), registeredToolNames: safeListToolNames(ctx, activeHandle.agent) })
+        refreshRegisteredToolNames(activeHandle.agent)
+        setState('commands', buildMergedCommands(ctx, activeHandle.agent, state.locale ?? 'zh-CN', state.fleet?.skills ?? []))
       }
       await refreshFleet()
     })
 
   const submitMessageFeedback = async (rating: 'up' | 'down', note?: string): Promise<void> =>
-    applyFleetOutcome('prompt', await submitMessageFeedbackAction(ctx, activeHandle?.agent.session, rating, note), (msgId) => {
+    applyFleetOutcome('prompt', await submitMessageFeedbackAction(ctx, activeHandle?.agent.session, rating, note, state.locale ?? 'zh-CN'), (msgId) => {
       feedbackByMessageId.set(msgId, rating)
-      mutateTranscript(items => items.map(it => (it.kind === 'assistant' && it.messageId === msgId ? { ...it, feedbackRating: rating } : it)))
+      mutateTranscript(items => items.map(it => (it && it.kind === 'assistant' && it.messageId === msgId ? { ...it, feedbackRating: rating } : it)))
     })
 
   const exportSessionZipArchive = async (agent: Agent, cmdArgs: string): Promise<void> => {
@@ -1816,20 +2553,139 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         if (next.done) break
         if (next.value !== undefined) chunks.push(Buffer.from(next.value))
       }
+      await mkdir(path.dirname(outFile), { recursive: true })
       await writeFile(outFile, Buffer.concat(chunks), { mode: 0o600 })
-      pushToast(`已导出会话归档至 ${path.basename(outFile)}`)
+      pushToast(state.locale === 'en-US' ? `Exported session archive to ${path.basename(outFile)}` : `已导出会话归档至 ${path.basename(outFile)}`)
     } catch (error) {
-      setInlineError('prompt', `导出 ZIP 会话归档失败：${errorMessageText(error)}`)
+      setInlineError(
+        'prompt',
+        state.locale === 'en-US'
+          ? `Failed to export ZIP archive: ${errorMessageText(error)}`
+          : `导出 ZIP 会话归档失败：${errorMessageText(error)}`,
+      )
     }
   }
 
-  const handleSlashCommand = async (agent: Agent, rawTrimmed: string): Promise<void> => {
+  const submitPromptToAgent = async (
+    agent: Agent,
+    trimmed: string,
+    mode?: 'followup' | 'steer',
+  ): Promise<void> => {
+    if (state.inspectingSubagentId !== null) {
+      await inspectSubagent(null)
+    }
+    let imageBlocks: readonly ContentBlock[] = []
+    let optimisticImages: readonly TranscriptImageItem[] = []
+    if (extractImageMentionTokens(trimmed).length > 0) {
+      try {
+        const consumed = await hostServices.consumeAdmittedImagesForPrompt(trimmed)
+        imageBlocks = consumed.imageBlocks
+        optimisticImages = consumed.transcriptImages
+      } catch (error) {
+        setInlineError('prompt', errorMessageText(error))
+        return
+      }
+    }
+    hostServices.clearStagedAttachments()
+    ensureOfficeToolsUnlockedIfReferenced(agent, trimmed)
+    const effectiveMode: PromptDeliveryMode = mode ?? (state.collaborationMode === 'steer' ? 'steer' : lastNonPlanMode)
+    const hasSessionRefResolver = (
+      safeCtxGet(ctx, 'sessionReferenceResolver') ?? safeCtxGet(ctx, 'sessionReferences')
+    ) !== undefined
+    const outboundText = hasSessionRefResolver ? rewriteShorthandSessionMentions(trimmed) : trimmed
+    const displaySafeText = hostServices.redactText(trimmed)
+    const clientTimeZone = resolveCanonicalClientTimeZone()
+    const userMessage = createUserMessage({
+      content: [...imageBlocks, { type: 'text', text: outboundText }],
+      source: { kind: 'user', clientTimeZone } as unknown as UserMessage['source'],
+    })
+    submittedModes.set(userMessage.id, effectiveMode)
+    const optimisticId = `user-${userMessage.id}`
+    mutateTranscript(items => (
+      items.some(it => it !== undefined && it.kind === 'user' && it.id === optimisticId)
+        ? items
+        : [
+          ...items,
+          {
+            kind: 'user',
+            id: optimisticId,
+            messageId: String(userMessage.id),
+            text: displaySafeText,
+            timestamp: Date.now(),
+            mode: effectiveMode,
+            ...(optimisticImages.length > 0 ? { images: optimisticImages } : {}),
+          },
+        ]
+    ))
+    try {
+      if (effectiveMode === 'steer') {
+        await Promise.resolve(agent.steer(userMessage))
+        setState('statusMessage', 'Sent steering message')
+      } else if (typeof agent.followup === 'function') {
+        await Promise.resolve(agent.followup(userMessage))
+        setState('statusMessage', 'Sent prompt')
+      } else if (typeof (agent as unknown as { run?: (m: unknown) => Promise<unknown> }).run === 'function') {
+        await (agent as unknown as { run: (m: unknown) => Promise<unknown> }).run(userMessage)
+        setState('statusMessage', 'Sent prompt')
+      }
+    } catch (error) {
+      recordTurnErrorNotice(errorMessageText(error))
+    }
+  }
+
+  const findMatchingDiscoveredSkill = async (rawToken: string): Promise<SkillCatalogRow | undefined> => {
+    const cleanLower = rawToken.trim().toLowerCase()
+    if (cleanLower.length === 0) return undefined
+    const fromFleet = (state.fleet?.skills ?? []).find(s => s.name.trim().toLowerCase() === cleanLower)
+    if (fromFleet !== undefined) return fromFleet
+    const skillsSvc = safeCtxGet<SkillRegistry>(ctx, 'skills')
+    if (skillsSvc === undefined || typeof skillsSvc.list !== 'function') return undefined
+    const listed = await skillsSvc.list({ cwd: state.cwd || startup.cwd }).catch(() => [])
+    const hit = listed.find(s => s.name.trim().toLowerCase() === cleanLower)
+    if (hit === undefined) return undefined
+    const raw = hit as unknown as {
+      readonly invocation?: { readonly userInvocable?: boolean; readonly modelInvocable?: boolean }
+      readonly userInvocable?: boolean
+      readonly modelInvocable?: boolean
+    }
+    const userInvocable = raw.invocation !== undefined ? raw.invocation.userInvocable !== false : raw.userInvocable !== false
+    const modelInvocable = raw.invocation !== undefined ? raw.invocation.modelInvocable !== false : raw.modelInvocable !== false
+    return {
+      name: hit.name,
+      description: hit.description,
+      source: hit.source,
+      userInvocable,
+      modelInvocable,
+    }
+  }
+
+  const handleSlashCommand = async (
+    agent: Agent,
+    rawTrimmed: string,
+    explicitMode?: 'followup' | 'steer',
+  ): Promise<void> => {
     const spaceIdx = rawTrimmed.search(/\s/u)
     const rawCmdToken = (spaceIdx === -1 ? rawTrimmed.slice(1) : rawTrimmed.slice(1, spaceIdx)).trim()
     const cmdArgs = spaceIdx === -1 ? '' : rawTrimmed.slice(spaceIdx + 1).trim()
     const cmdName = normalizeSlashCommandName(rawCmdToken, ctx, agent)
     let trimmed = cmdArgs.length > 0 ? `/${cmdName} ${cmdArgs}` : `/${cmdName}`
     const hostHasCommand = typeof ctx.commands?.find === 'function' && safeTry(() => ctx.commands.find(agent, cmdName), undefined) !== undefined
+
+    if (cmdName === 'new') {
+      clearInlineError('prompt')
+      await createNewSession()
+      return
+    }
+    if (cmdName === 'clear') {
+      clearInlineError('prompt')
+      clearTranscriptView()
+      return
+    }
+    if (cmdName === 'exit' || cmdName === 'quit') {
+      clearInlineError('prompt')
+      requestQuit()
+      return
+    }
 
     if (cmdName === 'theme' && cmdArgs.length > 0) {
       const tokens = cmdArgs.toLowerCase().split(/\s+/u).filter(Boolean)
@@ -1873,11 +2729,17 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         return
       }
       if (sub === 'on' || sub === 'enable' || sub === 'true') {
-        await applyFleetOutcome('prompt', await setAgentTeamEnabledAction(ctx, activeHandle?.agent, true), refreshFleet)
+        await applyFleetOutcome('prompt', await setAgentTeamEnabledAction(ctx, activeHandle?.agent, true, state.locale ?? 'zh-CN'), async () => {
+          refreshRegisteredToolNames()
+          await refreshFleet()
+        })
         return
       }
       if (sub === 'off' || sub === 'disable' || sub === 'false') {
-        await applyFleetOutcome('prompt', await setAgentTeamEnabledAction(ctx, activeHandle?.agent, false), refreshFleet)
+        await applyFleetOutcome('prompt', await setAgentTeamEnabledAction(ctx, activeHandle?.agent, false, state.locale ?? 'zh-CN'), async () => {
+          refreshRegisteredToolNames()
+          await refreshFleet()
+        })
         return
       }
       setInlineError(
@@ -1890,7 +2752,11 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     }
 
     const modalRoute = resolveSlashModalRoute(trimmed, { onlyWhenModalInvocation: true })
-    if (modalRoute !== undefined) { openModalWithRoute(modalRoute); return }
+    if (modalRoute !== undefined) {
+      if (cmdName === 'model' || cmdName === 'models') setState('modelPickerQuery', '')
+      openModalWithRoute(modalRoute)
+      return
+    }
     const directDialog = DIALOG_SLASH_ROUTES[cmdName]
     if (directDialog !== undefined) { setActiveDialog(directDialog); return }
     if (cmdName === 'images') {
@@ -1927,13 +2793,50 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     if (cmdName === 'apikey') {
       if (cmdArgs.length === 0) { setActiveDialog('account', 'apikey'); return }
       const argSpace = cmdArgs.indexOf(' ')
-      if (argSpace === -1) { setInlineError('apikey', '用法：/apikey <ENV_REF> <API_KEY>，或打开 /account 面板配置。'); setActiveDialog('account', 'apikey'); return }
-      await hostServices.saveApiKey(cmdArgs.slice(0, argSpace), cmdArgs.slice(argSpace + 1)); return
+      if (argSpace === -1) {
+        setInlineError(
+          'apikey',
+          state.locale === 'en-US'
+            ? 'Usage: /apikey <ENV_REF> <API_KEY>, or configure in /account.'
+            : '用法：/apikey <ENV_REF> <API_KEY>，或打开 /account 面板配置。',
+        )
+        setActiveDialog('account', 'apikey')
+        return
+      }
+      clearInlineError('apikey')
+      await hostServices.saveApiKey(cmdArgs.slice(0, argSpace), cmdArgs.slice(argSpace + 1))
+      refreshRegisteredToolNames()
+      return
     }
     if (cmdName === 'model') {
-      const slash = cmdArgs.indexOf('/')
-      if (slash > 0) await selectModel(cmdArgs.slice(0, slash), cmdArgs.slice(slash + 1))
-      else setActiveDialog('models')
+      const cleanModelArg = cmdArgs.trim()
+      if (cleanModelArg.length === 0) {
+        setState('modelPickerQuery', '')
+        setActiveDialog('models', 'picker')
+        return
+      }
+      const lowerModelArg = cleanModelArg.toLowerCase()
+      const exactFull = state.availableModels.find(
+        m => `${m.provider}/${m.model}`.toLowerCase() === lowerModelArg || (m.id?.toLowerCase() === lowerModelArg),
+      )
+      if (exactFull !== undefined) {
+        await selectModel(exactFull.provider, exactFull.model)
+        return
+      }
+      const slash = cleanModelArg.indexOf('/')
+      if (slash > 0 && !/\s/u.test(cleanModelArg)) {
+        await selectModel(cleanModelArg.slice(0, slash), cleanModelArg.slice(slash + 1))
+        return
+      }
+      const exactModelId = state.availableModels.find(
+        m => (m.modelId ?? m.model).toLowerCase() === lowerModelArg,
+      )
+      if (exactModelId !== undefined) {
+        await selectModel(exactModelId.provider, exactModelId.model)
+        return
+      }
+      setState('modelPickerQuery', cleanModelArg)
+      setActiveDialog('models', 'picker')
       return
     }
     if (cmdName === 'effort') {
@@ -1942,13 +2845,13 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       return
     }
     if (cmdName === 'mcp') {
-      if (cmdArgs.startsWith('restart ')) await applyFleetOutcome('prompt', await restartMcpServerAction(ctx, cmdArgs.slice('restart '.length)), refreshFleet)
+      if (cmdArgs.startsWith('restart ')) await applyFleetOutcome('prompt', await restartMcpServerAction(ctx, cmdArgs.slice('restart '.length), state.locale ?? 'zh-CN'), refreshFleet)
       else setActiveDialog('mcp')
       return
     }
     if (cmdName === 'import') {
       if (cmdArgs.length === 0) setActiveDialog('sessions', 'import')
-      else await applyFleetOutcome('prompt', await importDeepseekChatArchiveAction(ctx, state.cwd || startup.cwd, cmdArgs), async () => { await refreshSessions() })
+      else await applyFleetOutcome('prompt', await importDeepseekChatArchiveAction(ctx, state.cwd || startup.cwd, cmdArgs, state.locale ?? 'zh-CN'), async () => { await refreshSessions() })
       return
     }
 
@@ -1983,12 +2886,34 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         planFallbackTarget = 'plan'
       }
     } else if (cmdName === 'permission') {
-      if (cmdArgs.length > 0 && safeCtxGet(ctx, 'permissionPresets') !== undefined) { await hostServices.setPermissionPreset(cmdArgs); return }
-      if (!hostHasCommand) { pushToast(`当前权限预设：${state.permissionPreset ?? 'workspace-write'}`); return }
-    } else if (cmdName === 'feedback' && (!hostHasCommand || /^up(?:\s|$)|^down(?:\s|$)/i.test(cmdArgs))) {
-      const rating: 'up' | 'down' = /^down(?:\s|$)/i.test(cmdArgs) ? 'down' : 'up'
-      const note = cmdArgs.replace(/^(?:up|down)\b/i, '').trim()
-      await submitMessageFeedback(rating, note || undefined); return
+      if (cmdArgs.length > 0 && safeCtxGet(ctx, 'permissionPresets') !== undefined) {
+        await hostServices.setPermissionPreset(cmdArgs)
+        return
+      }
+      if (!hostHasCommand) {
+        clearInlineError('permission')
+        pushToast(
+          state.locale === 'en-US'
+            ? `Current permission preset: ${state.permissionPreset ?? 'workspace-write'}`
+            : `当前权限预设：${state.permissionPreset ?? 'workspace-write'}`,
+        )
+        return
+      }
+    } else if (cmdName === 'feedback') {
+      if (cmdArgs.length === 0) {
+        const usageMsg = state.locale === 'en-US'
+          ? 'Usage: /feedback <up|down> [note] or /feedback <feedback text>'
+          : '用法：/feedback <up|down> [备注] 或 /feedback <反馈内容>'
+        setInlineError('prompt', usageMsg)
+        pushToast(usageMsg)
+        return
+      }
+      if (!hostHasCommand || /^up(?:\s|$)|^down(?:\s|$)/i.test(cmdArgs)) {
+        const rating: 'up' | 'down' = /^down(?:\s|$)/i.test(cmdArgs) ? 'down' : 'up'
+        const note = cmdArgs.replace(/^(?:up|down)\b/i, '').trim()
+        await submitMessageFeedback(rating, note || undefined)
+        return
+      }
     } else if (cmdName === 'export') {
       if (cmdArgs.toLowerCase() === 'zip' || cmdArgs.toLowerCase().endsWith('.zip')) {
         await exportSessionZipArchive(agent, cmdArgs)
@@ -1996,14 +2921,34 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       }
       const events = await agent.session.readEvents().catch(() => [])
       const rawMarkdown = safeTry(() => formatSessionMarkdown(events), '')
-        || state.transcript.map(it => (it.kind === 'user' ? `## User\n\n${it.text}` : (it.kind === 'assistant' ? `## Assistant\n\n${it.text}` : ''))).filter(Boolean).join('\n\n')
+        || state.transcript.map(it => (!it ? '' : (it.kind === 'user' ? `## User\n\n${it.text}` : (it.kind === 'assistant' ? `## Assistant\n\n${it.text}` : '')))).filter(Boolean).join('\n\n')
       const outFile = path.resolve(state.cwd || startup.cwd, cmdArgs.length > 0 ? cmdArgs : `session-${agent.session.id}.md`)
       try {
+        await mkdir(path.dirname(outFile), { recursive: true })
         await writeFile(outFile, hostServices.redactText(rawMarkdown), { encoding: 'utf8', mode: 0o600 })
-        if (hostHasCommand && cmdArgs.length === 0) await ctx.commands.execute(agent, '/export', [], new AbortController().signal).catch(() => undefined)
-        pushToast(`已导出脱敏会话记录至 ${path.basename(outFile)}`)
-      } catch (error) { setInlineError('prompt', `导出会话记录失败：${errorMessageText(error)}`) }
+        pushToast(
+          state.locale === 'en-US'
+            ? `Exported redacted transcript to ${path.basename(outFile)}`
+            : `已导出脱敏会话记录至 ${path.basename(outFile)}`,
+        )
+      } catch (error) {
+        setInlineError(
+          'prompt',
+          state.locale === 'en-US'
+            ? `Failed to export session transcript: ${errorMessageText(error)}`
+            : `导出会话记录失败：${errorMessageText(error)}`,
+        )
+      }
       return
+    }
+
+    if (!hostHasCommand) {
+      const matchedSkill = await findMatchingDiscoveredSkill(rawCmdToken)
+      if (matchedSkill !== undefined && matchedSkill.userInvocable !== false) {
+        clearInlineError('prompt')
+        await submitPromptToAgent(agent, rawTrimmed, explicitMode)
+        return
+      }
     }
 
     const cmdController = new AbortController()
@@ -2011,13 +2956,17 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     try {
       const execution = await ctx.commands.execute(agent, trimmed, [], cmdController.signal)
       if (execution === undefined) {
-        const msg = `未知命令：${hostServices.redactText(rawTrimmed)}`
+        const redactedCmd = hostServices.redactText(rawTrimmed)
+        const msg = state.locale === 'en-US' ? `Unknown command: ${redactedCmd}` : `未知命令：${redactedCmd}`
         setState('statusMessage', msg); setInlineError('prompt', msg); pushSystemNotice('warning', msg); return
       }
       if (execution.result.kind === 'error') {
         const errMsg = hostServices.redactText(execution.result.text)
         setState('statusMessage', errMsg); setInlineError('prompt', errMsg); pushSystemNotice('error', errMsg); return
       }
+      clearInlineError('prompt')
+      if (cmdName === 'permission') clearInlineError('permission')
+      if (cmdName === 'plan') refreshRegisteredToolNames(agent)
       const okText = hostServices.redactText(execution.result.text?.trim() || `Completed ${cmdName}`)
       setState('statusMessage', okText); pushSystemNotice('info', okText)
       syncModelSelectionFromAgent(agent)
@@ -2053,57 +3002,38 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     recordPromptHistory(trimmed)
     if (trimmed.startsWith('!')) { await hostServices.runShellCommand(trimmed.slice(1)); return }
     const agent = requireActiveAgent()
-    if (trimmed.startsWith('/')) { await handleSlashCommand(agent, trimmed); return }
+    if (trimmed.startsWith('/')) { await handleSlashCommand(agent, trimmed, mode); return }
+    await submitPromptToAgent(agent, trimmed, mode)
+  }
 
-    let imageBlocks: readonly ContentBlock[] = []
-    let optimisticImages: readonly TranscriptImageItem[] = []
-    if (extractImageMentionTokens(trimmed).length > 0) {
-      try {
-        const consumed = await hostServices.consumeAdmittedImagesForPrompt(trimmed)
-        imageBlocks = consumed.imageBlocks
-        optimisticImages = consumed.transcriptImages
-      } catch (error) { setInlineError('prompt', errorMessageText(error)); return }
-    }
-    hostServices.clearStagedAttachments()
-    const effectiveMode: PromptDeliveryMode = mode ?? (state.collaborationMode === 'steer' ? 'steer' : lastNonPlanMode)
-    const hasSessionRefResolver = (
-      safeCtxGet(ctx, 'sessionReferenceResolver') ?? safeCtxGet(ctx, 'sessionReferences')
-    ) !== undefined
-    const outboundText = hasSessionRefResolver ? rewriteShorthandSessionMentions(trimmed) : trimmed
-    const displaySafeText = hostServices.redactText(trimmed)
-    const userMessage = createUserMessage({ content: [...imageBlocks, { type: 'text', text: outboundText }], source: { kind: 'user' } })
-    submittedModes.set(userMessage.id, effectiveMode)
-    const optimisticId = `user-${userMessage.id}`
-    mutateTranscript(items => (
-      items.some(it => it.kind === 'user' && it.id === optimisticId)
-        ? items
-        : [
-          ...items,
-          {
-            kind: 'user',
-            id: optimisticId,
-            messageId: String(userMessage.id),
-            text: displaySafeText,
-            timestamp: Date.now(),
-            mode: effectiveMode,
-            ...(optimisticImages.length > 0 ? { images: optimisticImages } : {}),
-          },
-        ]
-    ))
-    try {
-      if (effectiveMode === 'steer') {
-        await Promise.resolve(agent.steer(userMessage))
-        setState('statusMessage', 'Sent steering message')
-      } else if (typeof agent.followup === 'function') {
-        await Promise.resolve(agent.followup(userMessage))
-        setState('statusMessage', 'Sent prompt')
-      } else if (typeof (agent as unknown as { run?: (m: unknown) => Promise<unknown> }).run === 'function') {
-        await (agent as unknown as { run: (m: unknown) => Promise<unknown> }).run(userMessage)
-        setState('statusMessage', 'Sent prompt')
+  // Apply startup CLI overrides (--permission-mode, --model, --effort) before any initialPrompt
+  if (typeof startup.permissionMode === 'string' && startup.permissionMode.trim().length > 0) {
+    await hostServices.setPermissionPreset(startup.permissionMode.trim())
+  }
+  if (typeof startup.model === 'string' && startup.model.trim().length > 0) {
+    const rawSpec = startup.model.trim()
+    const lowerSpec = rawSpec.toLowerCase()
+    const startupEffort = typeof startup.effort === 'string' && startup.effort.trim().length > 0 ? startup.effort.trim() : undefined
+    const exactFull = state.availableModels.find(
+      m => `${m.provider}/${m.model}`.toLowerCase() === lowerSpec || (m.id?.toLowerCase() === lowerSpec),
+    )
+    if (exactFull !== undefined) {
+      await selectModel(exactFull.provider, exactFull.model, startupEffort)
+    } else if (rawSpec.indexOf('/') > 0) {
+      const slash = rawSpec.indexOf('/')
+      await selectModel(rawSpec.slice(0, slash), rawSpec.slice(slash + 1), startupEffort)
+    } else {
+      const exactId = state.availableModels.find(
+        m => (m.modelId ?? m.model).toLowerCase() === lowerSpec || (m.displayName ?? m.label).toLowerCase() === lowerSpec,
+      ) ?? filterAndRankModels(state.availableModels, rawSpec)[0]
+      if (exactId !== undefined) {
+        await selectModel(exactId.provider, exactId.model, startupEffort)
+      } else if (state.provider.length > 0) {
+        await selectModel(state.provider, rawSpec, startupEffort)
       }
-    } catch (error) {
-      recordTurnErrorNotice(errorMessageText(error))
     }
+  } else if (typeof startup.effort === 'string' && startup.effort.trim().length > 0) {
+    await setReasoningEffort(startup.effort.trim())
   }
 
   if (startup.initialPrompt !== undefined && startup.initialPrompt.trim().length > 0) {
@@ -2120,16 +3050,15 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     setActiveDialog, openModalWithRoute, setCollaborationMode, togglePlanMode, cycleReasoningEffort, setReasoningEffort,
     refreshFleet, pushToast, dismissToast, setInlineError, clearInlineError, switchSession,
     openImagePreview, renameSession, forkSession, copyLastAssistantMessage, setAgentPreset, submitMessageFeedback,
+    createNewSession,
+    clearTranscriptView,
+    registerQuitHandler,
+    requestQuit,
+    inspectSubagent,
     cancelActiveTurn(): void {
       if (disposed) return
       if (hostServices.isShellCommandRunning()) void hostServices.interruptShellCommand()
       if (activeHandle !== undefined) { activeCommandController?.abort(); activeHandle.agent.cancel({ kind: 'user' }); setState('statusMessage', 'Cancelled active turn') }
-    },
-    async createNewSession(): Promise<void> {
-      if (!disposed) await runSessionTransition(async () => {
-        const freshId = mintFreshSessionId()
-        await replaceActiveHandle(() => createSessionAgent(freshId, state.cwd || startup.cwd), `Created session ${freshId}`)
-      })
     },
     async queryFileMentions(line: string, cursorCol: number): Promise<readonly FileMentionSuggestion[]> {
       if (disposed || activeHandle === undefined) return []
@@ -2170,7 +3099,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       if (!disposed) {
         setState('locale', locale)
         if (activeHandle !== undefined) {
-          setState('commands', buildMergedCommands(ctx, activeHandle.agent, locale))
+          setState('commands', buildMergedCommands(ctx, activeHandle.agent, locale, state.fleet?.skills ?? []))
         }
         void hostServices.refreshAccountState()
         void refreshAvailableModels()
@@ -2187,17 +3116,80 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     cancelAccountSignIn: () => hostServices.cancelAccountSignIn(),
     signOutAccount: () => hostServices.signOutAccount(),
     submitSshOAuthCallback: rawCallbackInput => hostServices.submitSshOAuthCallback(rawCallbackInput),
-    saveApiKey: (ref, rawKey) => hostServices.saveApiKey(ref, rawKey),
-    deleteApiKey: ref => hostServices.deleteApiKey(ref),
+    async saveApiKey(ref: string, rawKey: string): Promise<void> {
+      await hostServices.saveApiKey(ref, rawKey)
+      refreshRegisteredToolNames()
+    },
+    async deleteApiKey(ref: string): Promise<void> {
+      await hostServices.deleteApiKey(ref)
+      refreshRegisteredToolNames()
+    },
+    runConnectorAccountOperation: (key, operation) => hostServices.runConnectorAccountOperation(key, operation),
+    cancelConnectorAccountOperation: (key, operationId) => hostServices.cancelConnectorAccountOperation(key, operationId),
     startAuthorizationFlow: (key, methodId) => hostServices.startAuthorizationFlow(key, methodId),
     cancelAuthorizationFlow: key => hostServices.cancelAuthorizationFlow(key),
     submitAuthorizationPrompt: value => hostServices.submitAuthorizationPrompt(value),
     openChatHistoryExport: () => hostServices.openChatHistoryExport(),
-    restartMcpServer: async name => applyFleetOutcome('prompt', await restartMcpServerAction(ctx, name), refreshFleet),
-    setPluginBundleEnabled: async (name, enabled) => applyFleetOutcome('plugin', await setPluginBundleEnabledAction(ctx, name, enabled, state.fleet?.pluginBundles ?? []), refreshPluginsAndFleet),
-    installPluginBundle: async spec => applyFleetOutcome('plugin', await installPluginBundleAction(ctx, spec), refreshPluginsAndFleet),
-    removePluginBundle: async name => applyFleetOutcome('plugin', await removePluginBundleAction(ctx, name, state.fleet?.pluginBundles ?? []), refreshPluginsAndFleet),
-    killBackgroundJob: async jobId => applyFleetOutcome('prompt', killBackgroundJobAction(ctx, activeHandle?.agent.session.id, jobId), refreshFleet),
+    restartMcpServer: async name => applyFleetOutcome('prompt', await restartMcpServerAction(ctx, name, state.locale ?? 'zh-CN'), refreshFleet),
+    async authorizeMcpServer(name: string, action: 'start' | 'cancel' | 'signout'): Promise<void> {
+      if (disposed) return
+      const res = await authorizeMcpServerAction(ctx, name, action, state.locale ?? 'zh-CN')
+      await applyFleetOutcome('prompt', res, async (val) => {
+        if (action === 'start' && val.authorizationUrl !== undefined && val.authorizationUrl.length > 0) {
+          const opened = !state.isHeadlessDisplay
+            ? await hostServices.openPathInApp(val.authorizationUrl).catch(() => false)
+            : false
+          if (!opened) {
+            await hostServices.copyToClipboard(val.authorizationUrl).catch(() => false)
+          }
+        }
+        await refreshFleet()
+      })
+    },
+    setPluginBundleEnabled: async (name, enabled) => applyFleetOutcome('plugin', await setPluginBundleEnabledAction(ctx, name, enabled, state.fleet?.pluginBundles ?? [], state.locale ?? 'zh-CN'), refreshPluginsAndFleet),
+    installPluginBundle: async spec => applyFleetOutcome('plugin', await installPluginBundleAction(ctx, spec, { locale: state.locale ?? 'zh-CN' }), refreshPluginsAndFleet),
+    installMarketPlugin: async rowOrSpec => applyFleetOutcome('plugin', await installMarketPluginAction(ctx, rowOrSpec, state.locale ?? 'zh-CN'), refreshPluginsAndFleet),
+    setPluginMarketIndexes: async urls => applyFleetOutcome('plugin', await setPluginMarketIndexesAction(ctx, urls, state.locale ?? 'zh-CN'), refreshFleet),
+    removePluginBundle: async name => applyFleetOutcome('plugin', await removePluginBundleAction(ctx, name, state.fleet?.pluginBundles ?? [], state.locale ?? 'zh-CN'), refreshPluginsAndFleet),
+    killBackgroundJob: async jobId => applyFleetOutcome('prompt', killBackgroundJobAction(ctx, activeHandle?.agent.session.id, jobId, state.locale ?? 'zh-CN'), refreshFleet),
+    async cancelWorkflowRun(runId: string): Promise<void> {
+      if (disposed) return
+      const cleanRunId = runId.trim()
+      if (cleanRunId.length === 0) return
+      const wf = workflowRunsById.get(cleanRunId)
+      const workflowsSvc = safeCtxGet<{ cancel?: (id: string) => Promise<void> | void }>(ctx, 'workflows')
+        ?? safeCtxGet<{ cancel?: (id: string) => Promise<void> | void }>(ctx, 'workflowEngine')
+      let handled = false
+      if (workflowsSvc !== undefined && typeof workflowsSvc.cancel === 'function') {
+        await Promise.resolve(workflowsSvc.cancel(cleanRunId)).catch(() => {})
+        handled = true
+      }
+      const jobsSvcLocal = safeCtxGet<JobRegistry>(ctx, 'jobs')
+      if (jobsSvcLocal !== undefined && typeof jobsSvcLocal.list === 'function' && typeof jobsSvcLocal.kill === 'function') {
+        const activeSid = activeHandle?.agent.session.id
+        const matchedJob = safeTry(() => jobsSvcLocal.list(activeSid), []).find(
+          j => j.id === wf?.jobId || j.id === cleanRunId || (j.kind === 'workflow' && j.status === 'running' && wf !== undefined && j.label === wf.name),
+        )
+        if (matchedJob !== undefined) {
+          safeTry(() => jobsSvcLocal.kill(JobId(matchedJob.id), activeSid, 'Cancelled workflow from TUI'), undefined)
+          handled = true
+        }
+      }
+      if (!handled && wf?.status === 'running' && activeHandle?.agent.status === 'running') {
+        activeHandle.agent.cancel({ kind: 'user' })
+      }
+      if (wf !== undefined) {
+        workflowRunsById.set(cleanRunId, { ...wf, status: 'cancelled', activeAgents: 0 })
+        syncWorkflowRowsToFleet()
+      }
+      clearInlineError('prompt')
+      pushToast(
+        state.locale === 'en-US'
+          ? `Cancelled workflow ${wf?.name ?? cleanRunId.slice(0, 12)}`
+          : `已取消工作流 ${wf?.name ?? cleanRunId.slice(0, 12)}`,
+      )
+      await refreshFleet()
+    },
     async loadWorkspaceFileDiff(file: WorkspaceChangedFileRow): Promise<WorkspaceFileDiffView | null> {
       const diff = await loadWorkspaceFileDiffAction(ctx, activeHandle?.agent.session.id, file)
       if (!disposed) setState('selectedDiff', diff === null ? null : thawForStore(diff))
@@ -2206,32 +3198,60 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     admitImageMentions: rawText => hostServices.admitImageMentions(rawText),
     removeStagedAttachment: targetPath => hostServices.removeStagedAttachment(targetPath),
     openPathInApp: targetPath => hostServices.openPathInApp(targetPath),
-    importDeepseekChatArchive: async archivePath => applyFleetOutcome('prompt', await importDeepseekChatArchiveAction(ctx, state.cwd || startup.cwd, archivePath), async () => { await refreshSessions() }),
-    pauseResumeGoal: async action => applyFleetOutcome('prompt', pauseResumeGoalAction(ctx, activeHandle?.agent, state.projections, action), refreshFleet),
-    manageScheduleTask: async (action, id) => applyFleetOutcome('prompt', await manageScheduleTaskAction(ctx, activeHandle?.agent.session.id, action, id), refreshFleet),
-    archiveSession: async (sessionId, archived) => applyFleetOutcome('prompt', await archiveSessionAction(ctx, sessionId, archived), async () => { await refreshSessions() }),
-    pinSession: async (sessionId, pinned) => applyFleetOutcome('prompt', await pinSessionAction(ctx, sessionId, pinned), async () => { await refreshSessions() }),
+    importDeepseekChatArchive: async archivePath => applyFleetOutcome('prompt', await importDeepseekChatArchiveAction(ctx, state.cwd || startup.cwd, archivePath, state.locale ?? 'zh-CN'), async () => { await refreshSessions() }),
+    pauseResumeGoal: async action => applyFleetOutcome('prompt', pauseResumeGoalAction(ctx, activeHandle?.agent, state.projections, action, state.locale ?? 'zh-CN'), refreshFleet),
+    manageScheduleTask: async (action, id) => applyFleetOutcome('prompt', await manageScheduleTaskAction(ctx, activeHandle?.agent.session.id, action, id, state.locale ?? 'zh-CN'), refreshFleet),
+    archiveSession: async (sessionId, archived) => applyFleetOutcome('prompt', await archiveSessionAction(ctx, sessionId, archived, state.locale ?? 'zh-CN'), async () => { await refreshSessions() }),
+    pinSession: async (sessionId, pinned) => applyFleetOutcome('prompt', await pinSessionAction(ctx, sessionId, pinned, state.locale ?? 'zh-CN'), async () => { await refreshSessions() }),
     async searchSessions(query: string): Promise<readonly SessionSummaryItem[]> {
       if (disposed || activeHandle === undefined) return state.recentSessions
       return searchSessionsAction(ctx, projectionsSvc, activeHandle.agent.session, query)
     },
-    steerSubagent: async (childSessionId, text) => applyFleetOutcome('prompt', await steerSubagentAction(ctx, activeHandle?.agent, childSessionId, text), refreshFleet),
-    interruptSubagent: async childSessionId => applyFleetOutcome('prompt', interruptSubagentAction(ctx, childSessionId), refreshFleet),
-    setAgentTeamEnabled: async enabled => applyFleetOutcome('prompt', await setAgentTeamEnabledAction(ctx, activeHandle?.agent, enabled), refreshFleet),
+    steerSubagent: async (childSessionId, text) => applyFleetOutcome('prompt', await steerSubagentAction(ctx, activeHandle?.agent, childSessionId, text, state.locale ?? 'zh-CN'), refreshFleet),
+    interruptSubagent: async childSessionId => applyFleetOutcome('prompt', interruptSubagentAction(ctx, childSessionId, state.locale ?? 'zh-CN'), refreshFleet),
+    setAgentTeamEnabled: async enabled => applyFleetOutcome('prompt', await setAgentTeamEnabledAction(ctx, activeHandle?.agent, enabled, state.locale ?? 'zh-CN'), async () => {
+      refreshRegisteredToolNames()
+      await refreshFleet()
+    }),
     async searchPluginMarket(query: string): Promise<readonly PluginMarketRow[]> {
       if (disposed) return []
+      const setFleetField = setState as unknown as <K extends keyof NonNullable<typeof state.fleet>>(
+        k1: 'fleet',
+        k2: K,
+        val: NonNullable<typeof state.fleet>[K],
+      ) => void
       const res = await searchPluginMarketAction(ctx, query, state.locale ?? 'zh-CN')
       if (!res.ok) {
         setInlineError('plugin', res.error)
+        if (state.fleet !== undefined && safeCtxGet(ctx, 'pluginMarket') !== undefined) {
+          if (state.fleet.marketError !== res.error) {
+            setFleetField('fleet', 'marketError', res.error)
+          }
+          if (res.indexes.length > 0 || (state.fleet.marketIndexes?.length ?? 0) > 0) {
+            setFleetField('fleet', 'marketIndexes', thawForStore([...res.indexes]))
+          }
+        }
         return []
       }
-      clearInlineError('plugin')
+      if (res.marketError !== null) {
+        setInlineError('plugin', res.marketError)
+      } else {
+        clearInlineError('plugin')
+      }
       if (state.fleet !== undefined) {
-        setState('fleet', thawForStore({ ...state.fleet, marketPlugins: [...res.value] }))
+        if (res.value.length > 0 || (state.fleet.marketPlugins?.length ?? 0) > 0) {
+          setFleetField('fleet', 'marketPlugins', thawForStore([...res.value]))
+        }
+        if (state.fleet.marketError !== res.marketError) {
+          setFleetField('fleet', 'marketError', res.marketError)
+        }
+        if (res.indexes.length > 0 || (state.fleet.marketIndexes?.length ?? 0) > 0) {
+          setFleetField('fleet', 'marketIndexes', thawForStore([...res.indexes]))
+        }
       }
       return res.value
     },
-    triggerActionCard: async (cardId, verb) => applyFleetOutcome('prompt', await triggerActionCardAction(ctx, activeHandle?.agent, cardId, verb), refreshFleet),
+    triggerActionCard: async (cardId, verb) => applyFleetOutcome('prompt', await triggerActionCardAction(ctx, activeHandle?.agent, cardId, verb, state.locale ?? 'zh-CN'), refreshFleet),
     jumpToTurn(turn: number): void {
       if (disposed || !Number.isFinite(turn)) return
       setState('scrollTargetTurn', thawForStore({ turn: Math.max(0, Math.floor(turn)), nonce: ++jumpTurnNonce }))

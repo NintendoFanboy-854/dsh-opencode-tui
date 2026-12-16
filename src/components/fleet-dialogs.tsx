@@ -7,7 +7,7 @@
  */
 import { TextAttributes, type KeyEvent, type PasteEvent } from '@opentui/core'
 import { useKeyboard, usePaste, type JSX } from '@opentui/solid'
-import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup } from 'solid-js'
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, untrack } from 'solid-js'
 import { coerceFieldInputValue } from '../bridge/adaptive-schema.ts'
 import { wrapFixedWidthLines } from '../theme/opencode-theme.ts'
 import type {
@@ -17,6 +17,7 @@ import type {
   BackgroundJobRow,
   ConnectorAccountRow,
   CordisTuiBridge,
+  GoalSummaryView,
   PluginConfigFormEntry,
   PluginMarketRow,
   SemanticThemePalette,
@@ -880,6 +881,17 @@ function AccountCenterModal(props: {
       consumeModalKey(evt)
       return
     }
+    if (tab() === 'connectors' && !evt.ctrl && !evt.meta && evt.name === 'x') {
+      const selected = connectors()[activeIdx()]
+      if (selected) {
+        void props.bridge.cancelConnectorAccountOperation?.(
+          selected.key,
+          selected.cancellableOperationId,
+        )
+      }
+      consumeModalKey(evt)
+      return
+    }
     if (isModalEnterKey(evt)) {
       if (tab() === 'official') {
         const act = officialActions()[activeIdx()]
@@ -922,6 +934,35 @@ function AccountCenterModal(props: {
         } else {
           const flow = oauthFlows()[activeIdx()]
           if (flow) void props.bridge.startAuthorizationFlow?.(flow.key, flow.methods[0]?.id)
+        }
+        consumeModalKey(evt)
+      } else if (tab() === 'connectors') {
+        const selected = connectors()[activeIdx()]
+        if (selected) {
+          if (selected.phase === 'connecting' && selected.authorizationUrl) {
+            void props.bridge.openPathInApp?.(selected.authorizationUrl)
+          } else if (
+            selected.phase === 'connecting'
+            && selected.cancellableOperationId
+            && (!selected.operations || selected.operations.length === 0)
+          ) {
+            void props.bridge.cancelConnectorAccountOperation?.(
+              selected.key,
+              selected.cancellableOperationId,
+            )
+          } else if (
+            props.bridge.runConnectorAccountOperation
+            && ((selected.operations?.length ?? 0) > 0 || !selected.authorizationUrl)
+          ) {
+            void props.bridge.runConnectorAccountOperation(selected.key, selected.operations?.[0])
+          } else if (selected.authorizationUrl) {
+            void props.bridge.openPathInApp?.(selected.authorizationUrl)
+          } else if (selected.cancellableOperationId) {
+            void props.bridge.cancelConnectorAccountOperation?.(
+              selected.key,
+              selected.cancellableOperationId,
+            )
+          }
         }
         consumeModalKey(evt)
       }
@@ -1019,6 +1060,19 @@ function AccountCenterModal(props: {
         ],
         primary: [
           { label: en ? 'set key' : '录入密钥', key: 'enter' },
+          { label: en ? 'close' : '关闭', key: 'esc' },
+        ],
+      }
+    }
+    if (tab() === 'connectors') {
+      return {
+        secondary: [
+          { label: en ? 'select' : '选择', key: '↑/↓' },
+          { label: en ? 'cancel' : '取消', key: 'x' },
+          { label: en ? 'section' : '切换分栏', key: 'tab' },
+        ],
+        primary: [
+          { label: en ? 'run' : '执行', key: 'enter' },
           { label: en ? 'close' : '关闭', key: 'esc' },
         ],
       }
@@ -1919,20 +1973,40 @@ function collectGroupNodes(
   }
 }
 
+function filterAndSortConfigEntries(
+  entries: readonly PluginConfigFormEntry[],
+): readonly PluginConfigFormEntry[] {
+  const rankOf = (status: PluginConfigFormEntry['status']): number =>
+    status === 'schema' ? 0 : status === 'unsupported' ? 1 : status === 'absent' ? 2 : 3
+  return entries
+    .filter((entry) => entry.status !== 'tree' && entry.id !== 'include')
+    .map((entry, originalIdx) => ({ entry, originalIdx, rank: rankOf(entry.status) }))
+    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.originalIdx - b.originalIdx))
+    .map((item) => item.entry)
+}
+
+function formatConfigEntryTitle(entry: PluginConfigFormEntry): string {
+  const cleanPatch = entry.patchId?.trim() ?? ''
+  if (cleanPatch.length > 0) return cleanPatch
+  const cleanId = entry.id.replace(/^include:/, '').trim()
+  return cleanId.length > 0 ? cleanId : entry.pluginName
+}
+
 function buildSchemaNavNodes(
   entries: readonly PluginConfigFormEntry[],
   isEn: boolean,
 ): SchemaNavNode[] {
+  const visible = filterAndSortConfigEntries(entries)
   const out: SchemaNavNode[] = []
-  for (let i = 0; i < entries.length; i += 1) {
-    const entry = entries[i]!
+  for (let i = 0; i < visible.length; i += 1) {
+    const entry = visible[i]!
     const rootFields = entry.fields.filter((f) => f.kind !== 'object-group')
     out.push({
       id: entry.id,
       entryIndex: i,
       entry,
       depth: 0,
-      label: entry.pluginName,
+      label: formatConfigEntryTitle(entry),
       right: localizeConfigStatus(entry.status, isEn),
       fields: rootFields,
     })
@@ -2031,6 +2105,10 @@ function PluginsAndSettingsModal(props: {
   const [installSpec, setInstallSpec] = createSignal('')
   const [marketQuery, setMarketQuery] = createSignal('')
   const [marketIdx, setMarketIdx] = createSignal(0)
+  const [marketFilterFocused, setMarketFilterFocused] = createSignal(true)
+  const [editingMarketIndexes, setEditingMarketIndexes] = createSignal(false)
+  const [marketIndexesDraft, setMarketIndexesDraft] = createSignal('')
+  const [marketIndexesSeed, setMarketIndexesSeed] = createSignal('')
   const [searchedMarket, setSearchedMarket] = createSignal<readonly PluginMarketRow[] | null>(null)
   const [configPane, setConfigPane] = createSignal<'entries' | 'fields'>('entries')
   const [navIdx, setNavIdx] = createSignal(0)
@@ -2062,22 +2140,41 @@ function PluginsAndSettingsModal(props: {
       })
   }
 
+  let lastPluginsTab: 'bundles' | 'market' | 'configs' | null = null
+  let autoQueriedMarket = false
   createEffect(() => {
-    if (
-      tab() === 'market'
-      && searchedMarket() === null
-      && (props.bridge.state.fleet?.marketPlugins?.length ?? 0) === 0
-      && props.bridge.searchPluginMarket
-    ) {
-      runMarketSearch(marketQuery())
+    const curTab = tab()
+    if (curTab !== lastPluginsTab) {
+      if (curTab === 'market') {
+        autoQueriedMarket = false
+        setMarketFilterFocused(true)
+        setEditingMarketIndexes(false)
+      }
+      lastPluginsTab = curTab
     }
+    if (curTab !== 'market' || autoQueriedMarket) return
+    autoQueriedMarket = true
+    untrack(() => {
+      if (
+        searchedMarket() === null
+        && (props.bridge.state.fleet?.marketPlugins?.length ?? 0) === 0
+        && props.bridge.searchPluginMarket
+      ) {
+        runMarketSearch(marketQuery())
+      }
+    })
   })
 
   const bundles = createMemo(() => props.bridge.state.fleet?.pluginBundles ?? [])
   const marketRows = createMemo<readonly PluginMarketRow[]>(() => {
-    const base = searchedMarket() ?? props.bridge.state.fleet?.marketPlugins ?? []
+    const fleetMarket = props.bridge.state.fleet?.marketPlugins ?? []
+    const searched = searchedMarket()
     const q = marketQuery().trim().toLowerCase()
-    if (!q || searchedMarket() !== null) return base
+    const base =
+      searched !== null && (q.length > 0 || searched.length > 0 || fleetMarket.length === 0)
+        ? searched
+        : fleetMarket
+    if (!q || searched !== null) return base
     return base.filter(
       (r) =>
         r.name.toLowerCase().includes(q)
@@ -2086,14 +2183,23 @@ function PluginsAndSettingsModal(props: {
         || r.installSpec.toLowerCase().includes(q),
     )
   })
-  const entries = createMemo(() => props.bridge.state.pluginConfigs)
-  const navNodes = createMemo(() => buildSchemaNavNodes(entries(), props.isEn))
+  const marketWarningText = createMemo(() => {
+    const directErr = props.bridge.state.fleet?.marketError?.trim()
+    if (directErr) return directErr
+    const idxErrs = (props.bridge.state.fleet?.marketIndexes ?? [])
+      .map((ix) => (ix.error?.trim() ? `${ix.url}: ${ix.error.trim()}` : ''))
+      .filter((s) => s.length > 0)
+    return idxErrs.join(' · ')
+  })
+  const entries = createMemo(() => filterAndSortConfigEntries(props.bridge.state.pluginConfigs))
+  const navNodes = createMemo(() => buildSchemaNavNodes(props.bridge.state.pluginConfigs, props.isEn))
   const activeNavNode = createMemo(() => navNodes()[clampModalIndex(navIdx(), navNodes().length)])
   const activeEntry = createMemo(() => activeNavNode()?.entry)
   const activeFields = createMemo(() => activeNavNode()?.fields ?? [])
   const isDirty = createMemo(() =>
     (editingField() !== null && editDraft() !== editSeed())
-    || (installingBundle() && installSpec().trim().length > 0),
+    || (installingBundle() && installSpec().trim().length > 0)
+    || (editingMarketIndexes() && marketIndexesDraft() !== marketIndexesSeed()),
   )
 
   createEffect(() => props.onDirtyChange?.(isDirty()))
@@ -2109,7 +2215,13 @@ function PluginsAndSettingsModal(props: {
       const idx = marketRows().findIndex((m) => m.name === targetItem || m.installSpec === targetItem)
       if (idx >= 0) setMarketIdx(idx)
     } else if (tab() === 'configs') {
-      const idx = navNodes().findIndex((n) => n.entry.id === targetItem || n.entry.pluginName === targetItem)
+      const idx = navNodes().findIndex(
+        (n) =>
+          n.entry.id === targetItem
+          || n.entry.patchId === targetItem
+          || n.entry.id.replace(/^include:/, '') === targetItem
+          || n.entry.pluginName === targetItem,
+      )
       if (idx >= 0) {
         setNavIdx(idx)
         setFieldIdx(0)
@@ -2122,7 +2234,36 @@ function PluginsAndSettingsModal(props: {
     if (!row || !row.installSpec) return
     setLocalPluginErr('')
     props.bridge.clearInlineError?.('plugin')
-    void props.bridge.installPluginBundle?.(row.installSpec)
+    if (props.bridge.installMarketPlugin) {
+      void props.bridge.installMarketPlugin(row)
+    } else {
+      void props.bridge.installPluginBundle?.(row.installSpec)
+    }
+  }
+
+  const openMarketIndexEditor = (): void => {
+    const seed = (props.bridge.state.fleet?.marketIndexes ?? [])
+      .map((ix) => ix.url.trim())
+      .filter((u) => u.length > 0)
+      .join(', ')
+    setMarketIndexesSeed(seed)
+    setMarketIndexesDraft(seed)
+    setEditingMarketIndexes(true)
+  }
+
+  const commitMarketIndexes = (): void => {
+    const urls = marketIndexesDraft()
+      .split(/[\s,]+/)
+      .map((u) => u.trim())
+      .filter((u) => u.length > 0)
+    setEditingMarketIndexes(false)
+    setMarketFilterFocused(true)
+    setLocalPluginErr('')
+    props.bridge.clearInlineError?.('plugin')
+    void Promise.resolve(props.bridge.setPluginMarketIndexes?.(urls)).then(() => {
+      setSearchedMarket(null)
+      runMarketSearch(marketQuery())
+    })
   }
 
   const saveFieldValue = async (
@@ -2203,6 +2344,9 @@ function PluginsAndSettingsModal(props: {
           setEditSeed('')
           setInstallSpec('')
           setInstallingBundle(false)
+          setEditingMarketIndexes(false)
+          setMarketIndexesDraft('')
+          setMarketIndexesSeed('')
           setLocalSettingsErr('')
           props.onDirtyChange?.(false)
           if (target === 'modal') props.onClose()
@@ -2247,6 +2391,20 @@ function PluginsAndSettingsModal(props: {
       }
       return
     }
+    if (editingMarketIndexes()) {
+      if (evt.name === 'escape') {
+        if (marketIndexesDraft() !== marketIndexesSeed()) {
+          setDiscardTarget('field')
+          setDiscardCursor(0)
+          setConfirmDiscard(true)
+        } else {
+          setEditingMarketIndexes(false)
+          setMarketFilterFocused(true)
+        }
+        consumeModalKey(evt)
+      }
+      return
+    }
     if (editingField() !== null) {
       if (evt.name === 'escape') {
         if (isDirty()) {
@@ -2281,12 +2439,36 @@ function PluginsAndSettingsModal(props: {
     }
 
     if (tab() === 'market') {
+      if (!marketFilterFocused() && !evt.ctrl && !evt.meta && evt.sequence === '/') {
+        setMarketFilterFocused(true)
+        consumeModalKey(evt)
+        return
+      }
+      if (
+        (!marketFilterFocused() || marketQuery().length === 0)
+        && !evt.ctrl
+        && !evt.meta
+        && evt.name === 'u'
+      ) {
+        openMarketIndexEditor()
+        consumeModalKey(evt)
+        return
+      }
+      if (
+        !marketFilterFocused()
+        && ((!evt.ctrl && !evt.meta && evt.name === 'i') || isModalEnterKey(evt))
+      ) {
+        installSelectedMarketPlugin()
+        consumeModalKey(evt)
+        return
+      }
       const steppedMarket = stepListIndexWithMomentum(evt, marketIdx(), marketRows().length, {
         pageSize: 6,
-        readOnlyKeys: false,
+        readOnlyKeys: !marketFilterFocused(),
       })
       if (steppedMarket !== null) {
         setMarketIdx(steppedMarket)
+        setMarketFilterFocused(false)
         consumeModalKey(evt)
       }
       return
@@ -2426,14 +2608,24 @@ function PluginsAndSettingsModal(props: {
       }
     }
     if (tab() === 'market') {
+      if (editingMarketIndexes()) {
+        return {
+          secondary: [],
+          primary: [
+            { label: en ? 'save URLs' : '保存索引源', key: 'enter', onPress: commitMarketIndexes },
+            { label: en ? 'cancel' : '取消', key: 'esc', onPress: () => setEditingMarketIndexes(false) },
+          ],
+        }
+      }
       return {
         secondary: [
           { label: en ? 'select' : '选择', key: '↑/↓' },
+          { label: en ? 'index URLs' : '市场索引源', key: 'u', onPress: openMarketIndexEditor },
           { label: en ? 'refresh' : '刷新', key: 'ctrl+r' },
           { label: en ? 'section' : '切换分栏', key: 'tab' },
         ],
         primary: [
-          { label: en ? 'install' : '安装', key: 'enter', onPress: installSelectedMarketPlugin },
+          { label: en ? 'install' : '安装', key: 'enter/i', onPress: installSelectedMarketPlugin },
           { label: en ? 'close' : '关闭', key: 'esc', onPress: requestClose },
         ],
       }
@@ -2537,6 +2729,9 @@ function PluginsAndSettingsModal(props: {
                   setEditSeed('')
                   setInstallSpec('')
                   setInstallingBundle(false)
+                  setEditingMarketIndexes(false)
+                  setMarketIndexesDraft('')
+                  setMarketIndexesSeed('')
                   setLocalSettingsErr('')
                   props.onDirtyChange?.(false)
                   if (target === 'modal') props.onClose()
@@ -2612,19 +2807,47 @@ function PluginsAndSettingsModal(props: {
           </Match>
 
           <Match when={tab() === 'market'}>
-            <ModalFilterInput
-              value={marketQuery()}
-              placeholder={
-                props.isEn ? 'Search plugin market by package name or keyword' : '搜索插件市场包名、标题或关键词'
+            <Show
+              when={!editingMarketIndexes()}
+              fallback={
+                <ModalFilterInput
+                  prefix={props.isEn ? 'Index URLs:' : '市场索引源:'}
+                  value={marketIndexesDraft()}
+                  placeholder={
+                    props.isEn
+                      ? 'Enter comma-separated plugin market index URLs'
+                      : '输入插件市场索引 JSON URL（多个用逗号分隔）'
+                  }
+                  palette={props.palette}
+                  onInput={setMarketIndexesDraft}
+                  onSubmit={commitMarketIndexes}
+                />
               }
-              palette={props.palette}
-              onInput={(val) => {
-                setMarketQuery(val)
-                setMarketIdx(0)
-                runMarketSearch(val)
-              }}
-              onSubmit={installSelectedMarketPlugin}
-            />
+            >
+              <ModalFilterInput
+                value={marketQuery()}
+                focused={marketFilterFocused()}
+                placeholder={
+                  props.isEn ? 'Search plugin market by package name or keyword' : '搜索插件市场包名、标题或关键词'
+                }
+                palette={props.palette}
+                onMouseDown={() => setMarketFilterFocused(true)}
+                onInput={(val) => {
+                  setMarketQuery(val)
+                  setMarketIdx(0)
+                  setMarketFilterFocused(true)
+                  runMarketSearch(val)
+                }}
+                onSubmit={installSelectedMarketPlugin}
+              />
+            </Show>
+            <Show when={marketWarningText().length > 0}>
+              <box backgroundColor={props.palette.bgElevated} paddingLeft={2} paddingRight={2} width="100%">
+                <text fg={props.palette.fgWarning} wrapMode="word">
+                  {`⚠ ${marketWarningText()}`}
+                </text>
+              </box>
+            </Show>
             <Show
               when={marketRows().length > 0}
               fallback={
@@ -2665,6 +2888,7 @@ function PluginsAndSettingsModal(props: {
                         rightColor={statusColor}
                         maxCols={rowCols()}
                         onSelect={() => {
+                          setMarketFilterFocused(false)
                           if (entry.index === clampModalIndex(marketIdx(), marketRows().length)) installSelectedMarketPlugin()
                           else setMarketIdx(entry.index)
                         }}
@@ -2736,7 +2960,7 @@ function PluginsAndSettingsModal(props: {
                   truncate={true}
                 >
                   {activeNavNode()
-                    ? `${activeNavNode()!.entry.pluginName}${activeNavNode()!.depth > 0 ? ` · ${activeNavNode()!.label}` : ` (${activeNavNode()!.entry.patchId})`}`
+                    ? `${activeNavNode()!.entry.pluginName}${activeNavNode()!.depth > 0 ? ` · ${activeNavNode()!.label}` : ` (${formatConfigEntryTitle(activeNavNode()!.entry)})`}`
                     : props.isEn
                       ? 'Select a plugin or group'
                       : '请选择插件或配置分组'}
@@ -2935,10 +3159,44 @@ function TasksAndSchedulesModal(props: {
   const teamTasks = createMemo(() =>
     (fleet()?.teamTasks ?? []).filter((t) => t.status !== 'deleted'),
   )
-  const jobAndWorkflowRows = createMemo<readonly JobOrWorkflowEntry[]>(() => [
-    ...(fleet()?.jobs ?? []).map((job): JobOrWorkflowEntry => ({ kind: 'job', job })),
-    ...(fleet()?.workflows ?? []).map((wf): JobOrWorkflowEntry => ({ kind: 'workflow', wf })),
-  ])
+  const shouldResumeModalGoal = (goal: GoalSummaryView): boolean =>
+    goal.phase === 'paused' || goal.phase === 'blocked' || goal.activation === 'disarmed'
+
+  const teamBoardWarnings = createMemo<readonly string[]>(() => {
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const task of teamTasks()) {
+      for (const warn of task.writeScopeWarnings ?? []) {
+        const clean = warn.trim()
+        if (clean.length > 0 && !seen.has(clean)) {
+          seen.add(clean)
+          out.push(clean)
+        }
+      }
+    }
+    return out
+  })
+
+  const jobAndWorkflowRows = createMemo<readonly JobOrWorkflowEntry[]>(() => {
+    const wfs = fleet()?.workflows ?? []
+    const wfJobIds = new Set<string>()
+    const wfNames = new Set<string>()
+    for (const wf of wfs) {
+      if (wf.jobId) wfJobIds.add(wf.jobId)
+      if (wf.runId) wfJobIds.add(wf.runId)
+      if (wf.name) wfNames.add(wf.name)
+    }
+    const dedupedJobs = (fleet()?.jobs ?? []).filter((job) => {
+      if (job.kind !== 'workflow') return true
+      if (wfJobIds.has(job.jobId)) return false
+      if (job.label && wfNames.has(job.label)) return false
+      return true
+    })
+    return [
+      ...dedupedJobs.map((job): JobOrWorkflowEntry => ({ kind: 'job', job })),
+      ...wfs.map((wf): JobOrWorkflowEntry => ({ kind: 'workflow', wf })),
+    ]
+  })
   const schedules = createMemo(() => fleet()?.schedules ?? [])
 
   const currentLen = createMemo(() =>
@@ -3089,7 +3347,8 @@ function TasksAndSchedulesModal(props: {
       return
     }
     if (tab() === 'goals' && isModalEnterKey(evt) && fleet()?.activeGoal) {
-      void props.bridge.pauseResumeGoal?.(fleet()!.activeGoal!.phase === 'paused' ? 'resume' : 'pause')
+      const goal = fleet()!.activeGoal!
+      void props.bridge.pauseResumeGoal?.(shouldResumeModalGoal(goal) ? 'resume' : 'pause')
       consumeModalKey(evt)
       return
     }
@@ -3099,7 +3358,9 @@ function TasksAndSchedulesModal(props: {
       if (isModalEnterKey(evt)) {
         if (sub.sessionId) {
           props.onClose()
-          void props.bridge.switchSession(sub.sessionId)
+          if (props.bridge.inspectSubagent) {
+            void props.bridge.inspectSubagent(sub.sessionId)
+          }
         }
         consumeModalKey(evt)
         return
@@ -3128,6 +3389,8 @@ function TasksAndSchedulesModal(props: {
       if (entry?.kind === 'job' && entry.job.status === 'running') {
         setConfirmCursor(0)
         setPendingConfirm({ kind: 'kill-job', id: entry.job.jobId, label: entry.job.label })
+      } else if (entry?.kind === 'workflow' && entry.wf.status === 'running') {
+        void props.bridge.cancelWorkflowRun?.(entry.wf.runId)
       }
       consumeModalKey(evt)
       return
@@ -3174,7 +3437,7 @@ function TasksAndSchedulesModal(props: {
           { label: en ? 'section' : '切换分栏', key: 'tab' },
         ],
         primary: [
-          { label: en ? 'open session' : '进入会话', key: 'enter' },
+          { label: en ? 'inspect' : '查看会话', key: 'enter' },
           { label: en ? 'close' : '关闭', key: 'esc' },
         ],
       }
@@ -3314,7 +3577,17 @@ function TasksAndSchedulesModal(props: {
           >
             <box flexDirection="column" backgroundColor={props.palette.bgElevated} paddingLeft={2} paddingRight={2}>
               <text fg={props.palette.fgAccent} attributes={TextAttributes.BOLD} wrapMode="word">
-                {`(${localizeGoalPhase(fleet()?.activeGoal?.phase, props.isEn)}) ${fleet()?.activeGoal?.objective ?? ''} · ${fleet()?.activeGoal?.roundsStarted ?? 0}/${fleet()?.activeGoal?.maxGoalRounds ?? 0}`}
+                {(() => {
+                  const goal = fleet()!.activeGoal!
+                  const disarmedTag =
+                    goal.phase === 'active' && goal.activation === 'disarmed'
+                      ? (props.isEn ? ' · disarmed' : ' · 待唤醒')
+                      : ''
+                  const actionHint = shouldResumeModalGoal(goal)
+                    ? (props.isEn ? '[Enter: Resume]' : '[Enter: 继续]')
+                    : (props.isEn ? '[Enter: Pause]' : '[Enter: 暂停]')
+                  return `(${localizeGoalPhase(goal.phase, props.isEn)}${disarmedTag}) ${goal.objective} · ${goal.roundsStarted}/${goal.maxGoalRounds} · ${actionHint}`
+                })()}
               </text>
               <Show when={Boolean(fleet()?.activeGoal?.blockedReason)}>
                 <text fg={props.palette.fgWarning} wrapMode="word">
@@ -3385,10 +3658,18 @@ function TasksAndSchedulesModal(props: {
                     <ModalSelectableRow
                       active={steeringSessionId() === null && entry.index === activeIdx()}
                       current={sub.status === 'running' || Boolean(sub.activeTurn)}
-                      left={`${sub.name}${sub.role ? ` (${sub.role})` : ''}${sub.teamName ? ` · ${sub.teamName}` : ''}`}
-                      right={`${localizeJobOrSubagentStatus(sub.status, props.isEn)}${elapsedSuffix}${sub.model ? ` · ${sub.model}` : ''}`}
+                      left={`${sub.name}${sub.role ? ` (${sub.role})` : ''}${sub.label ? ` · ${sub.label}` : ''}${sub.teamName ? ` · ${sub.teamName}` : ''}`}
+                      right={`${localizeJobOrSubagentStatus(sub.status, props.isEn)}${sub.continuable ? (props.isEn ? ' · continuable' : ' · 可续接') : ''}${elapsedSuffix}${sub.model ? ` · ${sub.model}` : ''}`}
                       palette={props.palette}
                       maxCols={rowCols()}
+                      onSelect={() => {
+                        if (entry.index === activeIdx() && sub.sessionId && props.bridge.inspectSubagent) {
+                          props.onClose()
+                          void props.bridge.inspectSubagent(sub.sessionId)
+                        } else {
+                          setSelected(entry.index)
+                        }
+                      }}
                     />
                   )
                 }}
@@ -3447,25 +3728,41 @@ function TasksAndSchedulesModal(props: {
                   const t = entry.item
                   const marker =
                     t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '▶' : '·'
-                  const ownerText = t.ownerName ? ` · @${t.ownerName}` : ''
+                  const ownerLabel = t.ownerName || t.ownerId
+                  const ownerText = ownerLabel ? ` · @${ownerLabel}` : ''
+                  const readyBadge = t.ready ? (props.isEn ? ' [ready]' : ' [就绪]') : ''
                   const blockedText =
                     t.blockedBy.length > 0
                       ? (props.isEn ? ` · blocked(${t.blockedBy.length})` : ` · 依赖(${t.blockedBy.length})`)
                       : ''
                   const scopeText =
                     t.writeScopes.length > 0 ? ` · [${t.writeScopes.slice(0, 2).join(', ')}]` : ''
+                  const hasScopeWarn = (t.writeScopeWarnings?.length ?? 0) > 0
                   return (
                     <ModalSelectableRow
                       active={entry.index === activeIdx()}
-                      left={`${marker} ${t.subject}${ownerText}`}
-                      right={`${localizeTeamTaskStatus(t.status, props.isEn)}${blockedText}${scopeText}`}
+                      left={`${marker} ${t.subject}${ownerText}${readyBadge}`}
+                      right={`${hasScopeWarn ? '⚠ ' : ''}${localizeTeamTaskStatus(t.status, props.isEn)}${blockedText}${scopeText}`}
+                      rightColor={hasScopeWarn ? props.palette.fgWarning : undefined}
                       palette={props.palette}
                       maxCols={rowCols()}
+                      onSelect={() => setSelected(entry.index)}
                     />
                   )
                 }}
               </For>
             </box>
+            <Show when={teamBoardWarnings().length > 0}>
+              <box flexDirection="column" backgroundColor={props.palette.bgElevated} paddingLeft={2} paddingRight={2}>
+                <For each={teamBoardWarnings()}>
+                  {(warn) => (
+                    <text fg={props.palette.fgWarning} wrapMode="word">
+                      {`⚠ ${warn}`}
+                    </text>
+                  )}
+                </For>
+              </box>
+            </Show>
             <Show when={Boolean(selectedTeamTask())}>
               <ModalDetailCaption
                 text={
@@ -3528,7 +3825,7 @@ function TasksAndSchedulesModal(props: {
                       active={entry.index === activeIdx()}
                       current={wf.status === 'running'}
                       left={`[PTC] ${wf.name}${phaseSuffix}`}
-                      right={`${localizeJobOrSubagentStatus(wf.status, props.isEn)} · ${props.isEn ? 'agents' : '代理'} ${wf.activeAgents}/${wf.totalAgents}`}
+                      right={`${localizeJobOrSubagentStatus(wf.status, props.isEn)} · ${props.isEn ? 'agents' : '代理'} ${wf.activeAgents}/${wf.totalAgents}${wf.status === 'running' ? (props.isEn ? ' · x cancel' : ' · x 取消') : ''}`}
                       palette={props.palette}
                       maxCols={rowCols()}
                     />
@@ -3588,6 +3885,7 @@ export function ModalOverlayHost(props: {
   subview?: string
   itemId?: string
   onOpenDialog: (dialog: ActiveDialogKind) => void
+  onStageSkill?: (stagedText: string) => void
   onDirtyChange?: (dirty: boolean) => void
   onClose: () => void
 }): JSX.Element {
@@ -3610,6 +3908,7 @@ export function ModalOverlayHost(props: {
           itemId={effectiveItemId()}
           onDirtyChange={props.onDirtyChange}
           onOpenDialog={props.onOpenDialog}
+          onStageSkill={props.onStageSkill}
           onClose={props.onClose}
         />
       }

@@ -938,13 +938,15 @@ function CommandPaletteModal(props: {
 
     const dynamicRows: PaletteActionRow[] = props.bridge.state.commands.map((cmd) => {
       const localized = localizeDynamicSlashCommand(cmd, en)
+      const isSkill = Boolean(cmd.isSkill)
+      const skillBadge = isSkill ? (en ? ' [skill]' : ' [技能]') : ''
       return {
         id: `cmd:${cmd.name}`,
         category: catCommands,
-        title: localized.title,
+        title: `${localized.title}${skillBadge}`,
         subtitle: localized.subtitle,
         shortcut: `/${cmd.name}`,
-        searchText: `/${cmd.name} ${cmd.name} ${localized.title} ${localized.subtitle}`,
+        searchText: `/${cmd.name} ${cmd.name} ${localized.title} ${localized.subtitle}${isSkill ? ' skill 技能' : ''}`,
         run: () => {
           const raw = query().trim()
           const line = raw.startsWith(`/${cmd.name} `) || raw === `/${cmd.name}` ? raw : `/${cmd.name}`
@@ -1234,9 +1236,15 @@ function SessionsModal(props: {
       return
     }
     setImportError('')
+    props.bridge.clearInlineError?.('prompt')
     void props.bridge
       .importDeepseekChatArchive(clean)
       .then(() => {
+        const inlineErr = props.bridge.state.inlineErrors?.prompt?.trim() ?? ''
+        if (inlineErr.length > 0) {
+          setImportError(inlineErr)
+          return
+        }
         setArchivePath('')
         props.onClose()
       })
@@ -1386,10 +1394,18 @@ function SessionsModal(props: {
         return
       }
       if (!evt.ctrl && !evt.meta && evt.name === 'f') {
-        const row = outlineRows()[activeIdx()]
+        const idx = activeIdx()
+        const rows = outlineRows()
+        const row = rows[idx]
         if (row) {
+          const nextRow = rows[idx + 1]
+          const forkAtSeq = nextRow
+            ? Math.max(row.seq, nextRow.seq - 1)
+            : rows.length === 1 && props.bridge.state.transcript.length === 0 && row.seq > 0
+              ? row.seq
+              : undefined
           props.onClose()
-          void props.bridge.forkSession?.(props.bridge.state.sessionId, row.seq)
+          void props.bridge.forkSession?.(props.bridge.state.sessionId, forkAtSeq)
         }
         consumeModalKey(evt)
       }
@@ -1455,7 +1471,7 @@ function SessionsModal(props: {
       title={props.isEn ? 'Sessions & Outline' : '会话与轮次大纲'}
       positionText={tab() !== 'import' ? formatListPositionIndicator(activeIdx(), activeCount(), props.isEn) : undefined}
       listLength={totalBaseCount()}
-      errorText={tab() === 'import' ? importError() : undefined}
+      errorText={tab() === 'import' ? (importError() || props.bridge.state.inlineErrors?.prompt || undefined) : undefined}
       onDismiss={requestClose}
       footerActions={footerActions()}
     >
@@ -1640,12 +1656,12 @@ function SessionsModal(props: {
         <Match when={tab() === 'import'}>
           <text fg={props.palette.fgMuted} wrapMode="word">
             {props.isEn
-              ? 'Import an exported DeepSeek chat archive (.json or .zip) into local sessions.'
-              : '输入导出的 DeepSeek 对话归档文件路径（.json 或 .zip）以导入为本地会话。'}
+              ? 'Import an exported DeepSeek v3 .zip chat archive (deepseek-chat-*.zip, or .json) into local sessions.'
+              : '输入导出的 DeepSeek v3 .zip 对话归档文件（deepseek-chat-*.zip 或 .json）以导入为本地会话。'}
           </text>
           <ModalFilterInput
             value={archivePath()}
-            placeholder="/path/to/deepseek-conversations.json"
+            placeholder="/path/to/deepseek-chat-*.zip (/path/to/deepseek-conversations.json)"
             palette={props.palette}
             onInput={(val) => {
               setArchivePath(val)
@@ -1887,7 +1903,18 @@ function ModelsAndEffortModal(props: {
   onClose: () => void
 }): JSX.Element {
   const [tab, setTab] = createSignal<'models' | 'effort' | 'presets'>(resolveModelsTab(props.subview))
-  const [query, setQuery] = createSignal('')
+  const [query, setQuery] = createSignal(props.bridge.state.modelPickerQuery ?? '')
+  let lastSyncedPickerQuery = props.bridge.state.modelPickerQuery ?? ''
+  createEffect(() => {
+    const nextPickerQuery = props.bridge.state.modelPickerQuery ?? ''
+    if (nextPickerQuery !== lastSyncedPickerQuery) {
+      lastSyncedPickerQuery = nextPickerQuery
+      setQuery(nextPickerQuery)
+      setProviderIdx(0)
+      setModelIdx(0)
+      setDetailIdx(0)
+    }
+  })
   const [filterFocused, setFilterFocused] = createSignal(true)
   const [focusedPane, setFocusedPane] = createSignal<'provider' | 'model' | 'variant'>('model')
   const [providerIdx, setProviderIdx] = createSignal(0)
@@ -1998,7 +2025,9 @@ function ModelsAndEffortModal(props: {
     return cur
   })
 
-  const hasAgentPresets = createMemo(() => (props.bridge.state.availablePresets?.length ?? 0) > 0)
+  const availableAgentPresets = createMemo(() => props.bridge.state.availablePresets ?? [])
+  const hasAgentPresets = createMemo(() => availableAgentPresets().length > 0)
+  const isPresetLocked = createMemo(() => props.bridge.state.presetLocked === true)
   const presetRows = createMemo(() => {
     const permCatalog = props.bridge.state.permissionPresetOptions
     const permRows =
@@ -2112,6 +2141,13 @@ function ModelsAndEffortModal(props: {
     if (preset.kind === 'permission') {
       if (props.bridge.setPermissionPreset) void props.bridge.setPermissionPreset(preset.id)
       else void props.bridge.submitInput(`/permission ${preset.id}`)
+    } else if (isPresetLocked()) {
+      props.bridge.pushToast?.(
+        props.isEn
+          ? 'Agent preset is locked after Turn 1'
+          : '首轮对话后已锁定 Agent 预设，不可中途切换',
+        2500,
+      )
     } else if (props.bridge.setAgentPreset) {
       void props.bridge.setAgentPreset(preset.id)
     }
@@ -2492,22 +2528,52 @@ function ModelsAndEffortModal(props: {
           </Show>
         </Match>
         <Match when={tab() === 'presets'}>
+          <Show when={isPresetLocked()}>
+            <box backgroundColor={props.palette.bgElevated} paddingLeft={2} paddingRight={2} width="100%">
+              <text fg={props.palette.fgWarning} wrapMode="word">
+                {props.isEn
+                  ? 'Agent Preset: [Locked after Turn 1] — preset switching is disabled after conversation begins'
+                  : 'Agent 预设: [首轮对话后已锁定] — 首轮对话开始后不可切换 Agent 预设'}
+              </text>
+            </box>
+          </Show>
+          <Show when={availableAgentPresets().length === 0}>
+            <box paddingLeft={2} paddingRight={2} width="100%">
+              <text fg={props.palette.fgMuted} wrapMode="word">
+                {props.isEn
+                  ? 'No custom Agent presets registered in current profile'
+                  : '当前配置未注册自定义 Agent 预设'}
+              </text>
+            </box>
+          </Show>
           <box flexDirection="column" width="100%">
             <For each={presetRows()}>
-              {(row, idx) => (
-                <ModalSelectableRow
-                  active={idx() === activeIdx()}
-                  current={row.active}
-                  left={row.label}
-                  right={row.active ? (props.isEn ? 'active' : '当前') : ''}
-                  palette={props.palette}
-                  maxCols={rowCols()}
-                  onSelect={() => {
-                    if (idx() === activeIdx()) applySelection()
-                    else setSelected(idx())
-                  }}
-                />
-              )}
+              {(row, idx) => {
+                const lockedAgent = () => row.kind === 'agent' && isPresetLocked()
+                const rightBadge = () => {
+                  if (lockedAgent()) {
+                    const lockText = props.isEn ? '[Locked after Turn 1]' : '[首轮对话后已锁定]'
+                    return row.active ? `${props.isEn ? 'active' : '当前'} · ${lockText}` : lockText
+                  }
+                  return row.active ? (props.isEn ? 'active' : '当前') : ''
+                }
+                return (
+                  <ModalSelectableRow
+                    active={idx() === activeIdx()}
+                    current={row.active}
+                    left={row.label}
+                    right={rightBadge()}
+                    leftColor={lockedAgent() ? props.palette.fgMuted : undefined}
+                    rightColor={lockedAgent() ? props.palette.fgWarning : undefined}
+                    palette={props.palette}
+                    maxCols={rowCols()}
+                    onSelect={() => {
+                      if (idx() === activeIdx()) applySelection()
+                      else setSelected(idx())
+                    }}
+                  />
+                )
+              }}
             </For>
           </box>
           <Show when={Boolean(presetRows()[activeIdx()]?.description)}>
@@ -2691,6 +2757,7 @@ function SkillsCatalogModal(props: {
   width: number
   height: number
   isEn: boolean
+  onStageSkill?: (stagedText: string) => void
   onClose: () => void
 }): JSX.Element {
   const [query, setQuery] = createSignal('')
@@ -2704,6 +2771,20 @@ function SkillsCatalogModal(props: {
   })
   const activeIdx = createMemo(() => clampModalIndex(selected(), filtered().length))
   const currentSkill = createMemo(() => filtered()[activeIdx()])
+
+  const stageSelectedSkill = (): void => {
+    const skill = currentSkill()
+    if (!skill) {
+      props.onClose()
+      return
+    }
+    if (skill.userInvocable === false) {
+      return
+    }
+    const staged = `/${skill.name} `
+    props.onClose()
+    props.onStageSkill?.(staged)
+  }
 
   useKeyboard((evt: KeyEvent) => {
     if (evt.name === 'escape') {
@@ -2738,7 +2819,10 @@ function SkillsCatalogModal(props: {
           { label: props.isEn ? 'browse' : '浏览', key: '↑/↓' },
           { label: props.isEn ? 'refresh' : '刷新', key: 'ctrl+r' },
         ],
-        primary: [{ label: props.isEn ? 'close' : '关闭', key: 'esc' }],
+        primary: [
+          { label: props.isEn ? 'stage /skill' : '填入 /技能', key: 'enter', onPress: stageSelectedSkill },
+          { label: props.isEn ? 'close' : '关闭', key: 'esc', onPress: props.onClose },
+        ],
       }}
     >
       <ModalFilterInput
@@ -2749,7 +2833,7 @@ function SkillsCatalogModal(props: {
           setQuery(val)
           setSelected(0)
         }}
-        onSubmit={() => props.onClose()}
+        onSubmit={stageSelectedSkill}
       />
       <Show
         when={filtered().length > 0}
@@ -2761,16 +2845,27 @@ function SkillsCatalogModal(props: {
       >
         <box flexDirection="column" width="100%">
           <For each={sliceModalWindow(filtered(), activeIdx(), 8)}>
-            {(entry) => (
-              <ModalSelectableRow
-                active={entry.index === activeIdx()}
-                left={entry.item.name}
-                right={entry.item.source ?? ''}
-                palette={props.palette}
-                maxCols={rowCols()}
-                onSelect={() => setSelected(entry.index)}
-              />
-            )}
+            {(entry) => {
+              const invocable = () => entry.item.userInvocable !== false
+              const sourceText = () => entry.item.source ?? ''
+              const badgeText = () =>
+                invocable()
+                  ? `/${entry.item.name}${sourceText() ? ` · ${sourceText()}` : ''}`
+                  : `${props.isEn ? 'model-only' : '仅模型调用'}${sourceText() ? ` · ${sourceText()}` : ''}`
+              return (
+                <ModalSelectableRow
+                  active={entry.index === activeIdx()}
+                  left={entry.item.name}
+                  right={badgeText()}
+                  palette={props.palette}
+                  maxCols={rowCols()}
+                  onSelect={() => {
+                    if (entry.index === activeIdx()) stageSelectedSkill()
+                    else setSelected(entry.index)
+                  }}
+                />
+              )
+            }}
           </For>
         </box>
         <ModalDetailCaption text={currentSkill()?.description ?? ''} palette={props.palette} />
@@ -2823,6 +2918,23 @@ function McpServersModal(props: {
       consumeModalKey(evt)
       return
     }
+    const openMcpConfigInSettings = (): void => {
+      void props.bridge.refreshPluginConfigs()
+      if (props.bridge.openModalWithRoute) {
+        props.bridge.openModalWithRoute({
+          surface: 'plugins',
+          subview: 'settings',
+          itemId: 'include:mcp-manager',
+        })
+      } else {
+        props.bridge.setActiveDialog('plugins', 'settings', 'include:mcp-manager')
+      }
+    }
+    if (!evt.ctrl && !evt.meta && evt.name === 'c') {
+      openMcpConfigInSettings()
+      consumeModalKey(evt)
+      return
+    }
     const stepped = stepListIndexWithMomentum(evt, activeIdx(), servers().length, {
       pageSize: 6,
       readOnlyKeys: true,
@@ -2832,8 +2944,23 @@ function McpServersModal(props: {
       consumeModalKey(evt)
       return
     }
+    const target = servers()[activeIdx()]
+    if (!evt.ctrl && !evt.meta && evt.name === 'a') {
+      if (target) void props.bridge.authorizeMcpServer?.(target.name, 'start')
+      consumeModalKey(evt)
+      return
+    }
+    if (!evt.ctrl && !evt.meta && evt.name === 'x') {
+      if (target) void props.bridge.authorizeMcpServer?.(target.name, 'cancel')
+      consumeModalKey(evt)
+      return
+    }
+    if (!evt.ctrl && !evt.meta && evt.name === 'o') {
+      if (target) void props.bridge.authorizeMcpServer?.(target.name, 'signout')
+      consumeModalKey(evt)
+      return
+    }
     if (isModalEnterKey(evt) || (!evt.ctrl && !evt.meta && evt.name === 'r')) {
-      const target = servers()[activeIdx()]
       if (target) void props.bridge.restartMcpServer?.(target.name)
       consumeModalKey(evt)
     }
@@ -2851,8 +2978,25 @@ function McpServersModal(props: {
       onDismiss={props.onClose}
       footerActions={{
         secondary: [
-          { label: props.isEn ? 'select' : '选择', key: '↑/↓' },
-          { label: props.isEn ? 'refresh' : '刷新', key: 'ctrl+r' },
+          { label: props.isEn ? 'auth' : '授权', key: 'a' },
+          { label: props.isEn ? 'cancel' : '取消授权', key: 'x' },
+          { label: props.isEn ? 'signout' : '登出', key: 'o' },
+          {
+            label: props.isEn ? 'config' : '配置',
+            key: 'c',
+            onPress: () => {
+              void props.bridge.refreshPluginConfigs()
+              if (props.bridge.openModalWithRoute) {
+                props.bridge.openModalWithRoute({
+                  surface: 'plugins',
+                  subview: 'settings',
+                  itemId: 'include:mcp-manager',
+                })
+              } else {
+                props.bridge.setActiveDialog('plugins', 'settings', 'include:mcp-manager')
+              }
+            },
+          },
         ],
         primary: [
           { label: props.isEn ? 'restart' : '重启服务', key: 'enter' },
@@ -3520,9 +3664,15 @@ function ImagePreviewModal(props: {
 
     for (const item of props.bridge.state.transcript) {
       if (item.kind === 'user' || item.kind === 'assistant') {
-        for (const img of item.images ?? []) pushUnique(toPreviewEntryFromTranscriptImage(img))
+        for (const img of item.images ?? []) {
+          if (img.offloaded === true) continue
+          pushUnique(toPreviewEntryFromTranscriptImage(img))
+        }
       } else if (item.kind === 'tool') {
-        for (const img of item.card.images ?? []) pushUnique(toPreviewEntryFromTranscriptImage(img))
+        for (const img of item.card.images ?? []) {
+          if (img.offloaded === true) continue
+          pushUnique(toPreviewEntryFromTranscriptImage(img))
+        }
       } else if (item.kind === 'deliverables') {
         for (const f of item.files) {
           if (!f.isImage) continue
@@ -3935,6 +4085,7 @@ export function CoreModalSwitch(props: {
   itemId?: string
   onDirtyChange?: (dirty: boolean) => void
   onOpenDialog: (dialog: ActiveDialogKind) => void
+  onStageSkill?: (stagedText: string) => void
   onClose: () => void
 }): JSX.Element {
   const isEn = createMemo(() => (props.locale ?? props.bridge.state.locale ?? 'zh-CN') === 'en-US')
@@ -3998,6 +4149,7 @@ export function CoreModalSwitch(props: {
           width={props.width}
           height={props.height}
           isEn={isEn()}
+          onStageSkill={props.onStageSkill}
           onClose={props.onClose}
         />
       </Match>

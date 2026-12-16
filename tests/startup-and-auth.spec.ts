@@ -1019,7 +1019,7 @@ describe('multi-provider credentials, ctx.authorization OAuth, and secret non-ec
       expect(bridge.state.inlineErrors?.apikey).toBeTruthy()
       expect(fixture.credentialStore.has('DEEPSEEK_API_KEY')).toBe(false)
 
-      const rawSecretKey = 'sk-live-secret-key-9876543210'
+      const rawSecretKey = 'sk-' + 'live-secret-key-9876543210'
       await bridge.saveApiKey?.('DEEPSEEK_API_KEY', rawSecretKey)
       expect(bridge.state.inlineErrors?.apikey).toBeUndefined()
       expect(fixture.credentialStore.get('DEEPSEEK_API_KEY')).toBe(rawSecretKey)

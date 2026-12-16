@@ -93,15 +93,43 @@ const UNORDERED_ITEM_PATTERN = /^(\s*)[-*+]\s+(.+)$/
 const ORDERED_ITEM_PATTERN = /^(\s*)(\d+)[.)]\s+(.+)$/
 
 const INLINE_TOKEN_PATTERN =
-  /(`+)([^`\n]+?)\1|\*\*([^*\n]+?)\*\*|__([^_\n]+?)__|\[([^\]\n]+)\]\(([^)\s]+)\)|\*([^*\n]+?)\*/g
+  /(`+)([^`\n]+?)\1|\*\*([^*\n]+?)\*\*|__([^_\n]+?)__|(!?)\[([^\]\n]*)\]\((<[^>\r\n]+>|[^)\s]+)\)|\*([^*\n]+?)\*/g
 
 function scrubDanglingTripleBackticks(value: string): string {
   return value.includes('```') ? value.replace(/`{3,}/g, '') : value
 }
 
+function stripAngleBrackets(rawTarget: string): string {
+  const trimmed = rawTarget.trim()
+  if (trimmed.startsWith('<') && trimmed.endsWith('>') && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).trim()
+  }
+  return trimmed
+}
+
+function extractTargetBasename(cleanTarget: string): string {
+  const withoutQuery = (cleanTarget.split(/[?#]/)[0] ?? cleanTarget).replace(/\\/g, '/')
+  const segments = withoutQuery.split('/').filter((seg) => seg.length > 0)
+  return segments[segments.length - 1] ?? cleanTarget
+}
+
+function normalizeInlineHref(cleanTarget: string): string {
+  if (cleanTarget.length === 0) return ''
+  if (cleanTarget.startsWith('/')) {
+    return encodeURI(`file://${cleanTarget}`)
+  }
+  if (/^[A-Za-z]:[\\/]/.test(cleanTarget)) {
+    return encodeURI(`file:///${cleanTarget.replace(/\\/g, '/')}`)
+  }
+  if (/^file:\/\//i.test(cleanTarget) && /\s/.test(cleanTarget)) {
+    return encodeURI(cleanTarget)
+  }
+  return cleanTarget
+}
+
 function formatCompactLinkTargetHint(label: string, rawUrl: string): string | undefined {
   const cleanLabel = label.trim()
-  const cleanUrl = rawUrl.trim().replace(/^<|>$/g, '')
+  const cleanUrl = stripAngleBrackets(rawUrl)
   if (cleanUrl.length === 0) return undefined
   if (
     cleanLabel === cleanUrl ||
@@ -160,9 +188,10 @@ function parseInlineSpans(raw: string): readonly InlineSpan[] {
     const codeBody = match[2]
     const boldAsterisk = match[3]
     const boldUnderscore = match[4]
-    const linkLabel = match[5]
-    const linkTarget = match[6]
-    const italicAsterisk = match[7]
+    const bangPrefix = match[5]
+    const linkLabel = match[6]
+    const linkTarget = match[7]
+    const italicAsterisk = match[8]
 
     if (codeBody !== undefined) {
       spans.push({ kind: 'code', text: codeBody })
@@ -171,16 +200,35 @@ function parseInlineSpans(raw: string): readonly InlineSpan[] {
         kind: 'bold',
         text: scrubDanglingTripleBackticks(boldAsterisk ?? boldUnderscore ?? ''),
       })
-    } else if (linkLabel !== undefined) {
-      const cleanedLabel = scrubDanglingTripleBackticks(linkLabel)
-      const cleanedUrl = (linkTarget ?? '').trim()
-      const targetHint = formatCompactLinkTargetHint(cleanedLabel, cleanedUrl)
-      spans.push({
-        kind: 'link',
-        text: cleanedLabel,
-        ...(cleanedUrl.length > 0 ? { url: cleanedUrl } : {}),
-        ...(targetHint !== undefined ? { targetHint } : {}),
-      })
+    } else if (linkLabel !== undefined && linkTarget !== undefined) {
+      const isImage = bangPrefix === '!'
+      const cleanedLabel = scrubDanglingTripleBackticks(linkLabel).trim()
+      const strippedTarget = stripAngleBrackets(linkTarget)
+      const normalizedUrl = normalizeInlineHref(strippedTarget)
+      const basename = extractTargetBasename(strippedTarget)
+
+      if (isImage) {
+        const badgeBody =
+          cleanedLabel.length > 0
+            ? basename.length > 0 && basename !== cleanedLabel
+              ? `${cleanedLabel} · ${basename}`
+              : cleanedLabel
+            : basename || strippedTarget
+        spans.push({
+          kind: 'link',
+          text: `[Image: ${badgeBody}]`,
+          ...(normalizedUrl.length > 0 ? { url: normalizedUrl } : {}),
+        })
+      } else {
+        const displayLabel = cleanedLabel.length > 0 ? cleanedLabel : basename || strippedTarget
+        const targetHint = formatCompactLinkTargetHint(displayLabel, strippedTarget)
+        spans.push({
+          kind: 'link',
+          text: displayLabel,
+          ...(normalizedUrl.length > 0 ? { url: normalizedUrl } : {}),
+          ...(targetHint !== undefined ? { targetHint } : {}),
+        })
+      }
     } else if (italicAsterisk !== undefined) {
       spans.push({ kind: 'italic', text: scrubDanglingTripleBackticks(italicAsterisk) })
     }

@@ -7,8 +7,10 @@
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -316,6 +318,7 @@ export function redactSensitiveText(text: string, trackedSecrets?: Iterable<stri
   if (text.length === 0) return text
   let out = text
     .replace(/([?&](?:code|state|access_token|refresh_token)=)[^&\s#]+/gi, '$1[REDACTED]')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED_BEARER]')
     .replace(/\b(sk-[A-Za-z0-9_-]{12,})\b/g, '[REDACTED_API_KEY]')
   if (trackedSecrets !== undefined) {
     for (const secret of trackedSecrets) if (secret.length >= 6 && out.includes(secret)) out = out.split(secret).join('[REDACTED]')
@@ -645,6 +648,7 @@ function tryPipeToLocalClipboardCommand(command: string, args: readonly string[]
 async function copyViaLocalOsCommand(text: string): Promise<boolean> {
   if (process.platform === 'darwin') return tryPipeToLocalClipboardCommand('pbcopy', [], text)
   if (process.platform === 'win32') return tryPipeToLocalClipboardCommand('clip', [], text)
+  if (!hasGuiDisplay(process.env)) return false
   return (await tryPipeToLocalClipboardCommand('wl-copy', [], text)) || tryPipeToLocalClipboardCommand('xclip', ['-selection', 'clipboard'], text)
 }
 const isAttemptInFlightPhase = (phase: SignInAttemptSnapshot['phase'] | undefined): boolean =>
@@ -668,11 +672,96 @@ interface ActiveShellRunRecord {
   readonly id: string; readonly agent: Agent; readonly sessionId: TerminalSessionId
   readonly operation: TerminalSendOperation; readonly abort: AbortController; interrupted: boolean; done: Promise<void>
 }
+function isSlashTmpPath(candidatePath: string): boolean {
+  const resolved = path.resolve(candidatePath)
+  if (
+    resolved === '/tmp'
+    || resolved === '/private/tmp'
+    || resolved.startsWith('/tmp/')
+    || resolved.startsWith('/private/tmp/')
+  ) {
+    return true
+  }
+  try {
+    const real = realpathSync.native(resolved)
+    return (
+      real === '/tmp'
+      || real === '/private/tmp'
+      || real.startsWith('/tmp/')
+      || real.startsWith('/private/tmp/')
+    )
+  } catch {
+    return false
+  }
+}
+
+function ensureNonTmpSubdir(tmpBase: string, leafName: string): string {
+  const target = path.join(tmpBase, leafName)
+  try {
+    mkdirSync(target, { recursive: true })
+    return target
+  } catch {
+    return tmpBase
+  }
+}
+
+/**
+ * Scrub inherited shell startup files (`BASH_ENV`, `ENV`) so non-interactive `bash -c`
+ * executions inside `@deepseek-ai/dsh-bash-local` stay rooted in `--cwd` / `args.workdir`,
+ * and populate existing writable sandbox cache/config fallbacks (`MPLCONFIGDIR`,
+ * `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`) for `bwrap` child tools (`matplotlib`, `fontconfig`,
+ * headless `soffice`) without writing to outer `/tmp` or `$HOME`.
+ */
+export function sanitizeChildShellEnvironment(env: NodeJS.ProcessEnv = process.env): void {
+  delete env.BASH_ENV
+  delete env.ENV
+
+  const tmpBase = typeof env.TMPDIR === 'string' && env.TMPDIR.trim().length > 0
+    ? env.TMPDIR.trim()
+    : os.tmpdir()
+  const usesEphemeralSlashTmp = isSlashTmpPath(tmpBase)
+
+  if (typeof env.MPLCONFIGDIR !== 'string' || env.MPLCONFIGDIR.trim().length === 0) {
+    env.MPLCONFIGDIR = usesEphemeralSlashTmp
+      ? '/tmp/dsh-matplotlib-cache'
+      : ensureNonTmpSubdir(tmpBase, 'dsh-matplotlib-cache')
+  }
+
+  if (typeof env.XDG_CACHE_HOME !== 'string' || env.XDG_CACHE_HOME.trim().length === 0) {
+    env.XDG_CACHE_HOME = usesEphemeralSlashTmp
+      ? '/tmp'
+      : ensureNonTmpSubdir(tmpBase, 'dsh-xdg-cache')
+  }
+
+  if (typeof env.XDG_CONFIG_HOME !== 'string' || env.XDG_CONFIG_HOME.trim().length === 0) {
+    env.XDG_CONFIG_HOME = usesEphemeralSlashTmp
+      ? '/tmp'
+      : ensureNonTmpSubdir(tmpBase, 'dsh-xdg-config')
+  }
+}
+
 export function createHostServicesController(hooks: HostServicesHostHooks) {
+  sanitizeChildShellEnvironment()
   const { ctx } = hooks
   const lifetime = new AbortController()
   const disposers: Array<() => unknown> = []
   const [customCredentialRefs, trackedSecrets, excludedStagedAbsPaths] = [new Set<string>(), new Set<string>(), new Set<string>()]
+  for (const { ref } of STANDARD_CREDENTIAL_REFS) {
+    const envVal = process.env[ref]
+    if (typeof envVal === 'string' && envVal.trim().length >= 8) {
+      trackedSecrets.add(envVal.trim())
+    }
+  }
+  const initLlm = safeCtxGet<LlmRuntime>(ctx, 'llm')
+  if (initLlm !== undefined && typeof initLlm.listConfigurableProviders === 'function') {
+    for (const provider of safeTry(() => initLlm.listConfigurableProviders(), [])) {
+      const envName = isPlainRecord(provider) && typeof provider.apiKeyEnv === 'string' ? provider.apiKeyEnv.trim() : ''
+      const envVal = envName.length > 0 ? process.env[envName] : undefined
+      if (typeof envVal === 'string' && envVal.trim().length >= 8) {
+        trackedSecrets.add(envVal.trim())
+      }
+    }
+  }
   const openPtyByAgent = new Map<Agent, TerminalSessionId>()
   const activeAuthControllers = new Map<string, AbortController>()
 
@@ -868,14 +957,46 @@ export function createHostServicesController(hooks: HostServicesHostHooks) {
 
   const watchAsyncStream = <T>(iter: AsyncIterable<T> | undefined, onItem: (item: T) => Promise<void>): void => {
     if (!iter) return
-    void (async () => { try { for await (const it of iter) { if (disposed || lifetime.signal.aborted) break; await onItem(it) } } catch { /* closed */ } })()
+    void (async () => {
+      try {
+        for await (const it of iter) {
+          if (disposed || lifetime.signal.aborted) break
+          try { await onItem(it) } catch { /* keep stream alive */ }
+        }
+      } catch { /* closed */ }
+    })()
   }
   const accountSvcInit = safeCtxGet<DeepSeekAccount>(ctx, 'deepseekAccount')
   if (typeof accountSvcInit?.watch === 'function') watchAsyncStream(accountSvcInit.watch(lifetime.signal), async () => { await refreshAccountState() })
+  const watchedConnectorServices = new WeakSet<object>()
+  const attachConnectorAccountsWatcher = (svc: ConnectorAccounts | undefined): void => {
+    if (!svc || typeof svc.watch !== 'function' || watchedConnectorServices.has(svc as unknown as object)) return
+    watchedConnectorServices.add(svc as unknown as object)
+    watchAsyncStream(svc.watch(lifetime.signal), async (view) => {
+      const rawAccounts = Array.isArray(view?.accounts) ? view.accounts : []
+      const mapped: ConnectorAccountRow[] = []
+      for (const entry of rawAccounts) {
+        try { mapped.push(mapConnectorAccountEntry(entry, hooks.getLocale())) } catch { /* skip malformed entry */ }
+      }
+      connectorRows = mapped
+      await refreshAccountState()
+    })
+  }
   const connectorSvcInit = safeCtxGet<ConnectorAccounts>(ctx, 'connectorAccounts')
-  if (typeof connectorSvcInit?.watch === 'function') watchAsyncStream(connectorSvcInit.watch(lifetime.signal), async (view) => {
-    connectorRows = view.accounts.map(entry => mapConnectorAccountEntry(entry, hooks.getLocale())); await refreshAccountState()
-  })
+  if (connectorSvcInit !== undefined) {
+    attachConnectorAccountsWatcher(connectorSvcInit)
+  } else if (typeof (ctx as { inject?: unknown }).inject === 'function') {
+    const injected = safeTry(
+      () =>
+        ctx.inject(['connectorAccounts'], (childCtx) => {
+          if (!disposed) attachConnectorAccountsWatcher(safeCtxGet<ConnectorAccounts>(childCtx, 'connectorAccounts'))
+        }),
+      undefined,
+    )
+    if (injected !== undefined && typeof injected.dispose === 'function') {
+      disposers.push(() => injected.dispose().catch(() => undefined))
+    }
+  }
   if (typeof ctx.on === 'function') {
     const onCredChanged = (): void => { if (!disposed) { void refreshAccountState(); void hooks.onModelsMayHaveChanged() } }
     disposers.push(
@@ -971,14 +1092,36 @@ export function createHostServicesController(hooks: HostServicesHostHooks) {
     async copyToClipboard(text: string, label?: string): Promise<boolean> {
       if (disposed || text.trim().length === 0) return false
       const oscSequence = encodeOsc52ClipboardSequence(text, process.env)
-      if (hooks.writeOsc52 !== undefined) hooks.writeOsc52(oscSequence)
-      else if (process.stdout?.isTTY === true) safeTry(() => process.stdout.write(oscSequence), false)
-      if (!checkIsSshSession()) {
-        if (hooks.runSystemClipboard !== undefined) await hooks.runSystemClipboard(text).catch(() => false)
-        else if (process.env.DSH_TUI_NO_CLIPBOARD_CMD !== '1') await copyViaLocalOsCommand(text).catch(() => false)
+      let wroteOsc52 = false
+      if (hooks.writeOsc52 !== undefined) {
+        hooks.writeOsc52(oscSequence)
+        wroteOsc52 = true
+      } else if (process.stdout?.isTTY === true) {
+        wroteOsc52 = safeTry(() => {
+          process.stdout.write(oscSequence)
+          return true
+        }, false)
       }
-      hooks.pushToast(typeof label === 'string' && label.trim().length > 0 ? label.trim() : '已复制到剪贴板')
-      return true
+      let cmdCopied = false
+      if (!checkIsSshSession()) {
+        if (hooks.runSystemClipboard !== undefined) {
+          cmdCopied = await hooks.runSystemClipboard(text).catch(() => false)
+        } else if (process.env.DSH_TUI_NO_CLIPBOARD_CMD !== '1') {
+          cmdCopied = await copyViaLocalOsCommand(text).catch(() => false)
+        }
+      }
+      const locale = hooks.getLocale()
+      if (wroteOsc52 || cmdCopied) {
+        const defaultSuccess = locale === 'en-US' ? 'Copied to clipboard' : '已复制到剪贴板'
+        hooks.pushToast(typeof label === 'string' && label.trim().length > 0 ? label.trim() : defaultSuccess)
+        return true
+      }
+      hooks.pushToast(
+        locale === 'en-US'
+          ? 'Clipboard unavailable in headless non-TTY mode'
+          : '当前无头终端环境无法访问系统剪贴板',
+      )
+      return false
     },
     async openPathInApp(targetPath: string): Promise<boolean> {
       if (disposed) return false
@@ -1225,6 +1368,85 @@ export function createHostServicesController(hooks: HostServicesHostHooks) {
       }
       activeAuthNotice = null; activeAuthPrompt = null; await refreshAccountState()
     },
+    async runConnectorAccountOperation(key: string, operation?: string): Promise<void> {
+      if (disposed) return
+      const cleanKey = key.trim()
+      if (cleanKey.length === 0) return
+      const connectorSvc = safeCtxGet<ConnectorAccounts>(ctx, 'connectorAccounts')
+      const locale = hooks.getLocale()
+      if (connectorSvc === undefined || typeof connectorSvc.start !== 'function') {
+        hooks.setInlineError(
+          'account',
+          locale === 'en-US'
+            ? 'Connector accounts service (ctx.connectorAccounts) is not mounted.'
+            : '当前宿主未挂载连接器账号服务（ctx.connectorAccounts）。',
+        )
+        return
+      }
+      const op =
+        operation?.trim()
+        || latestSnapshot.connectorAccounts.find(c => c.key === cleanKey)?.operations?.[0]?.trim()
+        || ''
+      if (op.length === 0) {
+        hooks.setInlineError(
+          'account',
+          locale === 'en-US'
+            ? `No available operation for connector "${cleanKey}".`
+            : `连接器 "${cleanKey}" 当前没有可执行的操作。`,
+        )
+        return
+      }
+      hooks.clearInlineError('account')
+      try {
+        await connectorSvc.start(cleanKey, op)
+        await refreshAccountState()
+      } catch (error) {
+        hooks.setInlineError(
+          'account',
+          locale === 'en-US'
+            ? `Connector operation failed: ${errorMessageText(error)}`
+            : `连接器操作失败：${errorMessageText(error)}`,
+        )
+        await refreshAccountState()
+      }
+    },
+    async cancelConnectorAccountOperation(key: string, operationId?: string): Promise<void> {
+      if (disposed) return
+      const cleanKey = key.trim()
+      if (cleanKey.length === 0) return
+      const connectorSvc = safeCtxGet<ConnectorAccounts>(ctx, 'connectorAccounts')
+      const locale = hooks.getLocale()
+      if (connectorSvc === undefined || typeof connectorSvc.cancel !== 'function') {
+        hooks.setInlineError(
+          'account',
+          locale === 'en-US'
+            ? 'Connector accounts service (ctx.connectorAccounts) is not mounted.'
+            : '当前宿主未挂载连接器账号服务（ctx.connectorAccounts）。',
+        )
+        return
+      }
+      const opId =
+        operationId?.trim()
+        || latestSnapshot.connectorAccounts.find(c => c.key === cleanKey)?.cancellableOperationId?.trim()
+        || ''
+      if (opId.length === 0) {
+        await refreshAccountState()
+        return
+      }
+      hooks.clearInlineError('account')
+      try {
+        await connectorSvc.cancel(cleanKey, opId as never)
+        await refreshAccountState()
+      } catch (error) {
+        hooks.setInlineError(
+          'account',
+          locale === 'en-US'
+            ? `Failed to cancel connector operation: ${errorMessageText(error)}`
+            : `取消连接器操作失败：${errorMessageText(error)}`,
+        )
+        await refreshAccountState()
+      }
+    },
     submitAuthorizationPrompt(value: string): void {
       if (disposed || pendingPromptHandlers === null) return
       const current = pendingPromptHandlers
@@ -1344,8 +1566,26 @@ export function createHostServicesController(hooks: HostServicesHostHooks) {
       hooks.clearInlineError('permission')
       await closeIdleTerminalsForAgent(agent, `switching permission preset to ${cleanPreset}`)
       try {
-        if (typeof presetsSvc.set === 'function') presetsSvc.set(agent.session, cleanPreset)
-        else if (typeof presetsSvc.setPreset === 'function') presetsSvc.setPreset({ sessionId: agent.session.id, preset: cleanPreset })
+        const approvalSvc = safeCtxGet<{ setPolicy?: (agent: Agent, policy: 'ask' | 'never') => void }>(ctx, 'approval')
+        const switchPresetFn = (presetsSvc as unknown as {
+          switchPreset?: (
+            req: { readonly sessionId: string; readonly preset: string },
+            setApproval: (_s: unknown, policy: 'ask' | 'never') => void,
+          ) => unknown
+        }).switchPreset
+        if (typeof switchPresetFn === 'function' && typeof approvalSvc?.setPolicy === 'function') {
+          switchPresetFn.call(
+            presetsSvc,
+            { sessionId: agent.session.id, preset: cleanPreset },
+            (_s, policy) => {
+              approvalSvc.setPolicy!(agent, policy)
+            },
+          )
+        } else if (typeof presetsSvc.set === 'function') {
+          presetsSvc.set(agent.session, cleanPreset)
+        } else if (typeof presetsSvc.setPreset === 'function') {
+          presetsSvc.setPreset({ sessionId: agent.session.id, preset: cleanPreset })
+        }
         const effective = typeof presetsSvc.current === 'function' ? safeTry(() => presetsSvc.current(agent.session), cleanPreset) : cleanPreset
         const locale = hooks.getLocale()
         const localizedPreset = localizeStatusEnum(effective, locale)

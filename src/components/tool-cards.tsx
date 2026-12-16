@@ -27,10 +27,13 @@ const [BLOCK_PREVIEW_HEAD_LINES, BLOCK_PREVIEW_TAIL_LINES] = [3, 14]
 const [MAX_SEARCH_FILES, MAX_SEARCH_LINES_PER_FILE, MAX_SEARCH_PATHS, MAX_WEB_SOURCES, SHELL_OUTPUT_PREVIEW_LINES] = [12, 8, 20, 8, 16]
 
 const NEVER_COALESCE_TOOL_PATTERN =
-  /^(?:write|write_file|write_to_file|edit|edit_file|multiedit|multi_edit|patch|apply_patch|delete|delete_file|rm|remove|move|mv|rename|notebook_edit|bash|execute_bash|shell|sh|terminal|exec|run_command|webfetch|web_fetch|websearch|web_search|fetch|curl|present|todo_write|todowrite|task|subagent|exit_plan_mode|ask_question|ask_user_question)$/i
+  /^(?:write|write_file|write_to_file|edit|edit_file|multiedit|multi_edit|patch|apply_patch|delete|delete_file|rm|remove|move|mv|rename|notebook_edit|bash|execute_bash|shell|sh|terminal|exec|run_command|webfetch|web_fetch|websearch|web_search|fetch|curl|present|todo_write|todowrite|task|subagent|exit_plan_mode|ask_question|ask_user_question|skill|document_render|document_convert|document_recalculate|run_code)$/i
 
 const READ_ONLY_EXPLORE_TOOL_PATTERN =
   /^(?:read|read_file|view_file|grep|glob|list|list_dir|list_files|ls|search|find|find_files|ast_grep|symbol_search)$/i
+
+const DEDICATED_SKILL_OR_DOC_TOOL_PATTERN =
+  /^(?:skill|document_render|document_convert|document_recalculate)$/i
 
 type InlineToolCategory = 'read' | 'search' | 'web' | 'generic'
 interface InlineSummarySegments { readonly prefix: string; readonly target: string; readonly suffix: string }
@@ -159,7 +162,16 @@ const TAG_SYMBOLS: Readonly<Record<string, string>> = {
   search: '✱', web: '◈', fetch: '◈', delete: '-', other: '⚙',
 }
 
-function resolveCardSymbol(callView: ToolCallView | undefined, resultView: ToolResultView | undefined): string {
+function resolveCardSymbol(
+  toolName: string,
+  callView: ToolCallView | undefined,
+  resultView: ToolResultView | undefined,
+): string {
+  const lower = toolName.trim().toLowerCase()
+  if (lower === 'skill') return '⚙'
+  if (lower === 'document_render' || lower === 'document_convert' || lower === 'document_recalculate') {
+    return '◈'
+  }
   const [resultTag, callTag, callKind] = [inspectViewTag(resultView), inspectViewTag(callView), inspectCallKind(callView)]
   if (resultTag !== undefined && resultTag !== 'generic' && TAG_SYMBOLS[resultTag]) return TAG_SYMBOLS[resultTag]!
   if (callTag !== undefined && callTag !== 'generic' && TAG_SYMBOLS[callTag]) return TAG_SYMBOLS[callTag]!
@@ -176,13 +188,17 @@ function isHeavyBlockTool(card: NormalizedToolCard): boolean {
 /**
  * Determine whether a tool card is a pure read-only workspace exploration call eligible
  * for consecutive same-turn coalescing. Never coalesces file-mutating (`write`, `edit`,
- * `patch`, `delete`) or shell/external side-effect tools (`bash`, `execute_bash`, `webfetch`, `web_search`).
+ * `patch`, `delete`), `skill`, `document_render`/`document_convert`/`document_recalculate`,
+ * or shell/external side-effect tools (`bash`, `execute_bash`, `webfetch`, `web_search`).
  */
 export function isReadOnlyExplorationTool(card: NormalizedToolCard): boolean {
   if (card.status === 'error') return false
   if ((card.images?.length ?? 0) > 0) return false
   const name = card.toolName.trim()
-  if (NEVER_COALESCE_TOOL_PATTERN.test(name)) return false
+  if (NEVER_COALESCE_TOOL_PATTERN.test(name) || DEDICATED_SKILL_OR_DOC_TOOL_PATTERN.test(name)) {
+    return false
+  }
+  if (/^ptc[-_:/]/i.test(name) || /^tool\/ptc/i.test(name)) return false
   const [resultTag, callTag, callKind] = [
     inspectViewTag(card.resultView),
     inspectViewTag(card.callView),
@@ -214,6 +230,7 @@ export function isReadOnlyExplorationTool(card: NormalizedToolCard): boolean {
 }
 
 function classifyInlineCategory(card: NormalizedToolCard): InlineToolCategory {
+  if (DEDICATED_SKILL_OR_DOC_TOOL_PATTERN.test(card.toolName.trim())) return 'generic'
   const resultTag = inspectViewTag(card.resultView)
   if (resultTag === 'read') return 'read'
   if (resultTag === 'search') return 'search'
@@ -230,7 +247,12 @@ function classifyInlineCategory(card: NormalizedToolCard): InlineToolCategory {
 
 function resolveInlineIcon(card: NormalizedToolCard, category: InlineToolCategory): string {
   if (card.status === 'running' || card.status === 'streaming-args') return '⋯'
-  if (card.toolName === 'present') return '→'
+  const lower = card.toolName.trim().toLowerCase()
+  if (lower === 'skill') return '⚙'
+  if (lower === 'document_render' || lower === 'document_convert' || lower === 'document_recalculate') {
+    return '◈'
+  }
+  if (lower === 'present') return '→'
   return category === 'read' ? '→' : category === 'search' ? '✱' : category === 'web' ? '◈' : '⚙'
 }
 
@@ -269,7 +291,90 @@ function quoteQueryTarget(raw: string): string {
   return ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) ? trimmed : `"${trimmed}"`
 }
 
+function buildDedicatedSkillOrDocSummary(
+  card: NormalizedToolCard,
+  workspaceCwd: string,
+  locale: UiLocale | undefined,
+): InlineSummarySegments | undefined {
+  const lower = card.toolName.trim().toLowerCase()
+  if (!DEDICATED_SKILL_OR_DOC_TOOL_PATTERN.test(lower)) return undefined
+  const [en, args, locations, viewTitle] = [
+    isEn(locale),
+    resolveParsedArgsRecord(card),
+    extractCallLocations(card.callView),
+    extractCleanViewTitle(card),
+  ]
+
+  if (lower === 'skill') {
+    const rawSkill =
+      pickFirstStringField(args, ['name', 'skill', 'id'])
+      ?? viewTitle
+      ?? ''
+    const cleanSkill =
+      rawSkill
+        .replace(/^(?:load\s+skill|skill|加载技能)\s*[:·-]?\s*/i, '')
+        .trim() || 'skill'
+    return {
+      prefix: en ? 'Skill · ' : '技能 · ',
+      target: cleanSkill,
+      suffix: '',
+    }
+  }
+
+  if (lower === 'document_render') {
+    const rawInput =
+      pickFirstStringField(args, ['input', 'path', 'file'])
+      ?? locations?.[0]?.path
+      ?? viewTitle?.replace(/^render\s+/i, '').trim()
+      ?? 'document'
+    const displayFile = formatDisplayPath(rawInput, workspaceCwd)
+    const activeImages = (card.images ?? []).filter((img) => img.offloaded !== true)
+    const countSuffix =
+      activeImages.length > 0
+        ? en
+          ? ` · ${activeImages.length} ${activeImages.length === 1 ? 'image' : 'images'}`
+          : ` · ${activeImages.length} 张预览`
+        : ''
+    return {
+      prefix: en ? 'Render · ' : '渲染文档 · ',
+      target: displayFile,
+      suffix: countSuffix,
+    }
+  }
+
+  if (lower === 'document_convert') {
+    const rawInput =
+      pickFirstStringField(args, ['input', 'path', 'file'])
+      ?? locations?.[0]?.path
+      ?? viewTitle?.replace(/^convert\s+/i, '').replace(/\s+to\s+\S+$/i, '').trim()
+      ?? 'document'
+    const displayFile = formatDisplayPath(rawInput, workspaceCwd)
+    const fmt = pickFirstStringField(args, ['format', 'to'])
+    return {
+      prefix: en ? 'Convert · ' : '转换文档 · ',
+      target: displayFile,
+      suffix: fmt ? ` → ${fmt}` : '',
+    }
+  }
+
+  const rawInput =
+    pickFirstStringField(args, ['input', 'path', 'file'])
+    ?? locations?.[0]?.path
+    ?? viewTitle?.replace(/^recalculate\s+/i, '').trim()
+    ?? 'workbook'
+  const displayFile = formatDisplayPath(rawInput, workspaceCwd)
+  const fmt = pickFirstStringField(args, ['format'])
+  return {
+    prefix: en ? 'Recalculate · ' : '重算公式 · ',
+    target: displayFile,
+    suffix: fmt ? ` → ${fmt}` : '',
+  }
+}
+
 function buildInlineSummary(card: NormalizedToolCard, category: InlineToolCategory, workspaceCwd: string, locale: UiLocale | undefined): InlineSummarySegments {
+  const dedicated = buildDedicatedSkillOrDocSummary(card, workspaceCwd, locale)
+  if (dedicated !== undefined) return dedicated
+
   const [en, args, locations, viewTitle] = [isEn(locale), resolveParsedArgsRecord(card), extractCallLocations(card.callView), extractCleanViewTitle(card)]
   if (card.toolName === 'present') {
     const fileList = Array.isArray(args?.files) ? args.files : undefined
@@ -355,12 +460,30 @@ function TailPreservingLinesView(props: {
 
 function ToolImagePreviewRow(props: {
   readonly image: TranscriptImageItem
+  readonly visibleImages?: readonly TranscriptImageItem[]
+  readonly visibleIndex?: number
   readonly palette: SemanticThemePalette
   readonly locale?: UiLocale
+  readonly onOpenImagePreview?: (images: readonly TranscriptImageItem[], index: number) => void
 }): JSX.Element {
   const [failed, setFailed] = createSignal(false)
   const source = createMemo(() => resolveToolImageSource(props.image))
   const en = () => isEn(props.locale)
+  const clickable = () => props.image.offloaded !== true && props.onOpenImagePreview !== undefined
+  const previewHint = () => (clickable() ? (en() ? ' · [Preview]' : ' · [预览]') : '')
+
+  const handleOpenPreview = (): void => {
+    if (props.image.offloaded === true || !props.onOpenImagePreview) return
+    const list =
+      props.visibleImages && props.visibleImages.length > 0
+        ? props.visibleImages
+        : [props.image]
+    const idx =
+      props.visibleIndex !== undefined && props.visibleIndex >= 0
+        ? props.visibleIndex
+        : Math.max(0, list.indexOf(props.image))
+    props.onOpenImagePreview(list, idx)
+  }
 
   createEffect(() => {
     void source()
@@ -379,14 +502,28 @@ function ToolImagePreviewRow(props: {
       <Show
         when={source() !== undefined && !failed()}
         fallback={
-          <text fg={props.palette.fgMuted} wrapMode="none" truncate={true}>
-            {en() ? `[Image] ${props.image.name}` : `[图像] ${props.image.name}`}
-          </text>
+          <box flexDirection="row" onMouseUp={() => handleOpenPreview()}>
+            <text
+              fg={clickable() ? props.palette.fgAccent : props.palette.fgMuted}
+              wrapMode="none"
+              truncate={true}
+            >
+              {en()
+                ? `[Image] ${props.image.name}${previewHint()}`
+                : `[图像] ${props.image.name}${previewHint()}`}
+            </text>
+          </box>
         }
       >
-        <box flexDirection="column">
-          <text fg={props.palette.fgMuted} wrapMode="none" truncate={true}>
-            {en() ? `[Image] ${props.image.name}` : `[图像] ${props.image.name}`}
+        <box flexDirection="column" onMouseUp={() => handleOpenPreview()}>
+          <text
+            fg={clickable() ? props.palette.fgAccent : props.palette.fgMuted}
+            wrapMode="none"
+            truncate={true}
+          >
+            {en()
+              ? `[Image] ${props.image.name}${previewHint()}`
+              : `[图像] ${props.image.name}${previewHint()}`}
           </text>
           <image
             source={source()}
@@ -736,6 +873,7 @@ export function ExploreGroupRow(props: {
   readonly locale?: UiLocale
   readonly expanded?: boolean
   readonly onToggle?: () => void
+  readonly onOpenImagePreview?: (images: readonly TranscriptImageItem[], index: number) => void
 }): JSX.Element {
   const [localExpanded, setLocalExpanded] = createSignal(false)
   const isExpanded = () => (props.expanded !== undefined ? props.expanded : localExpanded())
@@ -792,6 +930,7 @@ export function ExploreGroupRow(props: {
                 palette={props.palette}
                 workspaceCwd={props.workspaceCwd}
                 locale={props.locale}
+                onOpenImagePreview={props.onOpenImagePreview}
               />
             )}
           </For>
@@ -803,12 +942,17 @@ export function ExploreGroupRow(props: {
 
 /** Render an OpenCode `InlineToolRow` for routine tools or a calm `bgPanel` `BlockTool` for heavy/error tools. */
 export function ToolCardView(props: {
-  card: NormalizedToolCard; palette: SemanticThemePalette; workspaceCwd: string; locale?: UiLocale
+  card: NormalizedToolCard
+  palette: SemanticThemePalette
+  workspaceCwd: string
+  locale?: UiLocale
+  onOpenImagePreview?: (images: readonly TranscriptImageItem[], index: number) => void
 }): JSX.Element {
   const [expanded, setExpanded] = createSignal(false)
   const [blockCollapsed, setBlockCollapsed] = createSignal(false)
   const isRunning = () => props.card.status === 'running' || props.card.status === 'streaming-args'
   const completedImages = () => (props.card.status === 'completed' && (props.card.images?.length ?? 0) > 0 ? props.card.images! : [])
+  const visibleImages = createMemo(() => completedImages().filter((img) => img.offloaded !== true))
   const cardBody = (): JSX.Element => props.card.resultView !== undefined
     ? renderCompletedResultBody(props.card.resultView, props.card, props.palette, props.workspaceCwd, props.locale)
     : renderPendingCallBody(props.card.callView, props.card, props.palette, props.workspaceCwd, props.locale)
@@ -817,8 +961,12 @@ export function ToolCardView(props: {
   const inlineCategory = createMemo(() => classifyInlineCategory(props.card))
   const inlineIcon = createMemo(() => resolveInlineIcon(props.card, inlineCategory()))
   const inlineSummary = createMemo(() => buildInlineSummary(props.card, inlineCategory(), props.workspaceCwd, props.locale))
-  const blockSymbol = () => resolveCardSymbol(props.card.callView, props.card.resultView)
+  const blockSymbol = () => resolveCardSymbol(props.card.toolName, props.card.callView, props.card.resultView)
   const blockTitle = () => {
+    const dedicated = buildDedicatedSkillOrDocSummary(props.card, props.workspaceCwd, props.locale)
+    if (dedicated !== undefined) {
+      return `${dedicated.prefix}${dedicated.target}${dedicated.suffix}`
+    }
     const resTitle = isRecord(props.card.resultView) && typeof props.card.resultView.title === 'string' ? singleLineClean(props.card.resultView.title) : ''
     const callTitle = isRecord(props.card.callView) && typeof props.card.callView.title === 'string' ? singleLineClean(props.card.callView.title) : ''
     return resTitle || callTitle || props.card.toolName
@@ -842,7 +990,16 @@ export function ToolCardView(props: {
           <Show when={completedImages().length > 0}>
             <box flexDirection="column" paddingLeft={3} paddingRight={1}>
               <For each={completedImages()}>
-                {(img) => <ToolImagePreviewRow image={img} palette={props.palette} locale={props.locale} />}
+                {(img) => (
+                  <ToolImagePreviewRow
+                    image={img}
+                    visibleImages={visibleImages()}
+                    visibleIndex={visibleImages().indexOf(img)}
+                    palette={props.palette}
+                    locale={props.locale}
+                    onOpenImagePreview={props.onOpenImagePreview}
+                  />
+                )}
               </For>
             </box>
           </Show>
@@ -871,7 +1028,16 @@ export function ToolCardView(props: {
           <Show when={completedImages().length > 0}>
             <box flexDirection="column">
               <For each={completedImages()}>
-                {(img) => <ToolImagePreviewRow image={img} palette={props.palette} locale={props.locale} />}
+                {(img) => (
+                  <ToolImagePreviewRow
+                    image={img}
+                    visibleImages={visibleImages()}
+                    visibleIndex={visibleImages().indexOf(img)}
+                    palette={props.palette}
+                    locale={props.locale}
+                    onOpenImagePreview={props.onOpenImagePreview}
+                  />
+                )}
               </For>
             </box>
           </Show>

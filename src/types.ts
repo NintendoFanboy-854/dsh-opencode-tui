@@ -48,6 +48,7 @@ export interface DshTuiPluginConfig {
   readonly defaultCollaborationMode?: CollaborationMode
   readonly maxTranscriptItems?: number
   readonly leaderTimeoutMs?: number
+  readonly showReasoning?: boolean
 }
 
 /** Command-line invocation options parsed via `@deepseek-ai/dsh-cmdline`. */
@@ -58,6 +59,9 @@ export interface TuiStartupOptions {
   readonly theme?: ThemeModeName
   readonly locale?: UiLocale
   readonly port?: number
+  readonly model?: string
+  readonly effort?: string
+  readonly permissionMode?: string
   readonly initialPrompt?: string
 }
 
@@ -183,6 +187,8 @@ export interface WorkflowRunRow {
   readonly logs: readonly string[]
   readonly activeAgents: number
   readonly totalAgents: number
+  readonly sessionId?: string
+  readonly jobId?: string
 }
 
 /** Shared task board entry from `ctx.agentTeams` / `agentTeam` projection. */
@@ -192,15 +198,18 @@ export interface TeamTaskRow {
   readonly subject: string
   readonly description: string
   readonly status: 'pending' | 'in_progress' | 'completed' | 'deleted'
+  readonly ownerId?: string
   readonly ownerName?: string
   readonly blockedBy: readonly string[]
   readonly writeScopes: readonly string[]
+  readonly writeScopeWarnings?: readonly string[]
   readonly ready: boolean
 }
 
 /** Search listing entry from `ctx.pluginMarket`. */
 export interface PluginMarketRow {
   readonly indexUrl: string
+  readonly registry?: string
   readonly name: string
   readonly version: string
   readonly title: string
@@ -208,6 +217,14 @@ export interface PluginMarketRow {
   readonly installSpec: string
   readonly installed: boolean
   readonly compatible: boolean
+}
+
+/** Configured plugin market index status row from `ctx.pluginMarket`. */
+export interface PluginMarketIndexView {
+  readonly url: string
+  readonly status?: string
+  readonly error?: string
+  readonly updatedAt?: number
 }
 
 /** Inspectable image entry displayed in `ImagePreviewModal` (`Ctrl+X i` / `/images`). */
@@ -739,6 +756,8 @@ export interface SkillCatalogRow {
   readonly description: string
   readonly source?: string
   readonly location?: string
+  readonly userInvocable?: boolean
+  readonly modelInvocable?: boolean
 }
 
 /** Session goal projection summary from `ctx.goals` / `goal` projection. */
@@ -781,8 +800,11 @@ export interface BackgroundJobRow {
 export interface SubagentMemberRow {
   readonly sessionId: string
   readonly name: string
+  readonly label?: string
   readonly role?: string
   readonly status: 'running' | 'idle' | 'completed' | 'failed' | 'cancelled'
+  readonly stopReason?: string
+  readonly continuable?: boolean
   readonly model?: string
   readonly parentSessionId?: string
   readonly teamName?: string
@@ -913,6 +935,8 @@ export interface FleetSnapshot {
     readonly limit: number
   }
   readonly marketPlugins?: readonly PluginMarketRow[]
+  readonly marketIndexes?: readonly PluginMarketIndexView[]
+  readonly marketError?: string | null
 }
 
 /** Active `L2` single-slot modal discriminator (retaining legacy `approval`/`question`/`settings` compatibility). */
@@ -957,6 +981,7 @@ export interface SlashArgCompletionItem {
 
 /** Extended slash command descriptor with modal deep-link routing and stage-2 argument completion. */
 export interface SlashCommandDescriptor extends CommandDescriptor {
+  readonly isSkill?: boolean
   readonly modalRoute?: ModalRouteTarget
   readonly argHint?: string
   readonly completeArgs?: (
@@ -1028,6 +1053,9 @@ export interface TuiStoreState {
   readonly modelBadge?: ModelBadgeView | null
   readonly permissionPresetOptions?: readonly PermissionPresetCatalogOption[]
   readonly isHeadlessDisplay?: boolean
+  readonly modelPickerQuery?: string
+  readonly presetLocked?: boolean
+  readonly inspectingSubagentId?: string | null
 }
 
 /** Alias for `TuiStoreState` referenced by `M1` reactive bridge consumers. */
@@ -1111,4 +1139,14 @@ export interface CordisTuiBridge {
   copyLastAssistantMessage?(): Promise<boolean>
   jumpToTurn?(turn: number): void
   updateTerminalCapabilities?(caps: Partial<TerminalAdaptationState>): void
+  registerQuitHandler?(handler: () => void): void
+  requestQuit?(): void
+  clearTranscriptView?(): void
+  authorizeMcpServer?(name: string, action: 'start' | 'cancel' | 'signout'): Promise<void>
+  runConnectorAccountOperation?(key: string, operation?: string): Promise<void>
+  cancelConnectorAccountOperation?(key: string, operationId?: string): Promise<void>
+  installMarketPlugin?(rowOrSpec: PluginMarketRow | string): Promise<void>
+  setPluginMarketIndexes?(urls: readonly string[]): Promise<void>
+  cancelWorkflowRun?(runId: string): Promise<void>
+  inspectSubagent?(sessionId: string | null): Promise<void>
 }

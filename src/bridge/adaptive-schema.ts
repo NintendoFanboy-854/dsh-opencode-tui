@@ -4,7 +4,7 @@
  * multimodal block extractors, and 3+6 tool view normalizer.
  */
 
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type { Entry, Loader } from '@deepseek-ai/cordis-plugin-loader'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { LOADER_EXPRESSION_SCHEMA, createConfigProjector, isNativeConfigSchema } from '@deepseek-ai/dsh-app-boot'
@@ -16,6 +16,7 @@ import type { ToolCallView, ToolDefinition, ToolResult, ToolResultView } from '@
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {
   AdaptiveFormField,
+  DshTuiPluginConfig,
   PluginConfigFormEntry,
   TerminalAdaptationState,
   TranscriptFileItem,
@@ -64,6 +65,31 @@ interface TerminalDimensionsInput {
   readonly columns?: number
   readonly rows?: number
   readonly isTTY?: boolean
+}
+
+const COSMOKIT_VOLATILE_WRITE_SYMBOL = Symbol.for('cosmokit.volatile.write')
+
+/** Check whether an unknown value implements the Cosmokit `Volatile<T>` reference protocol. */
+export function isVolatile(value: unknown): value is Volatile<unknown> {
+  return (
+    typeof value === 'object'
+    && value !== null
+    && typeof (value as { get?: unknown }).get === 'function'
+    && (COSMOKIT_VOLATILE_WRITE_SYMBOL in value || Object.keys(value).every(k => k === 'get'))
+  )
+}
+
+/** Safely unwrap any Cosmokit `Volatile<T>` fields on `DshTuiPluginConfig` into plain values. */
+export function resolvePlainTuiConfig(raw?: DshTuiPluginConfig): DshTuiPluginConfig {
+  if (raw === undefined || raw === null || typeof raw !== 'object') return {}
+  const out: Record<string, unknown> = {}
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const unwrapped: unknown = isVolatile(val) ? val.get() : val
+    if (unwrapped !== undefined) {
+      out[key] = unwrapped
+    }
+  }
+  return out as DshTuiPluginConfig
 }
 
 /** Check whether an unknown value is a non-array plain object record. */
@@ -628,12 +654,17 @@ function applyLiveExpressionFallbacks(
 }
 
 function clonePlainObject(source: unknown): Record<string, unknown> {
-  if (!isPlainRecord(source)) return {}
+  const unwrappedSource = isVolatile(source) ? source.get() : source
+  if (!isPlainRecord(unwrappedSource)) return {}
   const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(source)) {
+  for (const [k, rawVal] of Object.entries(unwrappedSource)) {
     if (UNSAFE_OBJECT_KEYS.has(k)) continue
+    const v = isVolatile(rawVal) ? rawVal.get() : rawVal
     if (isPlainRecord(v) && !isLoaderExpressionValue(v)) out[k] = clonePlainObject(v)
-    else if (Array.isArray(v)) out[k] = v.map(item => (isPlainRecord(item) ? clonePlainObject(item) : item))
+    else if (Array.isArray(v)) out[k] = v.map((item) => {
+      const elem = isVolatile(item) ? item.get() : item
+      return isPlainRecord(elem) ? clonePlainObject(elem) : elem
+    })
     else out[k] = v
   }
   return out
@@ -923,13 +954,15 @@ export function extractContentBlocksText(blocks: readonly ContentBlock[] | undef
   return parts.join('\n')
 }
 
+const DOC_RENDER_LABEL_RE = /^([^\r\n]+?):\s*\d+x\d+\s*px$/i
+
 /** Extract `ImageBlock` (`{ type: 'image', attachment, offloaded? }`) metadata into `TranscriptImageItem[]`. */
 export function extractImageBlocks(blocks: readonly ContentBlock[] | undefined): TranscriptImageItem[] {
   if (blocks === undefined || blocks.length === 0) return []
   const out: TranscriptImageItem[] = []
   let idx = 0
-  for (const block of blocks) {
-    const raw = block as unknown
+  for (let i = 0; i < blocks.length; i += 1) {
+    const raw = blocks[i] as unknown
     if (!isPlainRecord(raw) || raw.type !== 'image' || !isPlainRecord(raw.attachment)) continue
     idx += 1
     const att = raw.attachment
@@ -939,9 +972,23 @@ export function extractImageBlocks(blocks: readonly ContentBlock[] | undefined):
     const mediaType = typeof att.mediaType === 'string' && att.mediaType.length > 0
       ? att.mediaType
       : 'image/png'
-    const name = typeof att.name === 'string' && att.name.trim().length > 0
-      ? att.name.trim()
-      : id
+    let name: string
+    if (typeof att.name === 'string' && att.name.trim().length > 0) {
+      name = att.name.trim()
+    } else {
+      const prev = i > 0 ? (blocks[i - 1] as unknown) : undefined
+      const prevMatch =
+        isPlainRecord(prev) && prev.type === 'text' && typeof prev.text === 'string'
+          ? DOC_RENDER_LABEL_RE.exec(prev.text.trim())
+          : null
+      if (prevMatch?.[1] !== undefined && prevMatch[1].trim().length > 0) {
+        name = prevMatch[1].trim()
+      } else if (id.startsWith('sha256:')) {
+        name = `Image #${String(idx)}`
+      } else {
+        name = id
+      }
+    }
     const bytes = typeof att.bytes === 'number' && Number.isFinite(att.bytes) && att.bytes >= 0
       ? att.bytes
       : undefined

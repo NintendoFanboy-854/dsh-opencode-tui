@@ -6,9 +6,9 @@
  * redirection, layered `Esc` / `!shell` interruption, focus arbiter, and `Transient` toast overlay.
  */
 
-import { TextAttributes, type CliRenderer, type KeyEvent } from '@opentui/core'
+import { ScrollBoxRenderable, TextAttributes, type CliRenderer, type KeyEvent, type MouseEvent, type Renderable } from '@opentui/core'
 import { useKeyboard, useRenderer, type JSX } from '@opentui/solid'
-import { For, Show, createMemo, createSignal, onCleanup, type Accessor } from 'solid-js'
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, type Accessor } from 'solid-js'
 import { DEFAULT_SIDEBAR_MIN_COLUMNS } from './bridge/adaptive-schema.ts'
 import { localizeStatusEnum } from './bridge/fleet-bridge.ts'
 import { WhichKeyOverlay, formatCompactTokenCount } from './components/dialogs.tsx'
@@ -16,7 +16,7 @@ import { ModalOverlayHost } from './components/fleet-dialogs.tsx'
 import { L1InlineActionDrawer, resolveEffectiveL1Queue } from './components/inline-sheets.tsx'
 import { PromptBar, formatOrthogonalContextBudget } from './components/prompt-bar.tsx'
 import { TransientToastOverlay } from './components/toast.tsx'
-import { HomeLogoWordmark, TranscriptPane } from './components/transcript.tsx'
+import { HomeLogoWordmark, TranscriptPane, type TranscriptScrollController } from './components/transcript.tsx'
 import {
   DEFAULT_LEADER_TIMEOUT_MS,
   createLeaderChordTracker,
@@ -243,6 +243,18 @@ export function DshOpenCodeApp(props: {
   const [ctrlCQuitArmedUntil, setCtrlCQuitArmedUntil] = createSignal(0)
   const [drawerMode, setDrawerMode] = createSignal<DrawerMode>('overview')
   let clearPromptDraftFn: (() => boolean) | undefined
+  let insertPromptDraftFn: ((text: string) => void) | undefined
+  let transcriptScrollCtrl: TranscriptScrollController | undefined
+
+  createEffect(() => {
+    props.bridge.registerQuitHandler?.(() => {
+      props.onRequestQuit?.()
+    })
+  })
+
+  const inspectingSubagentId = createMemo<string | null>(
+    () => props.bridge.state.inspectingSubagentId ?? null,
+  )
 
   const locale = createMemo<UiLocale>(
     () => props.bridge.state.locale ?? props.config?.locale ?? 'zh-CN',
@@ -276,6 +288,7 @@ export function DshOpenCodeApp(props: {
 
   const isHomeEmpty = createMemo(
     () =>
+      inspectingSubagentId() === null &&
       props.bridge.state.transcript.length === 0 &&
       (props.bridge.state.shellExecutions?.length ?? 0) === 0 &&
       !hasActiveInlineItem(),
@@ -497,6 +510,8 @@ export function DshOpenCodeApp(props: {
   }
 
   useKeyboard((evt: KeyEvent) => {
+    if ((evt as { readonly eventType?: string }).eventType === 'release') return
+
     // Layer 2: Modal Stack
     if (activeOverlayModal() !== 'none') {
       if (isCtrlLetter(evt, 'c')) {
@@ -571,9 +586,14 @@ export function DshOpenCodeApp(props: {
       return
     }
 
-    // Staged Ctrl+D: only quit when no modal/L1 drawer is open and draft is empty
+    // Staged Ctrl+D: scroll half-page down when scrolled up with empty draft; otherwise quit
     if (isCtrlLetter(evt, 'd')) {
       if (promptHasDraft()) {
+        return
+      }
+      if (transcriptScrollCtrl?.tryHalfPageDownIfScrolledUp()) {
+        evt.preventDefault()
+        evt.stopPropagation()
         return
       }
       evt.preventDefault()
@@ -609,6 +629,20 @@ export function DshOpenCodeApp(props: {
         evt.stopPropagation()
         return
       }
+    }
+
+    if (
+      evt.name === 'escape' &&
+      inspectingSubagentId() !== null &&
+      !promptPopupOpen() &&
+      !hasActiveInlineItem() &&
+      !hasRunningShell() &&
+      props.bridge.state.agentStatus !== 'running'
+    ) {
+      evt.preventDefault()
+      evt.stopPropagation()
+      void props.bridge.inspectSubagent?.(null)
+      return
     }
 
     // Layer 3 & 5: Prefix Overlay (Ctrl+X) & Base Canvas
@@ -647,10 +681,25 @@ export function DshOpenCodeApp(props: {
 
   const isTinySessionRows = createMemo(() => dims().height < 20)
 
-  const transcriptMaxHeight = createMemo(() => {
-    const reserved = isTinySessionRows() ? 3 : 8
-    return Math.max(6, dims().height - reserved)
-  })
+  const handleMainColumnMouseScroll = (evt: MouseEvent): void => {
+    if (activeOverlayModal() !== 'none' || evt.defaultPrevented || promptPopupOpen()) return
+    if (!transcriptScrollCtrl) return
+    if (transcriptScrollCtrl.containsRenderable(evt.target)) return
+    const activeInlineKind = inlineActionQueue()[0]?.kind
+    for (let cur: Renderable | null = evt.target; cur; cur = cur.parent) {
+      if (cur instanceof ScrollBoxRenderable) {
+        if (transcriptScrollCtrl.isScrollBox(cur)) return
+        if (activeInlineKind === 'plan-review' || cur.scrollHeight > cur.viewport.height) {
+          return
+        }
+      }
+    }
+    const dir = evt.scroll?.direction
+    if (dir !== 'up' && dir !== 'down') return
+    const rawDelta = evt.scroll?.delta ?? 1
+    const ticks = Number.isFinite(rawDelta) && rawDelta > 0 ? Math.max(1, Math.round(rawDelta)) : 1
+    transcriptScrollCtrl.scrollByLines((dir === 'up' ? -3 : 3) * ticks)
+  }
 
   const fleet = () => props.bridge.state.fleet
   const account = () => props.bridge.state.account
@@ -829,6 +878,10 @@ export function DshOpenCodeApp(props: {
                   onRegisterClearDraft={(fn) => {
                     clearPromptDraftFn = fn
                   }}
+                  onRegisterInsertDraft={(fn) => {
+                    insertPromptDraftFn = fn
+                  }}
+                  onAdmitImageMentions={(raw) => props.bridge.admitImageMentions?.(raw)}
                 />
               </box>
 
@@ -870,14 +923,40 @@ export function DshOpenCodeApp(props: {
           </box>
         }
       >
-        <box flexDirection="row" flexGrow={1} width="100%">
+        <Show when={inspectingSubagentId() !== null}>
+          <box
+            height={1}
+            width="100%"
+            flexShrink={0}
+            flexDirection="row"
+            justifyContent="space-between"
+            backgroundColor={canvasPalette().bgElevated}
+            paddingLeft={2}
+            paddingRight={2}
+            onMouseUp={() => {
+              void props.bridge.inspectSubagent?.(null)
+            }}
+          >
+            <text fg={canvasPalette().fgWarning} attributes={TextAttributes.BOLD} wrapMode="none" truncate={true}>
+              {isEn()
+                ? `Viewing Subagent ${inspectingSubagentId()} · Press Esc or [Return] to return to parent session`
+                : `正在查看子代理会话 ${inspectingSubagentId()} · 按 Esc 返回主会话`}
+            </text>
+            <text fg={canvasPalette().fgAccent} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={0}>
+              {isEn() ? '[Return]' : '[返回]'}
+            </text>
+          </box>
+        </Show>
+        <box flexDirection="row" flexGrow={1} minHeight={0} width="100%">
           <box
             flexDirection="column"
             flexGrow={1}
+            minHeight={0}
             paddingTop={isTinySessionRows() ? 0 : 1}
             paddingLeft={mainHorizPad()}
             paddingRight={mainHorizPad()}
             gap={isTinySessionRows() ? 0 : 1}
+            onMouseScroll={handleMainColumnMouseScroll}
           >
             <TranscriptPane
               items={props.bridge.state.transcript}
@@ -888,7 +967,6 @@ export function DshOpenCodeApp(props: {
               leaderPending={props.bridge.state.leaderPending}
               palette={canvasPalette()}
               workspaceCwd={props.bridge.state.cwd}
-              maxHeight={transcriptMaxHeight()}
               locale={locale()}
               provider={props.bridge.state.provider}
               model={props.bridge.state.model}
@@ -897,7 +975,14 @@ export function DshOpenCodeApp(props: {
               shellExecutions={props.bridge.state.shellExecutions}
               actionCards={fleet()?.actionCards}
               scrollTargetTurn={props.bridge.state.scrollTargetTurn}
-              keyboardScrollEnabled={activeOverlayModal() === 'none' && !hasActiveInlineItem()}
+              keyboardScrollEnabled={activeOverlayModal() === 'none'}
+              promptPopupOpen={promptPopupOpen()}
+              promptHasDraft={promptHasDraft()}
+              hasActiveInlineItem={hasActiveInlineItem()}
+              promptHistoryLength={props.bridge.state.promptHistory?.length ?? 0}
+              onRegisterScrollController={(ctrl) => {
+                transcriptScrollCtrl = ctrl
+              }}
               onToggleReasoning={() => props.bridge.toggleReasoning()}
               onToggleShellCollapse={(id) => props.bridge.toggleShellOutputCollapsed?.(id)}
               onOpenImagePreview={(items, idx) => props.bridge.openImagePreview?.(items, idx)}
@@ -941,6 +1026,10 @@ export function DshOpenCodeApp(props: {
               onRegisterClearDraft={(fn) => {
                 clearPromptDraftFn = fn
               }}
+              onRegisterInsertDraft={(fn) => {
+                insertPromptDraftFn = fn
+              }}
+              onAdmitImageMentions={(raw) => props.bridge.admitImageMentions?.(raw)}
             />
           </box>
 
@@ -1089,7 +1178,7 @@ export function DshOpenCodeApp(props: {
                           fg={canvasPalette().fgBase}
                           attributes={TextAttributes.BOLD}
                           wrapMode="none"
-                          onMouseUp={() => openDialogWithRefresh('tasks', 'team')}
+                          onMouseUp={() => openDialogWithRefresh('tasks', 'subagents')}
                         >
                           {isEn() ? 'Subagents' : '子代理'}
                         </text>
@@ -1402,6 +1491,9 @@ export function DshOpenCodeApp(props: {
           locale={locale()}
           isSshSession={props.initialAdaptation.isSshSession || Boolean(props.bridge.state.isHeadlessDisplay)}
           onOpenDialog={openDialogWithRefresh}
+          onStageSkill={(staged) => {
+            insertPromptDraftFn?.(staged)
+          }}
           onDirtyChange={setModalDirty}
           onClose={() => {
             setModalDirty(false)

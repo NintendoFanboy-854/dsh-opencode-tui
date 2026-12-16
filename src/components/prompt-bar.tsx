@@ -49,6 +49,7 @@ interface PromptCompletionRow {
   readonly replacementLine: string
   readonly exactMatch: boolean
   readonly keepsEditing: boolean
+  readonly isDirectory?: boolean
 }
 
 interface BuiltinSlashSpec {
@@ -252,6 +253,8 @@ export function PromptBar(props: {
   onPopupVisibilityChange?: (visible: boolean) => void
   onHasDraftChange?: (hasDraft: boolean) => void
   onRegisterClearDraft?: (clearFn: () => boolean) => void
+  onRegisterInsertDraft?: (insertFn: (text: string) => void) => void
+  onAdmitImageMentions?: (rawText: string) => Promise<unknown> | void
 }): JSX.Element {
   const isEn = createMemo(() => (props.locale ?? props.bridge.state.locale ?? 'zh-CN') === 'en-US')
   const variant = createMemo<'home' | 'session'>(() => props.variant ?? 'session')
@@ -364,6 +367,61 @@ export function PromptBar(props: {
 
   props.onRegisterClearDraft?.(clearDraftWithUndo)
 
+  const admitMentions = (rawText: string): void => {
+    if (props.onAdmitImageMentions) {
+      void props.onAdmitImageMentions(rawText)
+    } else {
+      void props.bridge.admitImageMentions?.(rawText)
+    }
+  }
+
+  let mentionAdmitTimer: ReturnType<typeof setTimeout> | undefined
+  let lastAdmittedTokenSignature = ''
+  onCleanup(() => {
+    if (mentionAdmitTimer !== undefined) {
+      clearTimeout(mentionAdmitTimer)
+      mentionAdmitTimer = undefined
+    }
+  })
+
+  const scheduleManualMentionAdmit = (nextDraft: string): void => {
+    if (mentionAdmitTimer !== undefined) {
+      clearTimeout(mentionAdmitTimer)
+      mentionAdmitTimer = undefined
+    }
+    const completedTokens = Array.from(
+      nextDraft.matchAll(/(?:^|\s)(@[^\s@]+)(?=\s)/g),
+      (m) => m[1] ?? '',
+    ).filter((tok) => tok.length > 1 && !tok.startsWith('@session:'))
+    const nextSig = completedTokens.join('\0')
+    if (completedTokens.length === 0) {
+      lastAdmittedTokenSignature = ''
+      return
+    }
+    if (nextSig === lastAdmittedTokenSignature) return
+    mentionAdmitTimer = setTimeout(() => {
+      mentionAdmitTimer = undefined
+      lastAdmittedTokenSignature = nextSig
+      admitMentions(nextDraft)
+    }, 120)
+  }
+
+  const insertDraftFromExternal = (nextText: string): void => {
+    mentionQuerySeq += 1
+    setHistoryCursor(-1)
+    setStashedDraft('')
+    setFileSuggestions([])
+    setSelectedIndex(0)
+    setPopupDismissed(true)
+    syncInputValue(nextText)
+    queueMicrotask(() => {
+      if (inputRef && !inputRef.isDestroyed) {
+        inputRef.focus()
+      }
+    })
+  }
+  props.onRegisterInsertDraft?.(insertDraftFromExternal)
+
   const handleDraftChange = (nextValue: string): void => {
     setDraft(nextValue)
     setFocusedAttachmentIdx(null)
@@ -376,6 +434,7 @@ export function PromptBar(props: {
     setPopupDismissed(false)
     setSelectedIndex(0)
     refreshFileMentions(nextValue)
+    scheduleManualMentionAdmit(nextValue)
   }
 
   const commandSuggestions = createMemo<readonly PromptCompletionRow[]>(() => {
@@ -399,6 +458,7 @@ export function PromptBar(props: {
       rawDesc: string | undefined,
       hasArgs: boolean,
       opensModal: ActiveDialogKind | undefined,
+      isSkill = false,
     ): void => {
       const lowerName = rawName.toLowerCase()
       const starts = lowerName.startsWith(query)
@@ -406,6 +466,14 @@ export function PromptBar(props: {
       if (query.length > 0 && !starts && !includes) return
       const matchRank = query.length === 0 ? 0 : lowerName === query ? 0 : starts ? 1 : 2
       const priority = BUILTIN_COMMAND_LOOKUP.get(lowerName)?.priority ?? Number.POSITIVE_INFINITY
+      const baseDesc = resolveSlashCommandDescription(rawName, rawDesc, en)
+      const skillBadge = en ? '[skill]' : '[技能]'
+      const detail = isSkill
+        ? baseDesc.length > 0
+          ? `${skillBadge} ${baseDesc}`
+          : skillBadge
+        : baseDesc
+      const effectiveHasArgs = hasArgs || isSkill
       candidates.push({
         lowerName,
         priority,
@@ -414,10 +482,10 @@ export function PromptBar(props: {
           id,
           kind: 'command',
           label: `/${rawName}`,
-          detail: resolveSlashCommandDescription(rawName, rawDesc, en),
-          replacementLine: hasArgs ? `/${rawName} ` : `/${rawName}`,
+          detail,
+          replacementLine: effectiveHasArgs ? `/${rawName} ` : `/${rawName}`,
           exactMatch: lowerName === query,
-          keepsEditing: hasArgs && opensModal === undefined,
+          keepsEditing: effectiveHasArgs && opensModal === undefined,
         },
       })
     }
@@ -428,7 +496,14 @@ export function PromptBar(props: {
       seen.add(lowerName)
       const builtin = BUILTIN_COMMAND_LOOKUP.get(lowerName)?.spec
       const hasArgs = Boolean(cmd.input) || Boolean(builtin?.takesArgs)
-      pushCommand(`cmd:${cmd.name}`, cmd.name, cmd.description, hasArgs, builtin?.opensModal)
+      pushCommand(
+        `cmd:${cmd.name}`,
+        cmd.name,
+        cmd.description,
+        hasArgs,
+        builtin?.opensModal,
+        Boolean(cmd.isSkill),
+      )
     }
 
     for (const builtin of BUILTIN_TUI_COMMANDS) {
@@ -543,6 +618,7 @@ export function PromptBar(props: {
           replacementLine: item.replacementLine,
           exactMatch: draft() === item.replacementLine,
           keepsEditing: true,
+          isDirectory: item.candidate.kind === 'directory' || isSessionMention,
         }
       })
     }
@@ -618,8 +694,8 @@ export function PromptBar(props: {
     setPopupDismissed(false)
     setSelectedIndex(0)
     refreshFileMentions(nextLine)
-    if (row.kind === 'image') {
-      void props.bridge.admitImageMentions?.(nextLine)
+    if ((row.kind === 'image' || row.kind === 'file') && !row.isDirectory) {
+      admitMentions(nextLine)
     }
   }
 
@@ -706,6 +782,7 @@ export function PromptBar(props: {
   }
 
   useKeyboard((evt: KeyEvent) => {
+    if ((evt as { readonly eventType?: string }).eventType === 'release') return
     if (props.disabled || props.bridge.state.leaderPending) return
     if (evt.ctrl && evt.name === 'x') return
 
@@ -861,43 +938,44 @@ export function PromptBar(props: {
     const currentIdx = clampedIndex()
     const activeRow = list[currentIdx]
     const pageStep = maxPopupRows()
+    const popupPlainNav = !evt.ctrl && !evt.meta && !evt.option && !evt.shift
 
-    if (evt.name === 'up') {
+    if (popupPlainNav && evt.name === 'up') {
       setSelectedIndex(Math.max(0, currentIdx - 1))
       evt.preventDefault()
       evt.stopPropagation()
       return
     }
 
-    if (evt.name === 'down') {
+    if (popupPlainNav && evt.name === 'down') {
       setSelectedIndex(Math.min(lastIdx, currentIdx + 1))
       evt.preventDefault()
       evt.stopPropagation()
       return
     }
 
-    if (evt.name === 'pageup') {
+    if (!evt.ctrl && evt.name === 'pageup') {
       setSelectedIndex(Math.max(0, currentIdx - pageStep))
       evt.preventDefault()
       evt.stopPropagation()
       return
     }
 
-    if (evt.name === 'pagedown') {
+    if (!evt.ctrl && evt.name === 'pagedown') {
       setSelectedIndex(Math.min(lastIdx, currentIdx + pageStep))
       evt.preventDefault()
       evt.stopPropagation()
       return
     }
 
-    if (evt.name === 'home') {
+    if (popupPlainNav && evt.name === 'home') {
       setSelectedIndex(0)
       evt.preventDefault()
       evt.stopPropagation()
       return
     }
 
-    if (evt.name === 'end') {
+    if (popupPlainNav && evt.name === 'end') {
       setSelectedIndex(lastIdx)
       evt.preventDefault()
       evt.stopPropagation()
@@ -967,13 +1045,32 @@ export function PromptBar(props: {
 
   const goalBarRows = createMemo(() => (activeGoal() !== null ? 1 : 0))
 
+  const shouldResumeActiveGoal = (goal: GoalSummaryView): boolean =>
+    goal.phase === 'paused' || goal.phase === 'blocked' || goal.activation === 'disarmed'
+
   const goalBarSummary = createMemo(() => {
     const goal = activeGoal()
     if (!goal) return ''
     const en = isEn()
     const phaseLabel = formatGoalPhaseLabel(goal.phase, en)
-    const prefix = en ? `Goal (${phaseLabel}): ` : `目标 (${phaseLabel}): `
-    const suffix = ` · ${goal.roundsStarted}/${goal.maxGoalRounds}`
+    const disarmedBadge =
+      goal.phase === 'active' && goal.activation === 'disarmed'
+        ? en
+          ? ' (disarmed)'
+          : ' (待唤醒)'
+        : ''
+    const shouldResume = shouldResumeActiveGoal(goal)
+    const actionLabel = shouldResume
+      ? en
+        ? '[Resume]'
+        : '[继续]'
+      : en
+        ? '[Pause]'
+        : '[暂停]'
+    const prefix = en
+      ? `Goal (${phaseLabel})${disarmedBadge}: `
+      : `目标 (${phaseLabel})${disarmedBadge}: `
+    const suffix = ` · ${goal.roundsStarted}/${goal.maxGoalRounds} ${actionLabel}`
     const availCols = Math.max(
       8,
       effectiveColumns() - 4 - measureTerminalColumns(prefix) - measureTerminalColumns(suffix),
@@ -1454,7 +1551,8 @@ export function PromptBar(props: {
           onMouseUp={() => {
             const goal = activeGoal()
             if (!goal) return
-            void props.bridge.pauseResumeGoal?.(goal.phase === 'paused' ? 'resume' : 'pause')
+            const shouldResume = shouldResumeActiveGoal(goal)
+            void props.bridge.pauseResumeGoal?.(shouldResume ? 'resume' : 'pause')
           }}
         >
           <text

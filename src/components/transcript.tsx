@@ -7,9 +7,16 @@
  * vertical breathing room, turn jump scrolling, and bottom-edge jump indicator.
  */
 
-import { TextAttributes, type KeyEvent, type MouseEvent, type ScrollBoxRenderable } from '@opentui/core'
+import {
+  TextAttributes,
+  type KeyEvent,
+  type MouseEvent,
+  type Renderable,
+  type ScrollAcceleration,
+  type ScrollBoxRenderable,
+} from '@opentui/core'
 import { useKeyboard, type JSX } from '@opentui/solid'
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from 'solid-js'
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type Accessor } from 'solid-js'
 import {
   DSH_LOGO_LEFT_LINES,
   DSH_LOGO_RIGHT_LINES,
@@ -34,6 +41,19 @@ import { ExploreGroupRow, ShellExecutionCard, ToolCardView, isReadOnlyExploratio
 
 export const DEFAULT_EXPLORE_COALESCE_THRESHOLD = 3
 
+const TRANSCRIPT_WHEEL_ACCELERATION: ScrollAcceleration = {
+  tick: () => 3,
+  reset: () => {},
+}
+
+export interface TranscriptScrollController {
+  readonly scrollByLines: (deltaLines: number) => boolean
+  readonly tryHalfPageDownIfScrolledUp: () => boolean
+  readonly isScrolledUp: () => boolean
+  readonly isScrollBox: (node: Renderable | null | undefined) => boolean
+  readonly containsRenderable: (target: Renderable | null | undefined) => boolean
+}
+
 /** Props contract for `TranscriptPane` supporting full workspace & streaming state. */
 export interface TranscriptPaneProps {
   readonly items: readonly TranscriptItem[]
@@ -44,7 +64,7 @@ export interface TranscriptPaneProps {
   readonly leaderPending: boolean
   readonly palette: SemanticThemePalette
   readonly workspaceCwd: string
-  readonly maxHeight: number
+  readonly maxHeight?: number
   readonly locale?: UiLocale
   readonly provider?: string
   readonly model?: string
@@ -53,6 +73,11 @@ export interface TranscriptPaneProps {
   readonly shellExecutions?: readonly ShellExecutionItem[]
   readonly scrolledUp?: boolean
   readonly keyboardScrollEnabled?: boolean
+  readonly promptPopupOpen?: boolean
+  readonly promptHasDraft?: boolean
+  readonly hasActiveInlineItem?: boolean
+  readonly promptHistoryLength?: number
+  readonly onRegisterScrollController?: (controller: TranscriptScrollController | undefined) => void
   readonly onToggleReasoning?: () => void
   readonly onToggleShellCollapse?: (id: string) => void
   readonly actionCards?: readonly ActionCardRow[]
@@ -92,16 +117,29 @@ function isEnglishLocale(locale: UiLocale | undefined): boolean {
   return locale === 'en-US'
 }
 
+type AssistantReasoningKeySubject = Pick<
+  Extract<TranscriptItem, { readonly kind: 'assistant' }>,
+  'id' | 'messageId' | 'turn'
+>
+
 /** Build stable `${messageId}:${blockId}` key for scoped per-block reasoning expansion state. */
-export function buildReasoningBlockKey(
-  item: Pick<Extract<TranscriptItem, { readonly kind: 'assistant' }>, 'id' | 'messageId' | 'turn'>,
-): string {
+export function buildReasoningBlockKey(item: AssistantReasoningKeySubject): string {
   const messageId =
     typeof item.messageId === 'string' && item.messageId.trim().length > 0
       ? item.messageId.trim()
       : `turn-${item.turn}`
   const blockId = item.id
   return `${messageId}:${blockId}`
+}
+
+/**
+ * Return primary (`${messageId}:${id}`) and pre-settlement (`turn-${turn}:${id}`) reasoning
+ * keys so per-block expand/collapse state survives streaming -> `assistant/message` settlement.
+ */
+function getReasoningCandidateKeys(item: AssistantReasoningKeySubject): readonly string[] {
+  const primaryKey = buildReasoningBlockKey(item)
+  const fallbackTurnKey = buildReasoningBlockKey({ id: item.id, turn: item.turn })
+  return primaryKey === fallbackTurnKey ? [primaryKey] : [primaryKey, fallbackTurnKey]
 }
 
 function formatTimestamp(epochMs: number): string {
@@ -258,12 +296,13 @@ function isAssistantItemRenderEmpty(
   item: Extract<TranscriptItem, { readonly kind: 'assistant' }>,
   cardsByAssistantId?: ReadonlyMap<string, readonly ActionCardRow[]>,
 ): boolean {
+  if (item.streaming) return false
   const hasActionCards = (cardsByAssistantId?.get(item.id)?.length ?? 0) > 0
   return (
     item.text.length === 0 &&
     item.reasoning.trim().length === 0 &&
-    !item.streaming &&
     item.interrupted !== true &&
+    item.feedbackRating === undefined &&
     (item.images?.length ?? 0) === 0 &&
     (item.files?.length ?? 0) === 0 &&
     !hasActionCards
@@ -828,6 +867,27 @@ function AssistantMessageBlock(props: {
           </text>
         </box>
       </Show>
+
+      <Show when={props.item.feedbackRating === 'up' || props.item.feedbackRating === 'down'}>
+        <box paddingLeft={3} paddingRight={1}>
+          <text
+            fg={
+              props.item.feedbackRating === 'up'
+                ? props.palette.fgSuccess
+                : props.palette.fgMuted
+            }
+            wrapMode="none"
+          >
+            {props.item.feedbackRating === 'up'
+              ? en()
+                ? '[▲ Helpful]'
+                : '[▲ 已赞]'
+              : en()
+                ? '[▼ Unhelpful]'
+                : '[▼ 已踩]'}
+          </text>
+        </box>
+      </Show>
     </box>
   )
 }
@@ -1101,130 +1161,189 @@ function SystemNoticeBlock(props: {
 }
 
 interface ScopedTranscriptState {
-  readonly isReasoningExpanded: (blockKey: string) => boolean
-  readonly toggleReasoningBlock: (blockKey: string) => void
+  readonly isReasoningExpanded: (candidateKeys: readonly string[]) => boolean
+  readonly toggleReasoningBlock: (candidateKeys: readonly string[]) => void
   readonly isExploreGroupExpanded: (groupId: string) => boolean
   readonly toggleExploreGroup: (groupId: string) => void
 }
 
-function renderTranscriptItem(
-  item: TranscriptItem,
-  props: TranscriptPaneProps,
-  turnActionCards: readonly ActionCardRow[],
-  scopedState: ScopedTranscriptState,
-): JSX.Element {
-  switch (item.kind) {
-    case 'user':
-      return (
-        <UserMessageBlock
-          item={item}
-          palette={props.palette}
-          locale={props.locale}
-          onOpenImagePreview={props.onOpenImagePreview}
-          onOpenPathInApp={props.onOpenPathInApp}
-          onCopyText={props.onCopyText}
-        />
-      )
-    case 'assistant': {
-      const reasoningKey = buildReasoningBlockKey(item)
-      return (
-        <Show
-          when={turnActionCards.length > 0}
-          fallback={
-            <AssistantMessageBlock
-              item={item}
-              reasoningExpanded={scopedState.isReasoningExpanded(reasoningKey)}
-              palette={props.palette}
-              locale={props.locale}
-              onToggleReasoningBlock={() => scopedState.toggleReasoningBlock(reasoningKey)}
-              onOpenImagePreview={props.onOpenImagePreview}
-              onOpenPathInApp={props.onOpenPathInApp}
-              onCopyText={props.onCopyText}
-            />
-          }
-        >
-          <box flexDirection="column" gap={1}>
-            <AssistantMessageBlock
-              item={item}
-              reasoningExpanded={scopedState.isReasoningExpanded(reasoningKey)}
-              palette={props.palette}
-              locale={props.locale}
-              onToggleReasoningBlock={() => scopedState.toggleReasoningBlock(reasoningKey)}
-              onOpenImagePreview={props.onOpenImagePreview}
-              onOpenPathInApp={props.onOpenPathInApp}
-              onCopyText={props.onCopyText}
-            />
-            <For each={turnActionCards}>
-              {(card) => (
-                <ActionCardBlock
-                  card={card}
-                  palette={props.palette}
-                  onTriggerActionCard={props.onTriggerActionCard}
-                />
-              )}
-            </For>
-          </box>
-        </Show>
-      )
-    }
-    case 'tool':
-      return (
-        <ToolCardView
-          card={item.card}
-          palette={props.palette}
-          workspaceCwd={props.workspaceCwd}
-          locale={props.locale}
-        />
-      )
-    case 'deliverables':
-      return (
-        <DeliverablesBlock
-          item={item}
-          palette={props.palette}
-          locale={props.locale}
-          onOpenImagePreview={props.onOpenImagePreview}
-          onOpenPathInApp={props.onOpenPathInApp}
-          onCopyText={props.onCopyText}
-        />
-      )
-    case 'system-notice':
-      return <SystemNoticeBlock item={item} palette={props.palette} />
-    default:
-      return <box />
-  }
+function isCtrlScrollKey(evt: KeyEvent, letter: 'u' | 'b' | 'f', rawByte: string): boolean {
+  if (evt.sequence === rawByte && !evt.meta && !evt.option) return true
+  return Boolean(
+    evt.ctrl && !evt.meta && !evt.option && !evt.shift && evt.name?.toLowerCase() === letter,
+  )
 }
 
-function renderStreamEntry(
-  entry: StreamEntry,
-  props: TranscriptPaneProps,
-  cardsByAssistantId: ReadonlyMap<string, readonly ActionCardRow[]>,
-  scopedState: ScopedTranscriptState,
-): JSX.Element {
-  if (entry.entryKind === 'shell') {
-    return (
-      <ShellExecutionCard
-        item={entry.execution}
-        palette={props.palette}
-        locale={props.locale}
-        onToggleCollapse={props.onToggleShellCollapse}
-      />
-    )
-  }
-  if (entry.entryKind === 'explore-group') {
-    return (
-      <ExploreGroupRow
-        cards={entry.cards}
-        palette={props.palette}
-        workspaceCwd={props.workspaceCwd}
-        locale={props.locale}
-        expanded={scopedState.isExploreGroupExpanded(entry.groupId)}
-        onToggle={() => scopedState.toggleExploreGroup(entry.groupId)}
-      />
-    )
-  }
-  const matchedCards =
-    entry.item.kind === 'assistant' ? (cardsByAssistantId.get(entry.item.id) ?? []) : []
-  return renderTranscriptItem(entry.item, props, matchedCards, scopedState)
+function openTranscriptImagesInModal(
+  imgs: readonly TranscriptImageItem[],
+  idx: number,
+  onOpenImagePreview?: (items: readonly ImagePreviewEntry[], initialIndex?: number) => void,
+): void {
+  if (!onOpenImagePreview) return
+  const activeImgs = imgs.filter((img) => img.offloaded !== true)
+  if (activeImgs.length === 0) return
+  const clicked = imgs[idx]
+  const resolvedIdx =
+    clicked && clicked.offloaded !== true
+      ? Math.max(0, activeImgs.indexOf(clicked))
+      : Math.max(0, Math.min(idx, activeImgs.length - 1))
+  onOpenImagePreview(
+    activeImgs.map((img) => toImagePreviewEntry(img)),
+    resolvedIdx,
+  )
+}
+
+function StreamEntryRow(rowProps: {
+  readonly entryKey: string
+  readonly entriesByKey: Accessor<ReadonlyMap<string, StreamEntry>>
+  readonly paneProps: TranscriptPaneProps
+  readonly cardsByAssistantId: Accessor<ReadonlyMap<string, readonly ActionCardRow[]>>
+  readonly scopedState: ScopedTranscriptState
+}): JSX.Element {
+  const entry = createMemo(() => rowProps.entriesByKey().get(rowProps.entryKey))
+  const entryKind = createMemo(() => entry()?.entryKind)
+  const transcriptItem = createMemo(() => {
+    const cur = entry()
+    return cur?.entryKind === 'transcript' ? cur.item : undefined
+  })
+  const transcriptKind = createMemo(() => transcriptItem()?.kind)
+
+  return (
+    <Switch fallback={<box />}>
+      <Match when={entryKind() === 'shell'}>
+        <ShellExecutionCard
+          item={(entry() as Extract<StreamEntry, { readonly entryKind: 'shell' }>).execution}
+          palette={rowProps.paneProps.palette}
+          locale={rowProps.paneProps.locale}
+          onToggleCollapse={rowProps.paneProps.onToggleShellCollapse}
+        />
+      </Match>
+
+      <Match when={entryKind() === 'explore-group'}>
+        <ExploreGroupRow
+          cards={(entry() as Extract<StreamEntry, { readonly entryKind: 'explore-group' }>).cards}
+          palette={rowProps.paneProps.palette}
+          workspaceCwd={rowProps.paneProps.workspaceCwd}
+          locale={rowProps.paneProps.locale}
+          expanded={rowProps.scopedState.isExploreGroupExpanded(
+            (entry() as Extract<StreamEntry, { readonly entryKind: 'explore-group' }>).groupId,
+          )}
+          onToggle={() => {
+            const cur = entry()
+            if (cur?.entryKind === 'explore-group') {
+              rowProps.scopedState.toggleExploreGroup(cur.groupId)
+            }
+          }}
+          onOpenImagePreview={(imgs, idx) =>
+            openTranscriptImagesInModal(imgs, idx, rowProps.paneProps.onOpenImagePreview)
+          }
+        />
+      </Match>
+
+      <Match when={entryKind() === 'transcript'}>
+        <Switch fallback={<box />}>
+          <Match when={transcriptKind() === 'user'}>
+            <UserMessageBlock
+              item={transcriptItem() as Extract<TranscriptItem, { readonly kind: 'user' }>}
+              palette={rowProps.paneProps.palette}
+              locale={rowProps.paneProps.locale}
+              onOpenImagePreview={rowProps.paneProps.onOpenImagePreview}
+              onOpenPathInApp={rowProps.paneProps.onOpenPathInApp}
+              onCopyText={rowProps.paneProps.onCopyText}
+            />
+          </Match>
+
+          <Match when={transcriptKind() === 'assistant'}>
+            {(() => {
+              const assistantItem = () =>
+                transcriptItem() as Extract<TranscriptItem, { readonly kind: 'assistant' }>
+              const reasoningKeys = createMemo(() => getReasoningCandidateKeys(assistantItem()))
+              const turnActionCards = createMemo(
+                () => rowProps.cardsByAssistantId().get(assistantItem().id) ?? [],
+              )
+              return (
+                <Show
+                  when={turnActionCards().length > 0}
+                  fallback={
+                    <AssistantMessageBlock
+                      item={assistantItem()}
+                      reasoningExpanded={rowProps.scopedState.isReasoningExpanded(reasoningKeys())}
+                      palette={rowProps.paneProps.palette}
+                      locale={rowProps.paneProps.locale}
+                      onToggleReasoningBlock={() =>
+                        rowProps.scopedState.toggleReasoningBlock(reasoningKeys())
+                      }
+                      onOpenImagePreview={rowProps.paneProps.onOpenImagePreview}
+                      onOpenPathInApp={rowProps.paneProps.onOpenPathInApp}
+                      onCopyText={rowProps.paneProps.onCopyText}
+                    />
+                  }
+                >
+                  <box flexDirection="column" gap={1}>
+                    <AssistantMessageBlock
+                      item={assistantItem()}
+                      reasoningExpanded={rowProps.scopedState.isReasoningExpanded(reasoningKeys())}
+                      palette={rowProps.paneProps.palette}
+                      locale={rowProps.paneProps.locale}
+                      onToggleReasoningBlock={() =>
+                        rowProps.scopedState.toggleReasoningBlock(reasoningKeys())
+                      }
+                      onOpenImagePreview={rowProps.paneProps.onOpenImagePreview}
+                      onOpenPathInApp={rowProps.paneProps.onOpenPathInApp}
+                      onCopyText={rowProps.paneProps.onCopyText}
+                    />
+                    <For each={turnActionCards()}>
+                      {(card) => (
+                        <ActionCardBlock
+                          card={card}
+                          palette={rowProps.paneProps.palette}
+                          onTriggerActionCard={rowProps.paneProps.onTriggerActionCard}
+                        />
+                      )}
+                    </For>
+                  </box>
+                </Show>
+              )
+            })()}
+          </Match>
+
+          <Match when={transcriptKind() === 'tool'}>
+            <ToolCardView
+              card={(transcriptItem() as Extract<TranscriptItem, { readonly kind: 'tool' }>).card}
+              palette={rowProps.paneProps.palette}
+              workspaceCwd={rowProps.paneProps.workspaceCwd}
+              locale={rowProps.paneProps.locale}
+              onOpenImagePreview={(imgs, idx) =>
+                openTranscriptImagesInModal(imgs, idx, rowProps.paneProps.onOpenImagePreview)
+              }
+            />
+          </Match>
+
+          <Match when={transcriptKind() === 'deliverables'}>
+            <DeliverablesBlock
+              item={
+                transcriptItem() as Extract<TranscriptItem, { readonly kind: 'deliverables' }>
+              }
+              palette={rowProps.paneProps.palette}
+              locale={rowProps.paneProps.locale}
+              onOpenImagePreview={rowProps.paneProps.onOpenImagePreview}
+              onOpenPathInApp={rowProps.paneProps.onOpenPathInApp}
+              onCopyText={rowProps.paneProps.onCopyText}
+            />
+          </Match>
+
+          <Match when={transcriptKind() === 'system-notice'}>
+            <SystemNoticeBlock
+              item={
+                transcriptItem() as Extract<TranscriptItem, { readonly kind: 'system-notice' }>
+              }
+              palette={rowProps.paneProps.palette}
+            />
+          </Match>
+        </Switch>
+      </Match>
+    </Switch>
+  )
 }
 
 /** Borderless conversation transcript stream with hidden scrollbar track and viewport-locked reading continuity. */
@@ -1255,8 +1374,20 @@ export function TranscriptPane(props: TranscriptPaneProps): JSX.Element {
     }
   }
 
+  const isScrolledUp = createMemo(() => props.scrolledUp === true || internalScrolledUp())
+
   const preserveScrollAnchor = (mutate: () => void): void => {
     if (!scrollRef || scrollRef.isDestroyed) {
+      mutate()
+      return
+    }
+    const wasAtBottom = !isScrolledUp()
+    const prevMaxScrollTop = Math.max(0, scrollRef.scrollHeight - scrollRef.viewport.height)
+    if (wasAtBottom && prevMaxScrollTop < 1) {
+      if (props.scrolledUp !== true) {
+        scrollRef.stickyScroll = true
+      }
+      setInternalScrolledUp(false)
       mutate()
       return
     }
@@ -1265,26 +1396,33 @@ export function TranscriptPane(props: TranscriptPaneProps): JSX.Element {
     mutate()
     scrollRef.afterLayout(() => {
       if (!scrollRef || scrollRef.isDestroyed) return
-      scrollRef.scrollTo(anchorScrollTop)
+      const newMaxScrollTop = Math.max(0, scrollRef.scrollHeight - scrollRef.viewport.height)
+      scrollRef.scrollTo(Math.max(0, Math.min(anchorScrollTop, newMaxScrollTop)))
       syncScrollState()
     })
   }
 
-  const isReasoningExpanded = (blockKey: string): boolean => {
+  const isReasoningExpanded = (candidateKeys: readonly string[]): boolean => {
     const map = expandedReasoningIds()
-    if (Object.prototype.hasOwnProperty.call(map, blockKey)) {
-      return Boolean(map[blockKey])
+    for (const key of candidateKeys) {
+      if (Object.prototype.hasOwnProperty.call(map, key)) {
+        return Boolean(map[key])
+      }
     }
     return props.showReasoning
   }
 
-  const toggleReasoningBlock = (blockKey: string): void => {
+  const toggleReasoningBlock = (candidateKeys: readonly string[]): void => {
+    if (candidateKeys.length === 0) return
     preserveScrollAnchor(() => {
-      const next = !isReasoningExpanded(blockKey)
-      setExpandedReasoningIds((prev) => ({
-        ...prev,
-        [blockKey]: next,
-      }))
+      const next = !isReasoningExpanded(candidateKeys)
+      setExpandedReasoningIds((prev) => {
+        const updated: Record<string, boolean> = { ...prev }
+        for (const key of candidateKeys) {
+          updated[key] = next
+        }
+        return updated
+      })
     })
   }
 
@@ -1322,7 +1460,53 @@ export function TranscriptPane(props: TranscriptPaneProps): JSX.Element {
     instance.viewport.on('resize', syncScrollState)
   }
 
+  const scrollByLines = (deltaLines: number): boolean => {
+    if (!scrollRef || scrollRef.isDestroyed || deltaLines === 0) return false
+    const maxScrollTop = Math.max(0, scrollRef.scrollHeight - scrollRef.viewport.height)
+    if (maxScrollTop < 1) return false
+    if (deltaLines < 0) {
+      if (scrollRef.scrollTop <= 0) return false
+      scrollRef.stickyScroll = false
+      scrollRef.scrollBy(deltaLines)
+      syncScrollState()
+      return true
+    }
+    if (!isScrolledUp() && maxScrollTop - scrollRef.scrollTop < 1) return false
+    scrollRef.scrollBy(deltaLines)
+    syncScrollState()
+    return true
+  }
+
+  const tryHalfPageDownIfScrolledUp = (): boolean => {
+    if (!scrollRef || scrollRef.isDestroyed) return false
+    const maxScrollTop = Math.max(0, scrollRef.scrollHeight - scrollRef.viewport.height)
+    const awayFromBottom = maxScrollTop >= 1 && maxScrollTop - scrollRef.scrollTop >= 1
+    if (!awayFromBottom && !isScrolledUp()) return false
+    if (maxScrollTop < 1) return false
+    const halfPageStep = Math.max(1, Math.floor(scrollRef.viewport.height / 2))
+    scrollRef.scrollBy(halfPageStep)
+    syncScrollState()
+    return true
+  }
+
+  const scrollController: TranscriptScrollController = {
+    scrollByLines,
+    tryHalfPageDownIfScrolledUp,
+    isScrolledUp: () => isScrolledUp(),
+    isScrollBox: (node) => Boolean(scrollRef && node === scrollRef),
+    containsRenderable: (target) => {
+      if (!scrollRef || !target) return false
+      for (let cur: Renderable | null = target; cur; cur = cur.parent) {
+        if (cur === scrollRef) return true
+      }
+      return false
+    },
+  }
+
+  props.onRegisterScrollController?.(scrollController)
+
   onCleanup(() => {
+    props.onRegisterScrollController?.(undefined)
     detachScrollListeners(scrollRef)
     scrollRef = undefined
   })
@@ -1352,8 +1536,6 @@ export function TranscriptPane(props: TranscriptPaneProps): JSX.Element {
     syncScrollState()
   })
 
-  const isScrolledUp = createMemo(() => props.scrolledUp === true || internalScrolledUp())
-
   const jumpToBottom = (): void => {
     if (scrollRef && !scrollRef.isDestroyed) {
       scrollRef.stickyScroll = true
@@ -1363,44 +1545,134 @@ export function TranscriptPane(props: TranscriptPaneProps): JSX.Element {
   }
 
   useKeyboard((evt: KeyEvent) => {
-    if (props.keyboardScrollEnabled === false) return
+    if ((evt as { readonly eventType?: string }).eventType === 'release') return
+    if (props.keyboardScrollEnabled === false || props.leaderPending) return
     if (evt.defaultPrevented) return
     if (!scrollRef || scrollRef.isDestroyed) return
-    if (evt.ctrl || evt.meta || evt.option) return
 
     const maxScrollTop = Math.max(0, scrollRef.scrollHeight - scrollRef.viewport.height)
+    const fullPageStep = Math.max(1, scrollRef.viewport.height - 2)
+    const halfPageStep = Math.max(1, Math.floor(scrollRef.viewport.height / 2))
+    const popupOpen = props.promptPopupOpen === true
+    const inlineOpen = props.hasActiveInlineItem === true
+    const focusedEditor = scrollRef.ctx.currentFocusedEditor
+    const hasDraftText =
+      props.promptHasDraft === true ||
+      Boolean(focusedEditor && focusedEditor.plainText.length > 0)
 
-    if (evt.name === 'pageup') {
-      if (maxScrollTop < 1) return
-      const step = Math.max(1, scrollRef.viewport.height - 1)
-      scrollRef.stickyScroll = false
-      scrollRef.scrollBy(-step)
-      syncScrollState()
+    // 1. PageUp / PageDown (without Ctrl; works with draft and approval/question L1 drawers)
+    if (!evt.ctrl && evt.name === 'pageup') {
+      if (popupOpen) return
+      if (maxScrollTop >= 1) {
+        scrollByLines(-fullPageStep)
+      }
+      evt.preventDefault()
+      evt.stopPropagation()
       return
     }
 
-    if (evt.name === 'pagedown') {
-      if (maxScrollTop < 1) return
-      const step = Math.max(1, scrollRef.viewport.height - 1)
-      scrollRef.scrollBy(step)
-      syncScrollState()
+    if (!evt.ctrl && evt.name === 'pagedown') {
+      if (popupOpen) return
+      if (maxScrollTop >= 1) {
+        scrollByLines(fullPageStep)
+      }
+      evt.preventDefault()
+      evt.stopPropagation()
       return
     }
 
-    if (evt.name === 'home') {
-      if (maxScrollTop < 1) return
-      const focusedEditor = scrollRef.ctx.currentFocusedEditor
-      if (focusedEditor && focusedEditor.plainText.length > 0) return
-      scrollRef.stickyScroll = false
-      scrollRef.scrollTo(0)
-      syncScrollState()
+    // 2. Shift+Up/Down and Alt+Up/Down (without Ctrl; works regardless of draft)
+    if (
+      (evt.name === 'up' || evt.name === 'down') &&
+      !evt.ctrl &&
+      (evt.shift || evt.option || evt.meta)
+    ) {
+      if (maxScrollTop >= 1) {
+        scrollByLines(evt.name === 'up' ? -3 : 3)
+      }
+      evt.preventDefault()
+      evt.stopPropagation()
       return
     }
 
-    if (evt.name === 'end' && isScrolledUp()) {
+    // 3. Ctrl+Home / Ctrl+End (works regardless of draft)
+    if (evt.ctrl && !evt.meta && !evt.option && evt.name === 'home') {
+      if (maxScrollTop >= 1) {
+        scrollRef.stickyScroll = false
+        scrollRef.scrollTo(0)
+        syncScrollState()
+      }
+      evt.preventDefault()
+      evt.stopPropagation()
+      return
+    }
+
+    if (evt.ctrl && !evt.meta && !evt.option && evt.name === 'end') {
       jumpToBottom()
       evt.preventDefault()
       evt.stopPropagation()
+      return
+    }
+
+    // 4. Empty-draft & no-L1-drawer shortcuts
+    if (!hasDraftText && !inlineOpen) {
+      if (isCtrlScrollKey(evt, 'u', '\x15')) {
+        if (maxScrollTop >= 1) {
+          scrollByLines(-halfPageStep)
+        }
+        evt.preventDefault()
+        evt.stopPropagation()
+        return
+      }
+
+      if (isCtrlScrollKey(evt, 'b', '\x02')) {
+        if (maxScrollTop >= 1) {
+          scrollByLines(-fullPageStep)
+        }
+        evt.preventDefault()
+        evt.stopPropagation()
+        return
+      }
+
+      if (isCtrlScrollKey(evt, 'f', '\x06')) {
+        if (maxScrollTop >= 1) {
+          scrollByLines(fullPageStep)
+        }
+        evt.preventDefault()
+        evt.stopPropagation()
+        return
+      }
+
+      const plainKey = !evt.ctrl && !evt.meta && !evt.option && !evt.shift
+      if (plainKey && !popupOpen) {
+        if (evt.name === 'home') {
+          if (maxScrollTop >= 1) {
+            scrollRef.stickyScroll = false
+            scrollRef.scrollTo(0)
+            syncScrollState()
+            evt.preventDefault()
+            evt.stopPropagation()
+          }
+          return
+        }
+
+        if (evt.name === 'end') {
+          if (isScrolledUp() || maxScrollTop >= 1) {
+            jumpToBottom()
+            evt.preventDefault()
+            evt.stopPropagation()
+          }
+          return
+        }
+
+        if ((evt.name === 'up' || evt.name === 'down') && (props.promptHistoryLength ?? 0) === 0) {
+          if (maxScrollTop >= 1) {
+            scrollByLines(evt.name === 'up' ? -3 : 3)
+            evt.preventDefault()
+            evt.stopPropagation()
+          }
+        }
+      }
     }
   })
 
@@ -1443,8 +1715,24 @@ export function TranscriptPane(props: TranscriptPaneProps): JSX.Element {
     buildOrderedStreamEntries(props.items, props.shellExecutions, actionCardPlacement().byAssistantId),
   )
 
+  const streamEntriesByKey = createMemo<ReadonlyMap<string, StreamEntry>>(() => {
+    const map = new Map<string, StreamEntry>()
+    for (const entry of streamEntries()) {
+      map.set(entry.key, entry)
+    }
+    return map
+  })
+
+  const streamEntryKeys = createMemo<readonly string[]>((prev) => {
+    const next = streamEntries().map((entry) => entry.key)
+    if (prev && prev.length === next.length && prev.every((k, idx) => k === next[idx])) {
+      return prev
+    }
+    return next
+  })
+
   const isEmpty = () =>
-    streamEntries().length === 0 && (props.actionCards?.length ?? 0) === 0
+    streamEntryKeys().length === 0 && (props.actionCards?.length ?? 0) === 0
   const en = () => isEnglishLocale(props.locale)
 
   const hasStreamingAssistant = createMemo(() =>
@@ -1465,14 +1753,19 @@ export function TranscriptPane(props: TranscriptPaneProps): JSX.Element {
       position="relative"
       flexDirection="column"
       flexGrow={1}
+      flexShrink={1}
+      minHeight={0}
       maxHeight={props.maxHeight}
       backgroundColor={props.palette.bgBase}
     >
       <scrollbox
         ref={bindScrollBox}
         flexGrow={1}
+        flexShrink={1}
+        minHeight={0}
         scrollY={true}
         scrollX={false}
+        scrollAcceleration={TRANSCRIPT_WHEEL_ACCELERATION}
         verticalScrollbarOptions={{ visible: false }}
         stickyScroll={!isScrolledUp()}
         stickyStart="bottom"
@@ -1496,8 +1789,16 @@ export function TranscriptPane(props: TranscriptPaneProps): JSX.Element {
               />
             }
           >
-            <For each={streamEntries()}>
-              {(entry) => renderStreamEntry(entry, props, actionCardPlacement().byAssistantId, scopedState)}
+            <For each={streamEntryKeys()}>
+              {(entryKey) => (
+                <StreamEntryRow
+                  entryKey={entryKey}
+                  entriesByKey={streamEntriesByKey}
+                  paneProps={props}
+                  cardsByAssistantId={() => actionCardPlacement().byAssistantId}
+                  scopedState={scopedState}
+                />
+              )}
             </For>
             <For each={actionCardPlacement().tailCards}>
               {(card) => (

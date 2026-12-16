@@ -3,7 +3,7 @@
  * Keeps `apply(ctx, config)` synchronous, awaits `ctx.get('loader')?.await?.()`
  * inside managed async startup before creating or resuming an Agent, supports
  * keyless cold launch into `Home` view, `--locale`, `--port`, single-line non-TTY exit `1`,
- * and bounded idempotent `800 ms` teardown.
+ * live `.volatile()` settings updates without fiber teardown, and bounded idempotent `800 ms` teardown.
  */
 
 import path from 'node:path'
@@ -17,8 +17,13 @@ import { DshOpenCodeApp } from './app.tsx'
 import {
   DEFAULT_SIDEBAR_MIN_COLUMNS,
   detectTerminalAdaptation,
+  isPlainRecord,
+  isVolatile,
+  resolvePlainTuiConfig,
+  safeCtxGet,
 } from './bridge/adaptive-schema.ts'
 import { createCordisTuiBridge } from './bridge/cordis-store.ts'
+import { sanitizeChildShellEnvironment } from './bridge/host-services.ts'
 import type {
   CollaborationMode,
   CordisTuiBridge,
@@ -28,6 +33,8 @@ import type {
   TuiStartupOptions,
   UiLocale,
 } from './types.ts'
+
+export { isVolatile, resolvePlainTuiConfig, sanitizeChildShellEnvironment }
 
 const CLI_VERSION = '0.7.0'
 
@@ -55,24 +62,28 @@ export const inject: string[] = [
   'agentDefaultModel',
 ]
 
-export const Config: z<DshTuiPluginConfig> = z.object({
+const rawConfigSchema = z.object({
   themeName: z
     .union(['opencode', 'tokyonight', 'catppuccin', 'dracula', 'gruvbox', 'nord'])
     .default('opencode')
-    .description('Built-in color theme identifier'),
+    .description('Built-in color theme identifier')
+    .volatile(),
   theme: z
     .union(['dark', 'light'])
     .default('dark')
-    .description('Color mode for the selected theme'),
+    .description('Color mode for the selected theme')
+    .volatile(),
   locale: z
     .union(['zh-CN', 'en-US'])
     .default('zh-CN')
-    .description('User interface language locale (zh-CN or en-US)'),
+    .description('User interface language locale (zh-CN or en-US)')
+    .volatile(),
   sidebarMinColumns: z
     .natural()
     .min(60)
     .default(DEFAULT_SIDEBAR_MIN_COLUMNS)
-    .description('Minimum terminal width in columns required to display the right sidebar'),
+    .description('Minimum terminal width in columns required to display the right sidebar')
+    .volatile(),
   callbackPort: z
     .natural()
     .max(65535)
@@ -81,21 +92,38 @@ export const Config: z<DshTuiPluginConfig> = z.object({
   defaultSubmitMode: z
     .union(['followup', 'steer'])
     .default('followup')
-    .description('Default prompt delivery mode'),
+    .description('Default prompt delivery mode')
+    .volatile(),
   defaultCollaborationMode: z
     .union(['followup', 'steer', 'plan'])
     .default('followup' as CollaborationMode)
-    .description('Default 3-state session collaboration mode'),
+    .description('Default 3-state session collaboration mode')
+    .volatile(),
   maxTranscriptItems: z
     .natural()
     .min(20)
     .default(500)
-    .description('Maximum number of transcript rows retained in reactive state'),
+    .description('Maximum number of transcript rows retained in reactive state')
+    .volatile(),
   leaderTimeoutMs: z
     .natural()
     .min(200)
     .default(1500)
-    .description('Timeout in milliseconds for Ctrl+X leader key chords'),
+    .description('Timeout in milliseconds for Ctrl+X leader key chords')
+    .volatile(),
+  showReasoning: z
+    .boolean()
+    .default(true)
+    .description('Show model reasoning blocks in transcript')
+    .volatile(),
+})
+
+export const Config: z<DshTuiPluginConfig> = new Proxy(rawConfigSchema, {
+  apply(target, thisArg, argArray) {
+    return resolvePlainTuiConfig(
+      Reflect.apply(target, thisArg, argArray) as DshTuiPluginConfig,
+    )
+  },
 }) as unknown as z<DshTuiPluginConfig>
 
 export interface DestroyableCliRenderer {
@@ -157,6 +185,116 @@ function parseValidCallbackPort(rawPort: string): number | undefined {
   return Number.isInteger(num) && num >= 0 && num <= 65535 ? num : undefined
 }
 
+function hasAnyVolatileField(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  return Object.values(raw as Record<string, unknown>).some((val) => isVolatile(val))
+}
+
+function readLivePlainTuiConfig(ctx: Context, rawConfig?: DshTuiPluginConfig): DshTuiPluginConfig {
+  if (hasAnyVolatileField(rawConfig)) {
+    return resolvePlainTuiConfig(rawConfig)
+  }
+  const fiberCfg = (ctx as { fiber?: { effectiveConfig?: unknown } }).fiber?.effectiveConfig
+  if (hasAnyVolatileField(fiberCfg)) {
+    return resolvePlainTuiConfig(fiberCfg as DshTuiPluginConfig)
+  }
+  const settingsSvc = safeCtxGet<{
+    describe?: (opts?: { redactSecrets?: boolean }) => ReadonlyArray<{ ns: string; value?: unknown }>
+  }>(ctx, 'settings')
+  if (typeof settingsSvc?.describe === 'function') {
+    try {
+      const hit = settingsSvc
+        .describe({ redactSecrets: true })
+        .find((row) => String(row.ns) === name)
+      if (isPlainRecord(hit?.value)) {
+        return {
+          ...resolvePlainTuiConfig(rawConfig),
+          ...resolvePlainTuiConfig(hit.value as DshTuiPluginConfig),
+        }
+      }
+    } catch {
+      // Fall back to direct config unwrapping when settings inspection throws.
+    }
+  }
+  return resolvePlainTuiConfig(rawConfig)
+}
+
+/**
+ * Subscribe to `settings/document-updated` (for `dsh-opencode-tui`) and `loader/volatile-update`
+ * so live `.volatile()` edits to `themeName`, `theme`, `locale`, and `showReasoning` apply
+ * directly to the active `CordisTuiBridge` without tearing down the TUI renderer fiber.
+ */
+export function bindLiveVolatileTuiSettings(
+  ctx: Context,
+  rawConfig: DshTuiPluginConfig | undefined,
+  getBridge: () => CordisTuiBridge | undefined,
+  isDisposed?: () => boolean,
+): () => void {
+  let lastLiveSnapshot: DshTuiPluginConfig = { ...resolvePlainTuiConfig(rawConfig) }
+
+  const applyLiveVolatileSettings = (): void => {
+    if (isDisposed?.()) return
+    const activeBridge = getBridge()
+    if (!activeBridge) return
+    const liveCfg = readLivePlainTuiConfig(ctx, rawConfig)
+    const themeChanged =
+      liveCfg.themeName !== lastLiveSnapshot.themeName ||
+      liveCfg.theme !== lastLiveSnapshot.theme
+    if (themeChanged) {
+      const targetThemeName =
+        liveCfg.themeName && isValidThemeName(liveCfg.themeName)
+          ? liveCfg.themeName
+          : activeBridge.state.themeName
+      const targetThemeMode =
+        liveCfg.theme && isValidThemeMode(liveCfg.theme)
+          ? liveCfg.theme
+          : activeBridge.state.themeMode
+      if (
+        targetThemeName !== activeBridge.state.themeName ||
+        targetThemeMode !== activeBridge.state.themeMode
+      ) {
+        activeBridge.setTheme(targetThemeName, targetThemeMode)
+      }
+    }
+    if (
+      liveCfg.locale &&
+      isValidLocale(liveCfg.locale) &&
+      liveCfg.locale !== lastLiveSnapshot.locale &&
+      liveCfg.locale !== activeBridge.state.locale
+    ) {
+      activeBridge.setLocale?.(liveCfg.locale)
+    }
+    if (
+      typeof liveCfg.showReasoning === 'boolean' &&
+      liveCfg.showReasoning !== lastLiveSnapshot.showReasoning &&
+      liveCfg.showReasoning !== activeBridge.state.showReasoning
+    ) {
+      activeBridge.toggleReasoning()
+    }
+    lastLiveSnapshot = { ...liveCfg }
+  }
+
+  const offSettingsUpdated =
+    typeof ctx.on === 'function'
+      ? ctx.on('settings/document-updated', (ns) => {
+          if (String(ns) === name) {
+            applyLiveVolatileSettings()
+          }
+        })
+      : undefined
+  const offVolatileUpdated =
+    typeof ctx.on === 'function'
+      ? ctx.on('loader/volatile-update', () => {
+          applyLiveVolatileSettings()
+        })
+      : undefined
+
+  return () => {
+    offSettingsUpdated?.()
+    offVolatileUpdated?.()
+  }
+}
+
 interface LoaderAwaitableLike {
   await?: () => Promise<void>
 }
@@ -188,6 +326,7 @@ export interface BootstrapTuiRuntimeResult {
 export async function bootstrapTuiRuntime(
   options: BootstrapTuiRuntimeOptions,
 ): Promise<BootstrapTuiRuntimeResult | undefined> {
+  sanitizeChildShellEnvironment()
   if (options.isDisposed?.()) return undefined
 
   const loader =
@@ -199,11 +338,13 @@ export async function bootstrapTuiRuntime(
   }
   if (options.isDisposed?.()) return undefined
 
+  const plainConfig =
+    options.config !== undefined ? resolvePlainTuiConfig(options.config) : undefined
   const createBridgeFn = options.createBridge ?? createCordisTuiBridge
   const createdBridge = await createBridgeFn({
     ctx: options.ctx,
     startup: options.startup,
-    config: options.config,
+    config: plainConfig,
   })
   options.onBridgeReady?.(createdBridge)
 
@@ -238,23 +379,39 @@ interface RawCmdlineFlagValues {
   theme?: string
   locale?: string
   port?: string
+  model?: string
+  effort?: string
+  permissionMode?: string
 }
 
-function parseTuiCliOptions(ctx: Context, config?: DshTuiPluginConfig): TuiStartupOptions | undefined {
+export function parseTuiCliOptions(
+  ctx: Context,
+  config?: DshTuiPluginConfig,
+): TuiStartupOptions | undefined {
+  const plainConfig = resolvePlainTuiConfig(config)
   let parsedStartup: TuiStartupOptions | undefined
 
   const program = new Command('dsh-tui')
-    .version(CLI_VERSION)
+    .version(CLI_VERSION, '-v, --version', 'Output the version number')
     .description('Interactive terminal user interface for deepseek-harness')
-    .option('--resume <id>', 'Resume an existing session by session ID')
+    .option('-r, --resume <id>', 'Resume an existing session by session ID')
     .option('--cwd <dir>', 'Working directory for newly created sessions')
     .option(
       '--theme-name <name>',
       'Color theme name (opencode, tokyonight, catppuccin, dracula, gruvbox, nord)',
     )
-    .option('--theme <mode>', 'Theme color mode (dark or light)')
+    .option(
+      '--theme <modeOrName>',
+      'Theme color mode (dark or light) or theme name (opencode, tokyonight, catppuccin, dracula, gruvbox, nord)',
+    )
     .option('--locale <locale>', 'UI display locale (zh-CN or en-US)')
     .option('--port <port>', 'Loopback OAuth callback port (1-65535, or 0 for ephemeral)')
+    .option('-m, --model <spec>', 'Initial model or provider/model identifier')
+    .option('--effort <level>', 'Initial reasoning effort level')
+    .option(
+      '--permission-mode <preset>',
+      'Initial permission preset (read-only, workspace-write, danger-full-access)',
+    )
     .argument('[prompt...]', 'Optional initial prompt words submitted after startup')
     .action((promptWords: string[], opts: RawCmdlineFlagValues) => {
       if (opts.themeName !== undefined && !isValidThemeName(opts.themeName)) {
@@ -262,9 +419,25 @@ function parseTuiCliOptions(ctx: Context, config?: DshTuiPluginConfig): TuiStart
           `Invalid --theme-name "${opts.themeName}". Expected one of: ${VALID_THEMES.join(', ')}`,
         )
       }
-      if (opts.theme !== undefined && !isValidThemeMode(opts.theme)) {
-        program.error(`Invalid --theme "${opts.theme}". Expected dark or light`)
+
+      let cliThemeName: ThemeName | undefined =
+        opts.themeName !== undefined && isValidThemeName(opts.themeName)
+          ? opts.themeName
+          : undefined
+      let cliThemeMode: ThemeModeName | undefined
+
+      if (opts.theme !== undefined) {
+        if (isValidThemeMode(opts.theme)) {
+          cliThemeMode = opts.theme
+        } else if (opts.themeName === undefined && isValidThemeName(opts.theme)) {
+          cliThemeName = opts.theme
+        } else {
+          program.error(
+            `Invalid --theme "${opts.theme}". Expected mode (${VALID_MODES.join(', ')}) or theme name (${VALID_THEMES.join(', ')})`,
+          )
+        }
       }
+
       if (opts.locale !== undefined && !isValidLocale(opts.locale)) {
         program.error(`Invalid --locale "${opts.locale}". Expected zh-CN or en-US`)
       }
@@ -275,12 +448,12 @@ function parseTuiCliOptions(ctx: Context, config?: DshTuiPluginConfig): TuiStart
           program.error(`Invalid --port "${opts.port}". Expected an integer between 0 and 65535`)
         }
       } else if (
-        typeof config?.callbackPort === 'number' &&
-        Number.isInteger(config.callbackPort) &&
-        config.callbackPort >= 0 &&
-        config.callbackPort <= 65535
+        typeof plainConfig.callbackPort === 'number' &&
+        Number.isInteger(plainConfig.callbackPort) &&
+        plainConfig.callbackPort >= 0 &&
+        plainConfig.callbackPort <= 65535
       ) {
-        resolvedPort = config.callbackPort
+        resolvedPort = plainConfig.callbackPort
       }
 
       const resolvedCwd = opts.cwd ? path.resolve(opts.cwd) : process.cwd()
@@ -288,23 +461,23 @@ function parseTuiCliOptions(ctx: Context, config?: DshTuiPluginConfig): TuiStart
       const resolvedLocale: UiLocale =
         opts.locale && isValidLocale(opts.locale)
           ? opts.locale
-          : (config?.locale ?? 'zh-CN')
+          : (plainConfig.locale ?? 'zh-CN')
+      const resolvedThemeName: ThemeName | undefined = cliThemeName ?? plainConfig.themeName
+      const resolvedThemeMode: ThemeModeName | undefined = cliThemeMode ?? plainConfig.theme
+      const cleanModel = opts.model?.trim()
+      const cleanEffort = opts.effort?.trim()
+      const cleanPermissionMode = opts.permissionMode?.trim()
 
       parsedStartup = {
         cwd: resolvedCwd,
         locale: resolvedLocale,
         ...(opts.resume?.trim() ? { resumeSessionId: opts.resume.trim() } : {}),
-        ...(opts.themeName && isValidThemeName(opts.themeName)
-          ? { themeName: opts.themeName }
-          : config?.themeName
-            ? { themeName: config.themeName }
-            : {}),
-        ...(opts.theme && isValidThemeMode(opts.theme)
-          ? { theme: opts.theme }
-          : config?.theme
-            ? { theme: config.theme }
-            : {}),
+        ...(resolvedThemeName !== undefined ? { themeName: resolvedThemeName } : {}),
+        ...(resolvedThemeMode !== undefined ? { theme: resolvedThemeMode } : {}),
         ...(resolvedPort !== undefined ? { port: resolvedPort } : {}),
+        ...(cleanModel ? { model: cleanModel } : {}),
+        ...(cleanEffort ? { effort: cleanEffort } : {}),
+        ...(cleanPermissionMode ? { permissionMode: cleanPermissionMode } : {}),
         ...(joinedPrompt ? { initialPrompt: joinedPrompt } : {}),
       }
     })
@@ -314,7 +487,9 @@ function parseTuiCliOptions(ctx: Context, config?: DshTuiPluginConfig): TuiStart
 }
 
 export function apply(ctx: Context, config?: DshTuiPluginConfig): void {
-  const parsedStartup = parseTuiCliOptions(ctx, config)
+  sanitizeChildShellEnvironment()
+  const plainConfig = resolvePlainTuiConfig(config)
+  const parsedStartup = parseTuiCliOptions(ctx, plainConfig)
   if (!parsedStartup) {
     return
   }
@@ -322,7 +497,7 @@ export function apply(ctx: Context, config?: DshTuiPluginConfig): void {
   const adaptation = detectTerminalAdaptation(
     ctx,
     undefined,
-    config?.sidebarMinColumns ?? DEFAULT_SIDEBAR_MIN_COLUMNS,
+    plainConfig.sidebarMinColumns ?? DEFAULT_SIDEBAR_MIN_COLUMNS,
   )
 
   if (!adaptation.isInteractiveTty) {
@@ -337,14 +512,21 @@ export function apply(ctx: Context, config?: DshTuiPluginConfig): void {
 
   const startupOptions = parsedStartup
   const effectiveConfig: DshTuiPluginConfig = {
-    ...config,
-    locale: startupOptions.locale ?? config?.locale ?? 'zh-CN',
+    ...plainConfig,
+    locale: startupOptions.locale ?? plainConfig.locale ?? 'zh-CN',
     ...(startupOptions.port !== undefined ? { callbackPort: startupOptions.port } : {}),
   }
   let disposed = false
   let renderer: CliRenderer | undefined
   let bridge: CordisTuiBridge | undefined
   let teardownTask: Promise<void> | undefined
+
+  const unbindLiveVolatile = bindLiveVolatileTuiSettings(
+    ctx,
+    config,
+    () => bridge,
+    () => disposed,
+  )
 
   const onSighup = (): void => {
     void teardown().finally(() => {
@@ -356,6 +538,7 @@ export function apply(ctx: Context, config?: DshTuiPluginConfig): void {
     if (teardownTask) return teardownTask
     disposed = true
     process.off('SIGHUP', onSighup)
+    unbindLiveVolatile()
     teardownTask = (async () => {
       await Promise.allSettled([
         destroyCliRendererSafely(renderer, 800),
@@ -384,6 +567,7 @@ export function apply(ctx: Context, config?: DshTuiPluginConfig): void {
         isDisposed: () => disposed,
         onBridgeReady: (createdBridge) => {
           bridge = createdBridge
+          createdBridge.registerQuitHandler?.(requestQuit)
           if (!createdBridge.state.terminalCapabilities) {
             createdBridge.updateTerminalCapabilities?.(adaptation)
           }

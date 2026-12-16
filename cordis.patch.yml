@@ -17,7 +17,13 @@
 
 - id: typert-loader
   config:
-    packages: ['@deepseek-ai/dsh-file-reference']
+    packages: !!js "(() => { const pkg = '@deepseek-ai/dsh-file-reference'; const baseUrl = ctx.baseUrl; if (!baseUrl) return []; const pluginPackages = ctx.get('pluginPackages'); if (pluginPackages !== undefined) return pluginPackages.packageOf(pkg, baseUrl) !== undefined ? [pkg] : []; try { process.getBuiltinModule('node:module')?.createRequire(baseUrl).resolve(pkg + '/package.json'); return [pkg]; } catch { return []; } })()"
+
+- id: sandbox-policy
+  config:
+    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+    workspaceRoot: !!js process.cwd()
+    additionalWritableRoots: !!js "(() => { try { const fs = process.getBuiltinModule('node:fs'); const os = process.getBuiltinModule('node:os'); if (!fs || !os) return []; const real = fs.realpathSync.native(os.tmpdir()); if (real === '/tmp' || real === '/private/tmp' || real.startsWith('/tmp/') || real.startsWith('/private/tmp/')) return []; return fs.statSync(real).isDirectory() ? [real] : []; } catch { return []; } })()"
 
 - id: session-query-sqlite
   config:
@@ -29,7 +35,7 @@
       name: '@deepseek-ai/dsh-host-webserver'
       config:
         host: 127.0.0.1
-        port: !!js "(() => { const cmdSvc = ctx.get('cmdlineArgs'); const args = typeof cmdSvc?.get === 'function' ? cmdSvc.get() : (cmdSvc?.args ?? []); const idx = args.findIndex(a => a === '--port' || a.startsWith('--port=')); if (idx >= 0) { const raw = args[idx].includes('=') ? args[idx].slice(args[idx].indexOf('=') + 1) : args[idx + 1]; if (raw !== undefined && String(raw).trim() !== '') { const n = Number(raw); if (Number.isInteger(n) && n >= 0 && n <= 65535) return n; } } const envRaw = (process.env.DSH_TUI_PORT ?? '').trim(); const envN = envRaw === '' ? 0 : Number(envRaw); return Number.isInteger(envN) && envN >= 0 && envN <= 65535 ? envN : 0; })()"
+        port: !!js "(() => { const cmdSvc = ctx.get('cmdlineArgs'); const args = typeof cmdSvc?.get === 'function' ? cmdSvc.get() : (cmdSvc?.args ?? []); const idx = args.findIndex(a => a === '--port' || a.startsWith('--port=')); if (idx >= 0) { const raw = args[idx].includes('=') ? args[idx].slice(args[idx].indexOf('=') + 1) : args[idx + 1]; if (raw !== undefined && String(raw).trim() !== '') { const n = Number(raw); if (Number.isInteger(n) && n >= 0 && n <= 65535) return n; } } const envRaw = (process.env.DSH_TUI_PORT ?? '').trim(); if (envRaw !== '') { const envN = Number(envRaw); if (Number.isInteger(envN) && envN >= 0 && envN <= 65535) return envN; } const editor = typeof ctx.get === 'function' ? ctx.get('configEditor') : undefined; if (typeof editor?.configuration === 'function') { for (const row of editor.configuration()) { const e = row?.entry; if (e?.id === 'dsh-opencode-tui' || e?.options?.id === 'dsh-opencode-tui' || e?.options?.name === '@local/dsh-opencode-tui') { const rawCp = row?.override?.callbackPort ?? row?.inherited?.callbackPort ?? e?.options?.config?.callbackPort; const cp = typeof rawCp?.get === 'function' ? rawCp.get() : rawCp; if (typeof cp === 'number' && Number.isInteger(cp) && cp >= 1 && cp <= 65535) return cp; } } } const loader = typeof ctx.get === 'function' ? ctx.get('loader') : undefined; const entries = typeof loader?.entries === 'function' ? loader.entries() : (Array.isArray(loader?.entries) ? loader.entries : []); for (const entry of entries) { if (entry?.id === 'dsh-opencode-tui' || entry?.options?.id === 'dsh-opencode-tui' || entry?.options?.name === '@local/dsh-opencode-tui' || entry?.name === '@local/dsh-opencode-tui') { const rawCp = entry?.options?.config?.callbackPort ?? entry?.config?.callbackPort; const cp = typeof rawCp?.get === 'function' ? rawCp.get() : rawCp; if (typeof cp === 'number' && Number.isInteger(cp) && cp >= 1 && cp <= 65535) return cp; } } return 0; })()"
 
     - id: connection
       name: '@deepseek-ai/dsh-client-connection'

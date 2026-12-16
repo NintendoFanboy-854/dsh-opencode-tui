@@ -49,12 +49,12 @@ import type {
   ActionCardRow, ActiveDialogKind, ActiveModalName, BackgroundJobRow, CollaborationMode, ContextMeterView,
   FileMentionSuggestion, FleetSnapshot, GoalSummaryView, McpServerRow, ModalRouteTarget, ModelBadgeView,
   ModelCatalogFailureView, ModelOption, ModelProviderGroup, ModelSearchableEntry,
-  PermissionPresetCatalogOption, PluginBundleRow, PluginMarketRow, PresentedDeliverableItem,
+  PermissionPresetCatalogOption, PluginBundleRow, PluginMarketIndexView, PluginMarketRow, PresentedDeliverableItem,
   PromptDeliveryMode, ScheduleTaskRow, SessionSummaryItem, SkillCatalogRow, SlashArgCompletionItem,
   SlashCommandDescriptor, SubagentMemberRow, TeamTaskRow, ThemeName, TodoRowView, TuiStoreState,
   TurnOutlineRow, UiLocale, WorkflowRunRow, WorkspaceChangedFileRow, WorkspaceFileDiffView,
 } from '../types.ts'
-import { errorMessageText, isPlainRecord, safeCtxGet, safeTry, setNestedConfigValue, thawForStore } from './adaptive-schema.ts'
+import { errorMessageText, extractContentBlocksText, isPlainRecord, safeCtxGet, safeTry, setNestedConfigValue, thawForStore, tryParseRawArgs } from './adaptive-schema.ts'
 
 /** Outcome returned by mutating Fleet actions so callers map failures to persistent `InlineError`. */
 export type FleetActionOutcome<T = void> =
@@ -67,6 +67,25 @@ export interface ForkedSessionOutcome {
   readonly sessionId: string
   readonly handle?: AgentHandle
 }
+
+export interface SubagentSettlementRecord {
+  readonly stopReason?: string
+  readonly model?: string
+  readonly elapsedMs?: number
+}
+
+export type MarketSearchOutcome =
+  | {
+    readonly ok: true
+    readonly value: readonly PluginMarketRow[]
+    readonly indexes: readonly PluginMarketIndexView[]
+    readonly marketError: string | null
+  }
+  | {
+    readonly ok: false
+    readonly error: string
+    readonly indexes: readonly PluginMarketIndexView[]
+  }
 
 export interface CollectedModelCatalogResult {
   readonly models: ModelOption[]
@@ -137,6 +156,7 @@ const ZH_CN_STATUS_ENUM_MAP: Readonly<Record<string, string>> = {
   projected: '预估', measured: '实测', usage: '用量',
   live: '活动', archived: '已归档', pinned: '已置顶', subagent: '子代理',
   accept: '接受', dismiss: '忽略', enable: '启用', create: '创建',
+  continuable: '可持续', 'one-shot': '单次', external: '外部', unknown: '未知',
 }
 
 /** Localize machine status, phase, permission, effort, and sequence enums into `zh-CN` when active. */
@@ -1108,6 +1128,42 @@ const SLASH_COMMAND_META_SPECS: Readonly<Record<string, SlashCommandMetaSpec>> =
     zhDescription: '查看上下文令牌、账号与运行状态概览',
     enDescription: 'Inspect context usage, account, and runtime status overview',
   },
+  new: {
+    zhDescription: '创建并切换到全新空白会话',
+    enDescription: 'Create and switch to a fresh session',
+  },
+  clear: {
+    zhDescription: '清空当前终端对话视图（保留当前会话）',
+    enDescription: 'Clear the current transcript view',
+  },
+  exit: {
+    zhDescription: '安全退出 DSH TUI 终端界面',
+    enDescription: 'Exit the DSH TUI terminal',
+  },
+  quit: {
+    zhDescription: '安全退出 DSH TUI 终端界面',
+    enDescription: 'Quit the DSH TUI terminal',
+  },
+  settings: {
+    zhDescription: '打开插件与界面动态配置表单',
+    enDescription: 'Open plugin and TUI configuration settings',
+  },
+  models: {
+    zhDescription: '打开跨提供商模型与推理强度选择器',
+    enDescription: 'Open provider model and reasoning effort picker',
+  },
+  tasks: {
+    zhDescription: '打开子代理、协作看板、定时与工作流任务中心',
+    enDescription: 'Open subagents, team board, schedules, and workflows',
+  },
+  outline: {
+    zhDescription: '打开会话轮次大纲以快速跳转或分叉',
+    enDescription: 'Open turn outline to jump or fork turns',
+  },
+  ptc: {
+    zhDescription: '打开 PTC 编排工作流运行状态与日志视图',
+    enDescription: 'Open PTC workflow runs and logs view',
+  },
   help: {
     zhDescription: '查看快捷键与命令帮助',
     enDescription: 'View keyboard shortcuts and slash command reference',
@@ -1115,10 +1171,11 @@ const SLASH_COMMAND_META_SPECS: Readonly<Record<string, SlashCommandMetaSpec>> =
 }
 
 const BUILTIN_TUI_COMMAND_ORDER: readonly string[] = [
-  'login', 'account', 'apikey', 'model', 'theme', 'effort', 'plan', 'permission', 'preset',
-  'goal', 'mcp', 'plugins', 'market', 'skills', 'jobs', 'team', 'schedule', 'changes',
-  'images', 'sessions', 'timeline', 'fork', 'rename', 'copy', 'import', 'export',
-  'feedback', 'context', 'stats', 'status', 'help',
+  'new', 'clear', 'login', 'account', 'apikey', 'model', 'models', 'theme', 'effort',
+  'plan', 'permission', 'preset', 'goal', 'mcp', 'plugins', 'market', 'settings',
+  'skills', 'tasks', 'jobs', 'ptc', 'team', 'schedule', 'changes', 'images',
+  'sessions', 'timeline', 'outline', 'fork', 'rename', 'copy', 'import', 'export',
+  'compact', 'feedback', 'context', 'stats', 'status', 'help', 'exit', 'quit',
 ]
 
 function decorateCommandDescriptor(
@@ -1151,20 +1208,28 @@ function decorateCommandDescriptor(
   }
 }
 
-/** Merge live host `/` commands with built-in TUI slash commands, modal deep-links, and stage-2 completers. */
-export function buildMergedCommands(ctx: Context, agent: Agent, locale: UiLocale = 'zh-CN'): SlashCommandDescriptor[] {
+/** Merge live host `/` commands with built-in TUI slash commands, user-invocable skills, modal deep-links, and stage-2 completers. */
+export function buildMergedCommands(
+  ctx: Context,
+  agent: Agent,
+  locale: UiLocale = 'zh-CN',
+  skills: readonly SkillCatalogRow[] = [],
+): SlashCommandDescriptor[] {
   const hostCmds = safeTry(() => [...ctx.commands.list(agent)], [])
-  const seen = new Set<string>()
+  const seenLower = new Set<string>()
   const merged: SlashCommandDescriptor[] = []
   for (const hostCmd of hostCmds) {
-    seen.add(hostCmd.name)
+    const clean = hostCmd.name.trim().toLowerCase()
+    if (clean.length === 0 || seenLower.has(clean)) continue
+    seenLower.add(clean)
     merged.push(decorateCommandDescriptor(hostCmd, ctx, agent, locale))
   }
   for (const name of BUILTIN_TUI_COMMAND_ORDER) {
-    if (seen.has(name)) continue
+    const clean = name.trim().toLowerCase()
+    if (seenLower.has(clean)) continue
     const spec = SLASH_COMMAND_META_SPECS[name]
     if (spec === undefined) continue
-    seen.add(name)
+    seenLower.add(clean)
     merged.push(
       decorateCommandDescriptor(
         { name, description: locale === 'en-US' ? spec.enDescription : spec.zhDescription },
@@ -1173,6 +1238,19 @@ export function buildMergedCommands(ctx: Context, agent: Agent, locale: UiLocale
         locale,
       ),
     )
+  }
+  for (const skill of skills) {
+    if (skill.userInvocable === false) continue
+    const skillName = skill.name.trim()
+    const lowerName = skillName.toLowerCase()
+    if (skillName.length === 0 || seenLower.has(lowerName)) continue
+    seenLower.add(lowerName)
+    merged.push({
+      name: skillName,
+      description: skill.description?.trim() || (locale === 'en-US' ? 'Invoke skill' : '调用技能'),
+      isSkill: true,
+      argHint: '[prompt]',
+    })
   }
   return thawForStore(merged)
 }
@@ -1183,7 +1261,7 @@ export function createEmptyFleetSnapshot(): FleetSnapshot {
     mcpServers: [], pluginBundles: [], skills: [], activeGoal: null, todos: [],
     jobs: [], subagents: [], schedules: [], workspaceChanges: [], turnOutline: [],
     deliverables: [], actionCards: [], workflows: [], teamTasks: [], teamEnabled: false,
-    marketPlugins: [],
+    marketPlugins: [], marketIndexes: [], marketError: null,
   }
 }
 
@@ -1341,8 +1419,26 @@ async function collectSkills(ctx: Context, cwd: string): Promise<SkillCatalogRow
   const skillsSvc = safeCtxGet<SkillRegistry>(ctx, 'skills')
   if (skillsSvc === undefined || typeof skillsSvc.list !== 'function') return []
   return (await skillsSvc.list({ cwd }).catch(() => [])).map((skill) => {
+    const raw = skill as unknown as {
+      readonly invocation?: { readonly userInvocable?: boolean; readonly modelInvocable?: boolean }
+      readonly userInvocable?: boolean
+      readonly modelInvocable?: boolean
+    }
     const location = skill.path ?? (skill.resourceBase?.kind === 'directory' ? skill.resourceBase.path : undefined)
-    return { name: skill.name, description: skill.description, source: skill.source, ...(location !== undefined ? { location } : {}) }
+    const userInvocable = raw.invocation !== undefined
+      ? raw.invocation.userInvocable !== false
+      : raw.userInvocable !== false
+    const modelInvocable = raw.invocation !== undefined
+      ? raw.invocation.modelInvocable !== false
+      : raw.modelInvocable !== false
+    return {
+      name: skill.name,
+      description: skill.description,
+      source: skill.source,
+      ...(location !== undefined ? { location } : {}),
+      userInvocable,
+      modelInvocable,
+    }
   })
 }
 
@@ -1416,8 +1512,31 @@ function collectJobs(ctx: Context, sessionId: SessionId | undefined): Background
   })
 }
 
-function normalizeSubagentStatus(raw: unknown, liveAgent: Agent | undefined): SubagentMemberRow['status'] {
-  if (liveAgent !== undefined) return liveAgent.status === 'running' ? 'running' : 'idle'
+function mapStopReasonToSubagentStatus(stopReason: string | undefined): SubagentMemberRow['status'] | undefined {
+  if (stopReason === undefined || stopReason.length === 0) return undefined
+  if (stopReason === 'aborted' || stopReason === 'cancelled' || stopReason === 'canceled' || stopReason === 'interrupted') {
+    return 'cancelled'
+  }
+  if (stopReason === 'error' || stopReason === 'failed') return 'failed'
+  if (stopReason === 'completed' || stopReason === 'succeeded' || stopReason === 'done') return 'completed'
+  return undefined
+}
+
+function normalizeSubagentStatus(
+  raw: unknown,
+  liveAgent: Agent | undefined,
+  stopReason?: string,
+  continuable?: boolean,
+): SubagentMemberRow['status'] {
+  if (liveAgent !== undefined) {
+    if (liveAgent.status === 'running') return 'running'
+    const fromStop = mapStopReasonToSubagentStatus(stopReason)
+    if (fromStop === 'cancelled' || fromStop === 'failed') return fromStop
+    if (continuable === false && fromStop === 'completed') return 'completed'
+    return 'idle'
+  }
+  const fromStop = mapStopReasonToSubagentStatus(stopReason)
+  if (fromStop !== undefined) return fromStop
   if (raw === 'running' || raw === 'idle' || raw === 'completed' || raw === 'failed' || raw === 'cancelled') return raw
   if (raw === 'succeeded' || raw === 'done') return 'completed'
   if (raw === 'aborted' || raw === 'interrupted') return 'cancelled'
@@ -1453,7 +1572,11 @@ function readSubagentTimingEnrichment(
 }
 
 async function collectSubagents(
-  ctx: Context, agent: Agent | undefined, projections: Readonly<Record<string, unknown>>, locale: UiLocale = 'zh-CN',
+  ctx: Context,
+  agent: Agent | undefined,
+  projections: Readonly<Record<string, unknown>>,
+  locale: UiLocale = 'zh-CN',
+  subagentSettlements?: ReadonlyMap<string, SubagentSettlementRecord>,
 ): Promise<SubagentMemberRow[]> {
   if (agent === undefined) return []
   const subagentsSvc = safeCtxGet<SubagentRuntime>(ctx, 'subagents')
@@ -1466,40 +1589,77 @@ async function collectSubagents(
       const sid = entry.id
       if (typeof sid !== 'string' || sid.length === 0) continue
       const liveChild = safeTry(() => ctx.agents?.get?.(entry.id), undefined)
+      const settled = subagentSettlements?.get(sid)
       const modelSel = liveChild?.model?.current?.()
+      const resolvedModel = modelSel !== undefined && modelSel.provider.length > 0 && modelSel.model.length > 0
+        ? `${modelSel.provider}/${modelSel.model}`
+        : settled?.model
+      const rawLabel = 'label' in entry && typeof entry.label === 'string' && entry.label.trim().length > 0
+        ? entry.label.trim()
+        : undefined
       const rawName = ('name' in entry && typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : undefined)
-        ?? ('label' in entry && typeof entry.label === 'string' && entry.label.length > 0 ? entry.label : undefined)
-      const status: SubagentMemberRow['status'] = entry.kind === 'diagnostic'
-        ? 'failed'
-        : (entry.activity === 'running' ? 'running' : normalizeSubagentStatus(undefined, liveChild))
+        ?? rawLabel
       const timing = readSubagentTimingEnrichment(ctx, sid, liveChild, projections)
       const entryMode = entry.kind === 'child' ? entry.mode : timing.mode
+      const isContinuable = entryMode === 'continuable'
       const rawRole = entry.kind === 'child' ? entry.mode : entry.reason
+      let status: SubagentMemberRow['status']
+      if (entry.kind === 'diagnostic') {
+        status = 'failed'
+      } else if (liveChild !== undefined) {
+        status = normalizeSubagentStatus(undefined, liveChild, settled?.stopReason, isContinuable)
+      } else {
+        const fromStop = mapStopReasonToSubagentStatus(settled?.stopReason)
+        status = fromStop ?? (entry.activity === 'running' ? 'running' : 'completed')
+      }
+      const elapsedMs = timing.elapsedMs ?? settled?.elapsedMs
       rowsById.set(sid, {
-        sessionId: sid, name: entry.path ?? rawName ?? sid.slice(0, 12),
+        sessionId: sid,
+        name: entry.path ?? rawName ?? sid.slice(0, 12),
+        ...(rawLabel !== undefined ? { label: rawLabel } : {}),
         ...(typeof rawRole === 'string' && rawRole.length > 0 ? { role: localizeStatusEnum(rawRole, locale) } : {}),
         status,
-        ...(modelSel !== undefined ? { model: `${modelSel.provider}/${modelSel.model}` } : {}),
-        parentSessionId: entry.parentId, ...(teamEnabled ? { teamName: 'team' } : {}),
-        ...(timing.elapsedMs !== undefined ? { elapsedMs: timing.elapsedMs } : {}),
-        ...(timing.activeTurn !== undefined ? { activeTurn: timing.activeTurn } : {}),
+        ...(settled?.stopReason !== undefined ? { stopReason: settled.stopReason } : {}),
+        continuable: isContinuable,
+        ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+        parentSessionId: entry.parentId,
+        ...(teamEnabled ? { teamName: 'team' } : {}),
+        ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+        ...(timing.activeTurn !== undefined ? { activeTurn: timing.activeTurn } : (liveChild !== undefined ? { activeTurn: liveChild.status === 'running' } : {})),
         ...(entryMode !== undefined ? { mode: localizeStatusEnum(entryMode, locale) } : {}),
       })
     }
   }
   for (const raw of Array.isArray(projections.subagentCatalog) ? projections.subagentCatalog : []) {
-    if (!isPlainRecord(raw) || typeof raw.id !== 'string' || rowsById.has(raw.id)) continue
-    const liveChild = safeTry(() => ctx.agents?.get?.(raw.id as SessionId), undefined)
+    const rawId = isPlainRecord(raw)
+      ? (typeof raw.id === 'string' ? raw.id : (typeof raw.childId === 'string' ? raw.childId : ''))
+      : ''
+    if (!isPlainRecord(raw) || rawId.length === 0 || rowsById.has(rawId)) continue
+    const liveChild = safeTry(() => ctx.agents?.get?.(rawId as SessionId), undefined)
+    const settled = subagentSettlements?.get(rawId)
+    const modelSel = liveChild?.model?.current?.()
+    const resolvedModel = modelSel !== undefined && modelSel.provider.length > 0 && modelSel.model.length > 0
+      ? `${modelSel.provider}/${modelSel.model}`
+      : settled?.model
+    const rawLabel = typeof raw.label === 'string' && raw.label.trim().length > 0 ? raw.label.trim() : undefined
     const displayName = (typeof raw.name === 'string' && raw.name.length > 0 ? raw.name : undefined)
-      ?? (typeof raw.label === 'string' && raw.label.length > 0 ? raw.label : undefined) ?? raw.id.slice(0, 12)
-    const timing = readSubagentTimingEnrichment(ctx, raw.id, liveChild, projections)
+      ?? rawLabel ?? rawId.slice(0, 12)
+    const timing = readSubagentTimingEnrichment(ctx, rawId, liveChild, projections)
     const rawMode = typeof raw.mode === 'string' ? raw.mode : timing.mode
-    rowsById.set(raw.id, {
-      sessionId: raw.id, name: displayName,
+    const isContinuable = rawMode === 'continuable'
+    const elapsedMs = timing.elapsedMs ?? settled?.elapsedMs
+    rowsById.set(rawId, {
+      sessionId: rawId,
+      name: displayName,
+      ...(rawLabel !== undefined ? { label: rawLabel } : {}),
       ...(typeof raw.mode === 'string' ? { role: localizeStatusEnum(raw.mode, locale) } : {}),
-      status: normalizeSubagentStatus(raw.status, liveChild),
-      parentSessionId: agent.session.id, ...(teamEnabled ? { teamName: 'team' } : {}),
-      ...(timing.elapsedMs !== undefined ? { elapsedMs: timing.elapsedMs } : {}),
+      status: normalizeSubagentStatus(raw.status, liveChild, settled?.stopReason, isContinuable),
+      ...(settled?.stopReason !== undefined ? { stopReason: settled.stopReason } : {}),
+      continuable: isContinuable,
+      ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+      parentSessionId: agent.session.id,
+      ...(teamEnabled ? { teamName: 'team' } : {}),
+      ...(elapsedMs !== undefined ? { elapsedMs } : {}),
       ...(timing.activeTurn !== undefined ? { activeTurn: timing.activeTurn } : {}),
       ...(rawMode !== undefined ? { mode: localizeStatusEnum(rawMode, locale) } : {}),
     })
@@ -1511,15 +1671,25 @@ async function collectSubagents(
       ? header.parentSessionId
       : (typeof header.parentSession === 'string' ? header.parentSession : undefined)
     if (parentId !== agent.session.id && candidate.session.header.origin !== 'subagent') continue
+    const settled = subagentSettlements?.get(candidate.id)
     const modelSel = candidate.model?.current?.()
+    const resolvedModel = modelSel !== undefined && modelSel.provider.length > 0 && modelSel.model.length > 0
+      ? `${modelSel.provider}/${modelSel.model}`
+      : settled?.model
     const timing = readSubagentTimingEnrichment(ctx, candidate.id, candidate, projections)
+    const isContinuable = timing.mode === 'continuable'
+    const elapsedMs = timing.elapsedMs ?? settled?.elapsedMs
     rowsById.set(candidate.id, {
-      sessionId: candidate.id, name: candidate.id.slice(0, 12),
-      status: candidate.status === 'running' ? 'running' : 'idle',
-      ...(modelSel !== undefined ? { model: `${modelSel.provider}/${modelSel.model}` } : {}),
-      parentSessionId: parentId ?? agent.session.id, ...(teamEnabled ? { teamName: 'team' } : {}),
-      ...(timing.elapsedMs !== undefined ? { elapsedMs: timing.elapsedMs } : {}),
-      ...(timing.activeTurn !== undefined ? { activeTurn: timing.activeTurn } : {}),
+      sessionId: candidate.id,
+      name: candidate.id.slice(0, 12),
+      status: normalizeSubagentStatus(undefined, candidate, settled?.stopReason, isContinuable),
+      ...(settled?.stopReason !== undefined ? { stopReason: settled.stopReason } : {}),
+      continuable: isContinuable,
+      ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+      parentSessionId: parentId ?? agent.session.id,
+      ...(teamEnabled ? { teamName: 'team' } : {}),
+      ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+      activeTurn: candidate.status === 'running',
       ...(timing.mode !== undefined ? { mode: localizeStatusEnum(timing.mode, locale) } : {}),
     })
   }
@@ -1568,9 +1738,11 @@ function collectTeamState(
       subject: item.subject,
       description: typeof item.description === 'string' ? item.description : '',
       status,
+      ...(typeof item.ownerId === 'string' && item.ownerId.length > 0 ? { ownerId: item.ownerId } : {}),
       ...(typeof item.ownerName === 'string' && item.ownerName.length > 0 ? { ownerName: item.ownerName } : {}),
       blockedBy: Array.isArray(item.blockedBy) ? item.blockedBy.map(String) : [],
       writeScopes: Array.isArray(item.writeScopes) ? item.writeScopes.map(String) : [],
+      ...(Array.isArray(item.writeScopeWarnings) ? { writeScopeWarnings: item.writeScopeWarnings.map(String) } : {}),
       ready: typeof item.ready === 'boolean' ? item.ready : status === 'pending',
     })
   }
@@ -1679,55 +1851,92 @@ function mapMarketEntryToRow(indexUrl: string, rawEntry: unknown, locale: UiLoca
   const compatible = typeof rawEntry.compatible === 'boolean'
     ? rawEntry.compatible
     : (typeof compatObj?.compatible === 'boolean' ? compatObj.compatible : defaultVerStr !== undefined || versions.length === 0)
-  return { indexUrl, name, version, title, description, installSpec, installed, compatible }
+  const registry = typeof rawEntry.registry === 'string' && rawEntry.registry.trim().length > 0
+    ? rawEntry.registry.trim()
+    : (typeof installObj?.registry === 'string' && installObj.registry.trim().length > 0 ? installObj.registry.trim() : undefined)
+  return {
+    indexUrl,
+    ...(registry !== undefined ? { registry } : {}),
+    name,
+    version,
+    title,
+    description,
+    installSpec,
+    installed,
+    compatible,
+  }
 }
 
 interface PluginMarketLike extends Partial<PluginMarket> {
   readonly query?: (indexId: string, params: { readonly search?: string }) => Promise<unknown>
 }
 
-async function queryMarketRowsSafe(ctx: Context, queryText: string, locale: UiLocale): Promise<PluginMarketRow[]> {
+interface CollectedMarketState {
+  readonly plugins: PluginMarketRow[]
+  readonly indexes: PluginMarketIndexView[]
+  readonly error: string | null
+}
+
+async function collectMarketStateSafe(ctx: Context, queryText: string, locale: UiLocale): Promise<CollectedMarketState> {
   const marketSvc = safeCtxGet<PluginMarketLike>(ctx, 'pluginMarket')
-  if (
-    marketSvc === undefined
-    || typeof marketSvc.listIndexes !== 'function'
-    || (typeof marketSvc.query !== 'function' && typeof marketSvc.search !== 'function')
-  ) {
-    return []
+  if (marketSvc === undefined || typeof marketSvc.listIndexes !== 'function') {
+    return { plugins: [], indexes: [], error: null }
   }
-  let indexes: unknown
+  let rawIndexes: unknown
   try {
-    indexes = await marketSvc.listIndexes!()
-  } catch {
-    indexes = []
+    rawIndexes = await marketSvc.listIndexes()
+  } catch (error) {
+    return { plugins: [], indexes: [], error: errorMessageText(error) }
   }
-  if (!Array.isArray(indexes) || indexes.length === 0) return []
+  if (!Array.isArray(rawIndexes) || rawIndexes.length === 0) {
+    return { plugins: [], indexes: [], error: null }
+  }
   const cleanQuery = queryText.trim()
   const rows: PluginMarketRow[] = []
-  for (const idx of indexes) {
+  const indexViews: PluginMarketIndexView[] = []
+  const errors: string[] = []
+  const canQuery = typeof marketSvc.query === 'function' || typeof marketSvc.search === 'function'
+
+  for (const idx of rawIndexes) {
     if (!isPlainRecord(idx)) continue
     const idxId = typeof idx.id === 'string' && idx.id.trim().length > 0 ? idx.id.trim() : undefined
     const idxUrl = typeof idx.url === 'string' && idx.url.trim().length > 0 ? idx.url.trim() : undefined
     const indexLabel = idxUrl ?? idxId ?? ''
     if (indexLabel.length === 0) continue
 
+    let idxError = typeof idx.error === 'string' && idx.error.trim().length > 0 ? idx.error.trim() : undefined
+    const updatedAt = typeof idx.updatedAt === 'number' && Number.isFinite(idx.updatedAt) ? idx.updatedAt : undefined
+
     let res: unknown
-    try {
-      if (typeof marketSvc.query === 'function' && (idxId !== undefined || idxUrl !== undefined)) {
-        const cleanReq = { ...(cleanQuery.length > 0 ? { search: cleanQuery } : {}) }
-        res = await marketSvc.query(idxId ?? idxUrl!, cleanReq)
-      } else if (typeof marketSvc.search === 'function' && idxUrl !== undefined) {
-        const cleanReq = {
-          ...(cleanQuery.length > 0 ? { text: cleanQuery } : {}),
-          sort: cleanQuery.length > 0 ? ({ kind: 'relevance' } as const) : ({ kind: 'index' } as const),
-          offset: 0,
-          limit: 20,
+    if (canQuery) {
+      try {
+        if (typeof marketSvc.query === 'function' && (idxId !== undefined || idxUrl !== undefined)) {
+          const cleanReq = { ...(cleanQuery.length > 0 ? { search: cleanQuery } : {}) }
+          res = await marketSvc.query(idxId ?? idxUrl!, cleanReq)
+        } else if (typeof marketSvc.search === 'function' && idxUrl !== undefined) {
+          const cleanReq = {
+            ...(cleanQuery.length > 0 ? { text: cleanQuery } : {}),
+            sort: cleanQuery.length > 0 ? ({ kind: 'relevance' } as const) : ({ kind: 'index' } as const),
+            offset: 0,
+            limit: 20,
+          }
+          res = await marketSvc.search(idxUrl, cleanReq)
         }
-        res = await marketSvc.search(idxUrl, cleanReq)
+      } catch (error) {
+        const thrownMsg = errorMessageText(error)
+        idxError = idxError ?? thrownMsg
       }
-    } catch {
-      res = undefined
     }
+
+    if (idxError !== undefined) {
+      errors.push(`${indexLabel}: ${idxError}`)
+    }
+    indexViews.push({
+      url: indexLabel,
+      status: idxError !== undefined ? 'error' : (typeof idx.status === 'string' ? idx.status : 'ok'),
+      ...(idxError !== undefined ? { error: idxError } : {}),
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
+    })
 
     const rawList = isPlainRecord(res)
       ? (Array.isArray(res.entries) ? res.entries : (Array.isArray(res.items) ? res.items : (Array.isArray(res.plugins) ? res.plugins : [])))
@@ -1737,7 +1946,11 @@ async function queryMarketRowsSafe(ctx: Context, queryText: string, locale: UiLo
       if (mapped !== undefined) rows.push(mapped)
     }
   }
-  return rows
+  return {
+    plugins: rows,
+    indexes: indexViews,
+    error: errors.length > 0 ? errors.join('; ') : null,
+  }
 }
 
 async function collectSchedules(ctx: Context): Promise<ScheduleTaskRow[]> {
@@ -1756,33 +1969,185 @@ async function collectSchedules(ctx: Context): Promise<ScheduleTaskRow[]> {
   })
 }
 
-async function collectWorkspaceChanges(ctx: Context, session: Session | undefined): Promise<WorkspaceChangedFileRow[]> {
-  const changesSvc = safeCtxGet<WorkspaceChanges>(ctx, 'workspaceChanges')
-  if (changesSvc === undefined || session === undefined || typeof changesSvc.summary !== 'function') return []
-  const events = await session.readEvents().catch(() => [])
-  const latestSeqByTurn = new Map<number, number>()
-  for (const ev of events) {
-    if (ev.type === 'workspace/changes' && isPlainRecord(ev.data) && typeof ev.data.turn === 'number') {
-      latestSeqByTurn.set(ev.data.turn, ev.seq)
-    }
+const FILE_MUTATING_TOOL_NAMES = new Set([
+  'write', 'edit', 'multi_edit', 'write_file', 'edit_file', 'create_file',
+  'delete_file', 'move_file', 'notebook_edit', 'apply_patch',
+  'document_convert', 'document_recalculate',
+])
+
+function formatChangedFileDisplay(rawPath: string, baseCwd: string): string {
+  const cleanRaw = rawPath.trim()
+  if (baseCwd.trim().length === 0) return cleanRaw.split(path.sep).join('/')
+  const abs = path.resolve(baseCwd, cleanRaw)
+  const rel = path.relative(baseCwd, abs)
+  if (rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    return rel.split(path.sep).join('/')
   }
+  return cleanRaw.split(path.sep).join('/')
+}
+
+function foldPersistedWorkspaceChangesFallback(
+  events: readonly SessionEvent[],
+  baseCwd: string,
+): WorkspaceChangedFileRow[] {
   const byDisplay = new Map<string, WorkspaceChangedFileRow>()
-  const applySummary = (turn: number | undefined, seq: number): void => {
-    const summary = safeTry(() => changesSvc.summary(session.id, seq), undefined)
-    if (summary === undefined || !Array.isArray(summary.files)) return
-    for (const [index, file] of summary.files.entries()) {
-      byDisplay.set(file.display, {
-        path: file.path, display: file.display, added: file.added, deleted: file.deleted,
-        turn: turn ?? summary.turn, seq, index,
-        ...(file.binary === true ? { binary: true } : {}),
-        ...(file.oversized === true ? { oversized: true } : {}),
+  const pendingCalls = new Map<string, { readonly toolName: string; readonly args: unknown; readonly turn: number; readonly seq: number }>()
+
+  const recordPath = (
+    rawPath: unknown,
+    turn: number | undefined,
+    seq: number,
+    added = 0,
+    deleted = 0,
+    binary?: boolean,
+  ): void => {
+    if (typeof rawPath !== 'string' || rawPath.trim().length === 0) return
+    const cleanPath = rawPath.trim()
+    const display = formatChangedFileDisplay(cleanPath, baseCwd)
+    const prev = byDisplay.get(display)
+    byDisplay.set(display, {
+      path: cleanPath,
+      display,
+      added: (prev?.added ?? 0) + Math.max(0, added),
+      deleted: (prev?.deleted ?? 0) + Math.max(0, deleted),
+      ...(turn !== undefined ? { turn } : (prev?.turn !== undefined ? { turn: prev.turn } : {})),
+      seq,
+      index: prev?.index ?? byDisplay.size,
+      ...(binary === true || prev?.binary === true ? { binary: true } : {}),
+    })
+  }
+
+  const recordToolEditArgs = (toolName: string, args: unknown, meta: unknown, turn: number, seq: number): void => {
+    const recArgs = isPlainRecord(args) ? args : undefined
+    const recMeta = isPlainRecord(meta) ? meta : undefined
+    if (recMeta !== undefined && Array.isArray(recMeta.files)) {
+      for (const f of recMeta.files) {
+        if (typeof f === 'string') recordPath(f, turn, seq)
+        else if (isPlainRecord(f) && typeof f.path === 'string') {
+          recordPath(
+            f.path,
+            turn,
+            seq,
+            typeof f.added === 'number' ? f.added : 0,
+            typeof f.deleted === 'number' ? f.deleted : 0,
+            f.binary === true,
+          )
+        }
+      }
+    }
+    if (!FILE_MUTATING_TOOL_NAMES.has(toolName)) return
+    const targetPath = recMeta?.file ?? recMeta?.path ?? recArgs?.file_path ?? recArgs?.path ?? recArgs?.target_file ?? recArgs?.notebook_path
+    const added = typeof recMeta?.added === 'number'
+      ? recMeta.added
+      : (typeof recArgs?.content === 'string'
+          ? recArgs.content.split('\n').length
+          : (typeof recArgs?.new_string === 'string' ? recArgs.new_string.split('\n').length : 0))
+    const deleted = typeof recMeta?.deleted === 'number'
+      ? recMeta.deleted
+      : (typeof recArgs?.old_string === 'string' ? recArgs.old_string.split('\n').length : 0)
+    recordPath(targetPath, turn, seq, added, deleted)
+  }
+
+  let currentTurn = 0
+  for (const ev of events) {
+    if (ev.type === 'turn/start') {
+      currentTurn = ev.data.turn
+      continue
+    }
+    const dyn = ev as unknown as { readonly type: string; readonly seq: number; readonly data?: unknown }
+    if (dyn.type === 'workspace/changes' && isPlainRecord(dyn.data)) {
+      const t = typeof dyn.data.turn === 'number' ? dyn.data.turn : currentTurn
+      if (Array.isArray(dyn.data.files)) {
+        for (const f of dyn.data.files) {
+          if (isPlainRecord(f) && typeof f.path === 'string') {
+            recordPath(
+              f.path,
+              t,
+              dyn.seq,
+              typeof f.added === 'number' ? f.added : 0,
+              typeof f.deleted === 'number' ? f.deleted : 0,
+              f.binary === true,
+            )
+          }
+        }
+      }
+      continue
+    }
+    if (ev.type === 'tool/call') {
+      pendingCalls.set(String(ev.data.callId), {
+        toolName: ev.data.name,
+        args: tryParseRawArgs(ev.data.arguments),
+        turn: ev.data.turn,
+        seq: ev.seq,
       })
+      continue
+    }
+    if (ev.type === 'assistant/message') {
+      for (const block of ev.data.message.content) {
+        if (block.type === 'tool-call' && !pendingCalls.has(String(block.id))) {
+          pendingCalls.set(String(block.id), {
+            toolName: block.name,
+            args: tryParseRawArgs(block.arguments),
+            turn: ev.data.turn,
+            seq: ev.seq,
+          })
+        }
+      }
+      continue
+    }
+    if (ev.type === 'tool/result') {
+      const callId = String(ev.data.message.toolCallId)
+      const pending = pendingCalls.get(callId)
+      if (!ev.data.message.isError && pending !== undefined) {
+        recordToolEditArgs(pending.toolName, pending.args, ev.data.meta, ev.data.turn, ev.seq)
+      }
+      continue
+    }
+    if (dyn.type === 'tool/ptc-dispatch' && isPlainRecord(dyn.data) && dyn.data.isError !== true && typeof dyn.data.name === 'string') {
+      recordToolEditArgs(dyn.data.name, dyn.data.arguments, dyn.data.meta, currentTurn, dyn.seq)
     }
   }
-  if (latestSeqByTurn.size > 0) {
-    for (const [turn, seq] of [...latestSeqByTurn.entries()].sort((a, b) => a[0] - b[0])) applySummary(turn, seq)
-  } else applySummary(undefined, 0)
   return [...byDisplay.values()]
+}
+
+async function collectWorkspaceChanges(
+  ctx: Context,
+  session: Session | undefined,
+  cwd: string = '',
+): Promise<WorkspaceChangedFileRow[]> {
+  if (session === undefined) return []
+  const events = await session.readEvents().catch(() => [])
+  const changesSvc = safeCtxGet<WorkspaceChanges>(ctx, 'workspaceChanges')
+  const byDisplay = new Map<string, WorkspaceChangedFileRow>()
+
+  if (changesSvc !== undefined && typeof changesSvc.summary === 'function') {
+    const latestSeqByTurn = new Map<number, number>()
+    for (const ev of events) {
+      if (ev.type === 'workspace/changes' && isPlainRecord(ev.data) && typeof ev.data.turn === 'number') {
+        latestSeqByTurn.set(ev.data.turn, ev.seq)
+      }
+    }
+    const applySummary = (turn: number | undefined, seq: number): void => {
+      const summary = safeTry(() => changesSvc.summary(session.id, seq), undefined)
+      if (summary === undefined || !Array.isArray(summary.files)) return
+      for (const [index, file] of summary.files.entries()) {
+        byDisplay.set(file.display, {
+          path: file.path, display: file.display, added: file.added, deleted: file.deleted,
+          turn: turn ?? summary.turn, seq, index,
+          ...(file.binary === true ? { binary: true } : {}),
+          ...(file.oversized === true ? { oversized: true } : {}),
+        })
+      }
+    }
+    if (latestSeqByTurn.size > 0) {
+      for (const [turn, seq] of [...latestSeqByTurn.entries()].sort((a, b) => a[0] - b[0])) applySummary(turn, seq)
+    } else {
+      applySummary(undefined, 0)
+    }
+  }
+
+  if (byDisplay.size > 0) return [...byDisplay.values()]
+  return foldPersistedWorkspaceChangesFallback(events, session.header?.cwd ?? cwd)
 }
 
 function collectTurnOutline(projections: Readonly<Record<string, unknown>>): TurnOutlineRow[] {
@@ -1803,6 +2168,7 @@ export async function collectFleetSnapshot(
   cwd: string = '',
   locale: UiLocale = 'zh-CN',
   activeWorkflows: readonly WorkflowRunRow[] = [],
+  subagentSettlements?: ReadonlyMap<string, SubagentSettlementRecord>,
 ): Promise<FleetSnapshot> {
   const [mcpServers, activeGoal, todos, jobs, turnOutline, actionCards, subagentCapacity] = [
     collectMcpServers(ctx), collectActiveGoal(ctx, agent, projections),
@@ -1810,16 +2176,22 @@ export async function collectFleetSnapshot(
     collectActionCards(ctx, agent, projections), collectSubagentCapacity(ctx, agent),
   ]
   const { teamEnabled, teamTasks } = collectTeamState(ctx, agent, projections)
-  const [pluginBundles, skills, subagents, schedules, workspaceChanges, deliverables, marketPlugins] = await Promise.all([
-    collectPluginBundles(ctx, locale), collectSkills(ctx, cwd),
-    collectSubagents(ctx, agent, projections, locale), collectSchedules(ctx), collectWorkspaceChanges(ctx, agent?.session),
-    collectDeliverables(agent?.session, cwd), queryMarketRowsSafe(ctx, '', locale),
+  const [pluginBundles, skills, subagents, schedules, workspaceChanges, deliverables, marketState] = await Promise.all([
+    collectPluginBundles(ctx, locale),
+    collectSkills(ctx, cwd),
+    collectSubagents(ctx, agent, projections, locale, subagentSettlements),
+    collectSchedules(ctx),
+    collectWorkspaceChanges(ctx, agent?.session, cwd),
+    collectDeliverables(agent?.session, cwd),
+    collectMarketStateSafe(ctx, '', locale),
   ])
   return {
     mcpServers, pluginBundles, skills, activeGoal, todos, jobs, subagents, schedules, workspaceChanges, turnOutline,
     deliverables, actionCards, workflows: [...activeWorkflows], teamTasks, teamEnabled,
     ...(subagentCapacity !== undefined ? { subagentCapacity } : {}),
-    marketPlugins,
+    marketPlugins: marketState.plugins,
+    marketIndexes: marketState.indexes,
+    marketError: marketState.error,
   }
 }
 
@@ -1862,20 +2234,6 @@ export function computeContextMeterView(
     ? 'projected'
     : (hasMeasured ? 'measured' : 'usage')
 
-  const projectedPressure = hasProjected
-    ? (rawPressure!.projectedTokens as number)
-    : (typeof rawPressure?.pressureTokens === 'number' ? rawPressure.pressureTokens : meterPressure?.pressureTokens)
-  const usageSum = (inputTokens ?? 0) + (outputTokens ?? 0)
-  const totalTokens = Math.max(0, projectedPressure ?? meterMeasurement?.totalTokens ?? (usageSum > 0 ? usageSum : fallbackTranscriptTokens))
-
-  const contextWindow = (typeof rawPressure?.contextWindow === 'number' && rawPressure.contextWindow > 0 ? rawPressure.contextWindow : undefined)
-    ?? (typeof meterPressure?.contextWindow === 'number' && meterPressure.contextWindow > 0 ? meterPressure.contextWindow : undefined)
-    ?? (typeof knownContextWindow === 'number' && knownContextWindow > 0 ? knownContextWindow : undefined)
-
-  const percentUsed = contextWindow !== undefined ? Math.min(100, Math.round((totalTokens / contextWindow) * 1000) / 10) : 0
-  const remainingTokens = contextWindow !== undefined ? Math.max(0, contextWindow - totalTokens) : undefined
-  const percentRemaining = contextWindow !== undefined ? Math.max(0, Math.round((100 - percentUsed) * 10) / 10) : undefined
-
   const breakdown = (
     rawBreakdown !== undefined
     && typeof rawBreakdown.systemTokens === 'number'
@@ -1888,6 +2246,27 @@ export function computeContextMeterView(
       messageTokens: rawBreakdown.messageTokens,
     }
     : undefined
+  const breakdownSum = breakdown !== undefined
+    ? Math.max(0, breakdown.systemTokens + breakdown.toolsTokens + breakdown.messageTokens)
+    : 0
+
+  const projectedPressure = hasProjected
+    ? (rawPressure!.projectedTokens as number)
+    : (typeof rawPressure?.pressureTokens === 'number' ? rawPressure.pressureTokens : meterPressure?.pressureTokens)
+  const usageSum = (inputTokens ?? 0) + (outputTokens ?? 0)
+  const rawTotalTokens = Math.max(
+    0,
+    projectedPressure ?? meterMeasurement?.totalTokens ?? (usageSum > 0 ? usageSum : fallbackTranscriptTokens),
+  )
+  const totalTokens = rawTotalTokens === 0 && breakdownSum > 0 ? breakdownSum : rawTotalTokens
+
+  const contextWindow = (typeof rawPressure?.contextWindow === 'number' && rawPressure.contextWindow > 0 ? rawPressure.contextWindow : undefined)
+    ?? (typeof meterPressure?.contextWindow === 'number' && meterPressure.contextWindow > 0 ? meterPressure.contextWindow : undefined)
+    ?? (typeof knownContextWindow === 'number' && knownContextWindow > 0 ? knownContextWindow : undefined)
+
+  const percentUsed = contextWindow !== undefined ? Math.min(100, Math.round((totalTokens / contextWindow) * 1000) / 10) : 0
+  const remainingTokens = contextWindow !== undefined ? Math.max(0, contextWindow - totalTokens) : undefined
+  const percentRemaining = contextWindow !== undefined ? Math.max(0, Math.round((100 - percentUsed) * 10) / 10) : undefined
 
   const hasUsageFields = rawUsage !== undefined && (
     typeof rawUsage.uncachedInputTokens === 'number'
@@ -2113,7 +2492,62 @@ export async function collectRecentSessions(
   return summaries
 }
 
-/** Search sessions via `ctx.sessionQuery.searchSessions`/`searchEvents`, falling back cleanly when disabled. */
+const CJK_QUERY_RE = /[\u3400-\u9fff\uf900-\ufaff]/u
+
+function buildSubstringSnippet(fullText: string, lowerNeedle: string): string {
+  const flat = fullText.replace(/\s+/gu, ' ').trim()
+  const idx = flat.toLowerCase().indexOf(lowerNeedle)
+  if (idx === -1) return flat.slice(0, 80)
+  const start = Math.max(0, idx - 20)
+  const end = Math.min(flat.length, idx + lowerNeedle.length + 48)
+  return `${start > 0 ? '…' : ''}${flat.slice(start, end)}${end < flat.length ? '…' : ''}`
+}
+
+async function findSessionEventSubstringSnippet(
+  ctx: Context,
+  sessionQuery: SessionQueryEngine | undefined,
+  sid: string,
+  lowerNeedle: string,
+): Promise<string | undefined> {
+  const scanEvents = (events: readonly SessionEvent[]): string | undefined => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]
+      if (ev === undefined) continue
+      if (ev.type === 'user/message' && ev.data?.source?.kind === 'user') {
+        const txt = extractContentBlocksText(ev.data.content)
+        if (txt.toLowerCase().includes(lowerNeedle)) return buildSubstringSnippet(txt, lowerNeedle)
+      } else if (ev.type === 'assistant/message') {
+        const txt = extractContentBlocksText(ev.data.message.content)
+        if (txt.toLowerCase().includes(lowerNeedle)) return buildSubstringSnippet(txt, lowerNeedle)
+      }
+    }
+    return undefined
+  }
+
+  const liveSess = safeTry(() => ctx.sessions?.get?.(SessionId(sid)), undefined)
+  if (liveSess !== undefined && typeof liveSess.readEvents === 'function') {
+    const events = await liveSess.readEvents().catch(() => [])
+    const hit = scanEvents(events)
+    if (hit !== undefined) return hit
+  }
+
+  if (sessionQuery !== undefined && typeof sessionQuery.observeSession === 'function') {
+    let observed: Awaited<ReturnType<SessionQueryEngine['observeSession']>> | undefined
+    try {
+      observed = await sessionQuery.observeSession(SessionId(sid))
+      return scanEvents(observed.events)
+    } catch {
+      return undefined
+    } finally {
+      if (observed !== undefined) {
+        safeTry(() => (observed as unknown as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.(), undefined)
+      }
+    }
+  }
+  return undefined
+}
+
+/** Search sessions via `ctx.sessionQuery.searchSessions`/`searchEvents` plus CJK & message-text substring fallback. */
 export async function searchSessionsAction(
   ctx: Context,
   projectionsSvc: SessionProjectionRegistry | undefined,
@@ -2126,24 +2560,26 @@ export async function searchSessionsAction(
 
   const byId = new Map(allSessions.map(item => [item.sessionId, item]))
   const lower = cleanQuery.toLowerCase()
+  const hasCjk = CJK_QUERY_RE.test(cleanQuery)
   const substringMatches = allSessions.filter(
     s => s.title.toLowerCase().includes(lower)
       || s.sessionId.toLowerCase().includes(lower)
-      || (s.cwd?.toLowerCase().includes(lower) ?? false),
+      || (s.cwd?.toLowerCase().includes(lower) ?? false)
+      || (s.snippet?.toLowerCase().includes(lower) ?? false),
   )
 
   const sessionQuery = safeCtxGet<SessionQueryEngine>(ctx, 'sessionQuery')
-  if (sessionQuery === undefined) return substringMatches
+  const results: SessionSummaryItem[] = []
+  const seen = new Set<string>()
   const signal = new AbortController().signal
 
-  if (typeof sessionQuery.searchSessions === 'function') {
-    try {
-      const page = await sessionQuery.searchSessions({ query: cleanQuery, limit: 50 }, { signal })
-      const results: SessionSummaryItem[] = []
-      const seen = new Set<string>()
+  if (sessionQuery !== undefined && typeof sessionQuery.searchSessions === 'function') {
+    const runFtsQuery = async (q: string): Promise<void> => {
+      const page = await sessionQuery.searchSessions!({ query: q, limit: 50 }, { signal })
       for (const hit of page.items ?? []) {
         if (isHiddenSessionOrigin(hit.header)) continue
         const sid = hit.header.id
+        if (seen.has(sid)) continue
         seen.add(sid)
         const base = byId.get(sid)
         const snippet = typeof hit.bestMatch?.snippet === 'string' && hit.bestMatch.snippet.trim().length > 0
@@ -2164,35 +2600,51 @@ export async function searchSessionsAction(
           })
         }
       }
-      for (const sub of substringMatches) {
-        if (!seen.has(sub.sessionId)) {
-          seen.add(sub.sessionId)
-          results.push(sub)
-        }
-      }
-      return results
-    } catch {
-      // Fall through to searchEvents or title/id/cwd substring filter when search is disabled.
     }
-  }
 
-  if (typeof sessionQuery.searchEvents === 'function') {
+    try {
+      await runFtsQuery(cleanQuery)
+      if (hasCjk && results.length === 0 && !cleanQuery.endsWith('*') && !/["*]/u.test(cleanQuery)) {
+        await runFtsQuery(`${cleanQuery}*`).catch(() => {})
+      }
+    } catch {
+      // Fall through to searchEvents and substring event scan when FTS rejects or is disabled.
+    }
+  } else if (sessionQuery !== undefined && typeof sessionQuery.searchEvents === 'function') {
     try {
       const evPage = await sessionQuery.searchEvents({ sessionId: currentSession.id, query: cleanQuery, limit: 5 }, { signal })
       const firstHit = evPage.items?.[0]
       if (firstHit !== undefined && typeof firstHit.snippet === 'string') {
         const curBase = byId.get(currentSession.id)
         if (curBase !== undefined) {
-          const rest = substringMatches.filter(s => s.sessionId !== currentSession.id)
-          return [{ ...curBase, snippet: firstHit.snippet.trim() }, ...rest]
+          seen.add(currentSession.id)
+          results.push({ ...curBase, snippet: firstHit.snippet.trim() })
         }
       }
     } catch {
-      // Fall back to substring matches.
+      // Ignore searchEvents failure and fall through to substring scan.
     }
   }
 
-  return substringMatches
+  for (const sub of substringMatches) {
+    if (!seen.has(sub.sessionId)) {
+      seen.add(sub.sessionId)
+      results.push(sub)
+    }
+  }
+
+  if (hasCjk || results.length === 0) {
+    for (const candidate of allSessions.slice(0, 50)) {
+      if (seen.has(candidate.sessionId)) continue
+      const matchedSnippet = await findSessionEventSubstringSnippet(ctx, sessionQuery, candidate.sessionId, lower)
+      if (matchedSnippet !== undefined) {
+        seen.add(candidate.sessionId)
+        results.push({ ...candidate, snippet: matchedSnippet })
+      }
+    }
+  }
+
+  return results
 }
 
 interface SessionControllerLike {
@@ -2206,55 +2658,107 @@ interface SessionTitleLike {
 
 /** Rename a session via `ctx.sessionController.rename` or `ctx.sessionTitle.rename`. */
 export async function renameSessionAction(
-  ctx: Context, sessionId: string, title: string,
+  ctx: Context, sessionId: string, title: string, locale: UiLocale = 'zh-CN',
 ): Promise<FleetActionOutcome<string>> {
+  const isEn = locale === 'en-US'
   const cleanId = sessionId.trim()
   const cleanTitle = title.trim()
-  if (cleanId.length === 0) return { ok: false, error: '会话 ID 不能为空。' }
-  if (cleanTitle.length === 0) return { ok: false, error: '会话标题不能为空。' }
+  if (cleanId.length === 0) return { ok: false, error: isEn ? 'Session ID cannot be empty.' : '会话 ID 不能为空。' }
+  if (cleanTitle.length === 0) return { ok: false, error: isEn ? 'Session title cannot be empty.' : '会话标题不能为空。' }
 
   const sessionController = safeCtxGet<SessionControllerLike>(ctx, 'sessionController')
   if (sessionController !== undefined && typeof sessionController.rename === 'function') {
     try {
       const res = await sessionController.rename({ sessionId: SessionId(cleanId), title: cleanTitle })
       const accepted = isPlainRecord(res) && typeof res.title === 'string' ? res.title : cleanTitle
-      return { ok: true, value: accepted, toast: `已重命名会话为 ${accepted}` }
+      return {
+        ok: true,
+        value: accepted,
+        toast: isEn ? `Renamed session to ${accepted}` : `已重命名会话为 ${accepted}`,
+      }
     } catch (error) {
-      return { ok: false, error: `重命名会话失败：${errorMessageText(error)}` }
+      return { ok: false, error: isEn ? `Failed to rename session: ${errorMessageText(error)}` : `重命名会话失败：${errorMessageText(error)}` }
     }
   }
 
   const sessionTitle = safeCtxGet<SessionTitleLike>(ctx, 'sessionTitle')
   if (sessionTitle === undefined || typeof sessionTitle.rename !== 'function') {
-    return { ok: false, error: '当前宿主未挂载会话标题服务（ctx.sessionTitle）。' }
+    return {
+      ok: false,
+      error: isEn ? 'Session title service (ctx.sessionTitle) is not mounted.' : '当前宿主未挂载会话标题服务（ctx.sessionTitle）。',
+    }
   }
   try {
     const liveSess = safeTry(() => ctx.sessions?.get?.(SessionId(cleanId)), undefined)
     if (liveSess !== undefined) {
       const accepted = sessionTitle.rename(liveSess, cleanTitle)
       if (typeof ctx.sessions?.flush === 'function') await ctx.sessions.flush(liveSess).catch(() => false)
-      return { ok: true, value: accepted.title, toast: `已重命名会话为 ${accepted.title}` }
+      return {
+        ok: true,
+        value: accepted.title,
+        toast: isEn ? `Renamed session to ${accepted.title}` : `已重命名会话为 ${accepted.title}`,
+      }
     }
     if (typeof ctx.agents?.resume === 'function') {
       const tempHandle = await ctx.agents.resume({ resumeSessionId: SessionId(cleanId) })
       try {
         const accepted = sessionTitle.rename(tempHandle.agent.session, cleanTitle)
         if (typeof ctx.sessions?.flush === 'function') await ctx.sessions.flush(tempHandle.agent.session).catch(() => false)
-        return { ok: true, value: accepted.title, toast: `已重命名会话为 ${accepted.title}` }
+        return {
+          ok: true,
+          value: accepted.title,
+          toast: isEn ? `Renamed session to ${accepted.title}` : `已重命名会话为 ${accepted.title}`,
+        }
       } finally {
         await tempHandle.dispose().catch(() => {})
       }
     }
-    return { ok: false, error: `找不到活动会话 ${cleanId}。` }
+    return { ok: false, error: isEn ? `Session ${cleanId} not found.` : `找不到活动会话 ${cleanId}。` }
   } catch (error) {
-    return { ok: false, error: `重命名会话失败：${errorMessageText(error)}` }
+    return { ok: false, error: isEn ? `Failed to rename session: ${errorMessageText(error)}` : `重命名会话失败：${errorMessageText(error)}` }
   }
+}
+
+/**
+ * Resolve the end-of-turn `atSeq` for a selected `TurnOutlineRow` (whose `row.seq` points at `turn/start`).
+ * Returns `turnOutline[i + 1].seq - 1` for intermediate turns, or `undefined` (full fork) for the latest turn.
+ */
+export function resolveTurnEndForkSeq(
+  turnOutline: readonly TurnOutlineRow[],
+  selectedTurnOrSeq: number,
+): number | undefined {
+  if (turnOutline.length === 0) return selectedTurnOrSeq >= 0 ? selectedTurnOrSeq : undefined
+  let idx = turnOutline.findIndex(row => row.seq === selectedTurnOrSeq)
+  if (idx === -1) {
+    idx = turnOutline.findIndex(row => row.turn === selectedTurnOrSeq)
+  }
+  if (idx === -1) return selectedTurnOrSeq >= 0 ? selectedTurnOrSeq : undefined
+  if (idx + 1 < turnOutline.length) {
+    const nextSeq = turnOutline[idx + 1]!.seq
+    return Math.max(turnOutline[idx]!.seq, nextSeq - 1)
+  }
+  return undefined
+}
+
+function advanceTurnStartAtSeq(events: readonly SessionEvent[], atSeq: number | undefined): number | undefined {
+  if (atSeq === undefined || events.length === 0) return atSeq
+  const startIdx = events.findIndex(ev => ev.seq === atSeq)
+  if (startIdx === -1 || events[startIdx]?.type !== 'turn/start') return atSeq
+  for (let i = startIdx + 1; i < events.length; i += 1) {
+    const ev = events[i]!
+    if (ev.type === 'turn/start') {
+      const prev = events[i - 1]!
+      return prev.seq
+    }
+  }
+  return events[events.length - 1]!.seq
 }
 
 function resolveForkBoundary(events: readonly SessionEvent[], atSeq: number | undefined): ReturnType<typeof SessionSeq> | undefined {
   if (atSeq !== undefined) {
-    const matched = events.find(ev => ev.seq === atSeq)
-    return matched !== undefined ? SessionSeq(atSeq) : undefined
+    const effectiveSeq = advanceTurnStartAtSeq(events, atSeq)
+    const matched = effectiveSeq !== undefined ? events.find(ev => ev.seq === effectiveSeq) : undefined
+    return matched !== undefined ? SessionSeq(matched.seq) : undefined
   }
   let lastTurnEnd: SessionEvent | undefined
   for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -2314,12 +2818,25 @@ export function buildLiveDefaultAgentOptions(ctx: Context): AgentOptions | undef
 
 /** Fork a session from `atSeq` or latest completed turn via `sessionController` or `sessionQuery` + `data.fork`. */
 export async function forkSessionAction(
-  ctx: Context, sourceSessionId: string, atSeq?: number,
+  ctx: Context, sourceSessionId: string, atSeq?: number, locale: UiLocale = 'zh-CN',
 ): Promise<FleetActionOutcome<ForkedSessionOutcome>> {
+  const isEn = locale === 'en-US'
   const cleanSourceId = sourceSessionId.trim()
-  if (cleanSourceId.length === 0) return { ok: false, error: '源会话 ID 不能为空。' }
+  if (cleanSourceId.length === 0) return { ok: false, error: isEn ? 'Source session ID cannot be empty.' : '源会话 ID 不能为空。' }
   if (atSeq !== undefined && (!Number.isSafeInteger(atSeq) || atSeq < 0)) {
-    return { ok: false, error: `分叉事件${localizeStatusEnum('seq', 'zh-CN')}必须为非负整数。` }
+    return {
+      ok: false,
+      error: isEn
+        ? 'Fork event seq must be a non-negative integer.'
+        : `分叉事件${localizeStatusEnum('seq', 'zh-CN')}必须为非负整数。`,
+    }
+  }
+
+  const liveSessForCheck = safeTry(() => ctx.sessions?.get?.(SessionId(cleanSourceId)), undefined)
+  let preResolvedAtSeq = atSeq
+  if (atSeq !== undefined && liveSessForCheck !== undefined && typeof liveSessForCheck.readEvents === 'function') {
+    const liveEvents = await liveSessForCheck.readEvents().catch(() => [])
+    preResolvedAtSeq = advanceTurnStartAtSeq(liveEvents, atSeq)
   }
 
   const sessionController = safeCtxGet<SessionControllerLike>(ctx, 'sessionController')
@@ -2327,15 +2844,21 @@ export async function forkSessionAction(
     try {
       const res = await sessionController.fork({
         sessionId: SessionId(cleanSourceId),
-        ...(atSeq !== undefined ? { atSeq } : {}),
+        ...(preResolvedAtSeq !== undefined ? { atSeq: preResolvedAtSeq } : {}),
       })
       const childId = typeof res === 'string'
         ? res
         : (isPlainRecord(res) && typeof res.sessionId === 'string' ? res.sessionId : '')
-      if (childId.length === 0) return { ok: false, error: '分叉会话未返回有效的新会话 ID。' }
-      return { ok: true, value: { sessionId: childId }, toast: `已分叉新会话 ${childId.slice(0, 12)}` }
+      if (childId.length === 0) {
+        return { ok: false, error: isEn ? 'Fork session did not return a valid session ID.' : '分叉会话未返回有效的新会话 ID。' }
+      }
+      return {
+        ok: true,
+        value: { sessionId: childId },
+        toast: isEn ? `Forked new session ${childId.slice(0, 12)}` : `已分叉新会话 ${childId.slice(0, 12)}`,
+      }
     } catch (error) {
-      return { ok: false, error: `分叉会话失败：${errorMessageText(error)}` }
+      return { ok: false, error: isEn ? `Failed to fork session: ${errorMessageText(error)}` : `分叉会话失败：${errorMessageText(error)}` }
     }
   }
 
@@ -2401,54 +2924,82 @@ export async function forkSessionAction(
 
 /** Archive or unarchive a session via `ctx.workspaceRegistry`. */
 export async function archiveSessionAction(
-  ctx: Context, sessionId: string, archived: boolean,
+  ctx: Context, sessionId: string, archived: boolean, locale: UiLocale = 'zh-CN',
 ): Promise<FleetActionOutcome> {
+  const isEn = locale === 'en-US'
   const cleanId = sessionId.trim()
-  if (cleanId.length === 0) return { ok: false, error: '会话 ID 不能为空。' }
+  if (cleanId.length === 0) return { ok: false, error: isEn ? 'Session ID cannot be empty.' : '会话 ID 不能为空。' }
   const workspaceRegistry = safeCtxGet<WorkspaceRegistry>(ctx, 'workspaceRegistry')
-  if (workspaceRegistry === undefined) return { ok: false, error: '当前宿主未挂载工作区注册表（ctx.workspaceRegistry）。' }
+  if (workspaceRegistry === undefined) {
+    return {
+      ok: false,
+      error: isEn ? 'Workspace registry service (ctx.workspaceRegistry) is not mounted.' : '当前宿主未挂载工作区注册表（ctx.workspaceRegistry）。',
+    }
+  }
   try {
     if (archived) {
       await workspaceRegistry.archiveSession(SessionId(cleanId), { stopActivity: true })
-      return { ok: true, value: undefined, toast: `已归档会话 ${cleanId.slice(0, 12)}` }
+      return { ok: true, value: undefined, toast: isEn ? `Archived session ${cleanId.slice(0, 12)}` : `已归档会话 ${cleanId.slice(0, 12)}` }
     }
     await workspaceRegistry.unarchiveSession(SessionId(cleanId))
-    return { ok: true, value: undefined, toast: `已取消归档会话 ${cleanId.slice(0, 12)}` }
+    return { ok: true, value: undefined, toast: isEn ? `Unarchived session ${cleanId.slice(0, 12)}` : `已取消归档会话 ${cleanId.slice(0, 12)}` }
   } catch (error) {
-    return { ok: false, error: `${archived ? '归档' : '取消归档'}会话失败：${errorMessageText(error)}` }
+    return {
+      ok: false,
+      error: isEn
+        ? `Failed to ${archived ? 'archive' : 'unarchive'} session: ${errorMessageText(error)}`
+        : `${archived ? '归档' : '取消归档'}会话失败：${errorMessageText(error)}`,
+    }
   }
 }
 
 /** Pin or unpin a session via `ctx.workspaceRegistry`. */
 export async function pinSessionAction(
-  ctx: Context, sessionId: string, pinned: boolean,
+  ctx: Context, sessionId: string, pinned: boolean, locale: UiLocale = 'zh-CN',
 ): Promise<FleetActionOutcome> {
+  const isEn = locale === 'en-US'
   const cleanId = sessionId.trim()
-  if (cleanId.length === 0) return { ok: false, error: '会话 ID 不能为空。' }
+  if (cleanId.length === 0) return { ok: false, error: isEn ? 'Session ID cannot be empty.' : '会话 ID 不能为空。' }
   const workspaceRegistry = safeCtxGet<WorkspaceRegistry>(ctx, 'workspaceRegistry')
-  if (workspaceRegistry === undefined) return { ok: false, error: '当前宿主未挂载工作区注册表（ctx.workspaceRegistry）。' }
+  if (workspaceRegistry === undefined) {
+    return {
+      ok: false,
+      error: isEn ? 'Workspace registry service (ctx.workspaceRegistry) is not mounted.' : '当前宿主未挂载工作区注册表（ctx.workspaceRegistry）。',
+    }
+  }
   try {
     if (pinned) {
       await workspaceRegistry.pinSession(SessionId(cleanId))
-      return { ok: true, value: undefined, toast: `已置顶会话 ${cleanId.slice(0, 12)}` }
+      return { ok: true, value: undefined, toast: isEn ? `Pinned session ${cleanId.slice(0, 12)}` : `已置顶会话 ${cleanId.slice(0, 12)}` }
     }
     await workspaceRegistry.unpinSession(SessionId(cleanId))
-    return { ok: true, value: undefined, toast: `已取消置顶会话 ${cleanId.slice(0, 12)}` }
+    return { ok: true, value: undefined, toast: isEn ? `Unpinned session ${cleanId.slice(0, 12)}` : `已取消置顶会话 ${cleanId.slice(0, 12)}` }
   } catch (error) {
-    return { ok: false, error: `${pinned ? '置顶' : '取消置顶'}会话失败：${errorMessageText(error)}` }
+    return {
+      ok: false,
+      error: isEn
+        ? `Failed to ${pinned ? 'pin' : 'unpin'} session: ${errorMessageText(error)}`
+        : `${pinned ? '置顶' : '取消置顶'}会话失败：${errorMessageText(error)}`,
+    }
   }
 }
 
 /** Steer or continue a continuable child subagent via `ctx.subagents.prompt` or `ctx.subagents.sendMessage`. */
 export async function steerSubagentAction(
-  ctx: Context, agent: Agent | undefined, childSessionId: string, text: string,
+  ctx: Context, agent: Agent | undefined, childSessionId: string, text: string, locale: UiLocale = 'zh-CN',
 ): Promise<FleetActionOutcome> {
+  const isEn = locale === 'en-US'
   const cleanChildId = childSessionId.trim()
   const cleanText = text.trim()
-  if (cleanChildId.length === 0) return { ok: false, error: '子代理会话 ID 不能为空。' }
-  if (cleanText.length === 0) return { ok: false, error: '发送给子代理的引导消息不能为空。' }
+  if (cleanChildId.length === 0) return { ok: false, error: isEn ? 'Subagent session ID cannot be empty.' : '子代理会话 ID 不能为空。' }
+  if (cleanText.length === 0) return { ok: false, error: isEn ? 'Steering message cannot be empty.' : '发送给子代理的引导消息不能为空。' }
   const subagentsSvc = safeCtxGet<SubagentRuntime>(ctx, 'subagents')
-  if (subagentsSvc === undefined) return { ok: false, error: '当前宿主未挂载子代理运行时（ctx.subagents）。' }
+  if (subagentsSvc === undefined) {
+    return {
+      ok: false,
+      error: isEn ? 'Subagent runtime (ctx.subagents) is not mounted.' : '当前宿主未挂载子代理运行时（ctx.subagents）。',
+    }
+  }
   const signal = new AbortController().signal
   try {
     if (typeof subagentsSvc.prompt === 'function') {
@@ -2458,68 +3009,147 @@ export async function steerSubagentAction(
         delivery: 'steer',
         content: [{ type: 'text', text: cleanText }],
       }, signal)
-      return { ok: true, value: undefined, toast: `已向子代理 ${cleanChildId.slice(0, 12)} 发送引导指令` }
+      return {
+        ok: true,
+        value: undefined,
+        toast: isEn ? `Sent steering message to subagent ${cleanChildId.slice(0, 12)}` : `已向子代理 ${cleanChildId.slice(0, 12)} 发送引导指令`,
+      }
     }
     if (agent !== undefined && typeof subagentsSvc.sendMessage === 'function') {
       await subagentsSvc.sendMessage(agent, SessionId(cleanChildId), [{ type: 'text', text: cleanText }], { signal })
-      return { ok: true, value: undefined, toast: `已向子代理 ${cleanChildId.slice(0, 12)} 发送消息` }
+      return {
+        ok: true,
+        value: undefined,
+        toast: isEn ? `Sent message to subagent ${cleanChildId.slice(0, 12)}` : `已向子代理 ${cleanChildId.slice(0, 12)} 发送消息`,
+      }
     }
-    return { ok: false, error: '当前子代理服务不支持交互式消息引导。' }
+    return { ok: false, error: isEn ? 'Subagent runtime does not support interactive steering.' : '当前子代理服务不支持交互式消息引导。' }
   } catch (error) {
-    return { ok: false, error: `引导子代理失败：${errorMessageText(error)}` }
+    return { ok: false, error: isEn ? `Failed to steer subagent: ${errorMessageText(error)}` : `引导子代理失败：${errorMessageText(error)}` }
   }
 }
 
 /** Interrupt a running child subagent via `ctx.subagents.interruptByUser`. */
-export function interruptSubagentAction(ctx: Context, childSessionId: string): FleetActionOutcome {
+export function interruptSubagentAction(ctx: Context, childSessionId: string, locale: UiLocale = 'zh-CN'): FleetActionOutcome {
+  const isEn = locale === 'en-US'
   const cleanChildId = childSessionId.trim()
-  if (cleanChildId.length === 0) return { ok: false, error: '子代理会话 ID 不能为空。' }
+  if (cleanChildId.length === 0) return { ok: false, error: isEn ? 'Subagent session ID cannot be empty.' : '子代理会话 ID 不能为空。' }
   const subagentsSvc = safeCtxGet<SubagentRuntime>(ctx, 'subagents')
   if (subagentsSvc === undefined || typeof subagentsSvc.interruptByUser !== 'function') {
-    return { ok: false, error: '当前宿主未挂载子代理中断接口（ctx.subagents.interruptByUser）。' }
+    return {
+      ok: false,
+      error: isEn ? 'Subagent interrupt API (ctx.subagents.interruptByUser) is not mounted.' : '当前宿主未挂载子代理中断接口（ctx.subagents.interruptByUser）。',
+    }
   }
   try {
     subagentsSvc.interruptByUser(SessionId(cleanChildId))
-    return { ok: true, value: undefined, toast: `已中断子代理 ${cleanChildId.slice(0, 12)}` }
+    return {
+      ok: true,
+      value: undefined,
+      toast: isEn ? `Interrupted subagent ${cleanChildId.slice(0, 12)}` : `已中断子代理 ${cleanChildId.slice(0, 12)}`,
+    }
   } catch (error) {
-    return { ok: false, error: `中断子代理失败：${errorMessageText(error)}` }
+    return { ok: false, error: isEn ? `Failed to interrupt subagent: ${errorMessageText(error)}` : `中断子代理失败：${errorMessageText(error)}` }
   }
 }
 
 /** Enable or disable Agent Team mode on the active root session via `ctx.agentTeams.setEnabled`. */
 export async function setAgentTeamEnabledAction(
-  ctx: Context, agent: Agent | undefined, enabled: boolean,
+  ctx: Context, agent: Agent | undefined, enabled: boolean, locale: UiLocale = 'zh-CN',
 ): Promise<FleetActionOutcome> {
-  if (agent === undefined) return { ok: false, error: '当前无活动会话。' }
+  const isEn = locale === 'en-US'
+  if (agent === undefined) return { ok: false, error: isEn ? 'No active session.' : '当前无活动会话。' }
   const teamSvc = safeCtxGet<TeamService>(ctx, 'agentTeams')
   if (teamSvc === undefined || typeof teamSvc.setEnabled !== 'function') {
-    return { ok: false, error: '当前宿主未挂载 Agent Team 服务（ctx.agentTeams）。' }
+    return {
+      ok: false,
+      error: isEn ? 'Agent Team service (ctx.agentTeams) is not mounted.' : '当前宿主未挂载 Agent Team 服务（ctx.agentTeams）。',
+    }
   }
   try {
     await teamSvc.setEnabled(agent, enabled)
-    return { ok: true, value: undefined, toast: enabled ? '已启用 Agent Team 协作模式' : '已关闭 Agent Team 协作模式' }
+    return {
+      ok: true,
+      value: undefined,
+      toast: isEn
+        ? (enabled ? 'Enabled Agent Team mode' : 'Disabled Agent Team mode')
+        : (enabled ? '已启用 Agent Team 协作模式' : '已关闭 Agent Team 协作模式'),
+    }
   } catch (error) {
-    return { ok: false, error: `切换 Agent Team 模式失败：${errorMessageText(error)}` }
+    return {
+      ok: false,
+      error: isEn ? `Failed to toggle Agent Team mode: ${errorMessageText(error)}` : `切换 Agent Team 模式失败：${errorMessageText(error)}`,
+    }
   }
 }
 
-/** Search configured `ctx.pluginMarket` indexes safely. */
+/** Search configured `ctx.pluginMarket` indexes safely, surfacing index diagnostics. */
 export async function searchPluginMarketAction(
   ctx: Context, query: string, locale: UiLocale = 'zh-CN',
-): Promise<FleetActionOutcome<readonly PluginMarketRow[]>> {
+): Promise<MarketSearchOutcome> {
+  const isEn = locale === 'en-US'
   const marketSvc = safeCtxGet<PluginMarketLike>(ctx, 'pluginMarket')
   if (
     marketSvc === undefined
     || typeof marketSvc.listIndexes !== 'function'
     || (typeof marketSvc.query !== 'function' && typeof marketSvc.search !== 'function')
   ) {
-    return { ok: false, error: '当前运行配置未启用插件市场服务（ctx.pluginMarket）。' }
+    return {
+      ok: false,
+      indexes: [],
+      error: isEn
+        ? 'Plugin market service (ctx.pluginMarket) is not enabled in this profile.'
+        : '当前运行配置未启用插件市场服务（ctx.pluginMarket）。',
+    }
   }
   try {
-    const rows = await queryMarketRowsSafe(ctx, query, locale)
-    return { ok: true, value: rows }
+    const state = await collectMarketStateSafe(ctx, query, locale)
+    if (state.error !== null && state.plugins.length === 0) {
+      return {
+        ok: false,
+        indexes: state.indexes,
+        error: isEn ? `Plugin market error: ${state.error}` : `搜索插件市场失败：${state.error}`,
+      }
+    }
+    return { ok: true, value: state.plugins, indexes: state.indexes, marketError: state.error }
   } catch (error) {
-    return { ok: false, error: `搜索插件市场失败：${errorMessageText(error)}` }
+    return {
+      ok: false,
+      indexes: [],
+      error: isEn ? `Failed to search plugin market: ${errorMessageText(error)}` : `搜索插件市场失败：${errorMessageText(error)}`,
+    }
+  }
+}
+
+/** Replace configured `ctx.pluginMarket` index URLs via `marketSvc.setIndexes(urls)`. */
+export async function setPluginMarketIndexesAction(
+  ctx: Context, urls: readonly string[], locale: UiLocale = 'zh-CN',
+): Promise<FleetActionOutcome> {
+  const isEn = locale === 'en-US'
+  const marketSvc = safeCtxGet<PluginMarketLike>(ctx, 'pluginMarket')
+  if (marketSvc === undefined || typeof marketSvc.setIndexes !== 'function') {
+    return {
+      ok: false,
+      error: isEn
+        ? 'Plugin market service (ctx.pluginMarket.setIndexes) is not available.'
+        : '当前运行配置未启用插件市场索引管理（ctx.pluginMarket.setIndexes）。',
+    }
+  }
+  const cleanUrls = urls.map(u => u.trim()).filter(u => u.length > 0)
+  try {
+    await marketSvc.setIndexes(cleanUrls)
+    return {
+      ok: true,
+      value: undefined,
+      toast: isEn ? 'Updated plugin market indexes' : '已更新插件市场索引源',
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error: isEn
+        ? `Failed to update plugin market indexes: ${errorMessageText(error)}`
+        : `更新插件市场索引源失败：${errorMessageText(error)}`,
+    }
   }
 }
 
@@ -2745,98 +3375,271 @@ export async function savePluginConfigFieldOnHost(
 }
 
 /** Restart one configured or registered MCP server on `ctx.mcpManager`. */
-export async function restartMcpServerAction(ctx: Context, name: string): Promise<FleetActionOutcome> {
+export async function restartMcpServerAction(
+  ctx: Context, name: string, locale: UiLocale = 'zh-CN',
+): Promise<FleetActionOutcome> {
+  const isEn = locale === 'en-US'
   const clean = name.trim()
-  if (clean.length === 0) return { ok: false, error: 'MCP 服务名称不能为空。' }
+  if (clean.length === 0) return { ok: false, error: isEn ? 'MCP server name cannot be empty.' : 'MCP 服务名称不能为空。' }
   const manager = safeCtxGet<McpServerManager>(ctx, 'mcpManager')
-  if (manager === undefined || typeof manager.restart !== 'function') return { ok: false, error: '当前宿主未挂载 MCP 管理服务（ctx.mcpManager）。' }
+  if (manager === undefined || typeof manager.restart !== 'function') {
+    return {
+      ok: false,
+      error: isEn ? 'MCP manager service (ctx.mcpManager) is not mounted.' : '当前宿主未挂载 MCP 管理服务（ctx.mcpManager）。',
+    }
+  }
   try {
     await manager.restart(clean)
-    return { ok: true, value: undefined, toast: `已重启 MCP 服务 ${clean}` }
+    return {
+      ok: true,
+      value: undefined,
+      toast: isEn ? `Restarted MCP server ${clean}` : `已重启 MCP 服务 ${clean}`,
+    }
   } catch (error) {
-    return { ok: false, error: `重启 MCP 服务 ${clean} 失败：${errorMessageText(error)}` }
+    return {
+      ok: false,
+      error: isEn ? `Failed to restart MCP server ${clean}: ${errorMessageText(error)}` : `重启 MCP 服务 ${clean} 失败：${errorMessageText(error)}`,
+    }
+  }
+}
+
+/** Start, cancel, or sign out OAuth authorization for an MCP server on `ctx.mcpManager`. */
+export async function authorizeMcpServerAction(
+  ctx: Context,
+  name: string,
+  action: 'start' | 'cancel' | 'signout',
+  locale: UiLocale = 'zh-CN',
+): Promise<FleetActionOutcome<{ readonly authorizationUrl?: string }>> {
+  const isEn = locale === 'en-US'
+  const clean = name.trim()
+  if (clean.length === 0) {
+    return { ok: false, error: isEn ? 'MCP server name cannot be empty.' : 'MCP 服务名称不能为空。' }
+  }
+  const manager = safeCtxGet<McpServerManager>(ctx, 'mcpManager')
+  if (manager === undefined) {
+    return {
+      ok: false,
+      error: isEn ? 'MCP manager service (ctx.mcpManager) is not mounted.' : '当前宿主未挂载 MCP 管理服务（ctx.mcpManager）。',
+    }
+  }
+  try {
+    if (action === 'start') {
+      if (typeof manager.startAuthorization !== 'function') {
+        return {
+          ok: false,
+          error: isEn ? 'MCP OAuth authorization is not supported by ctx.mcpManager.' : '当前 MCP 管理服务不支持 OAuth 授权。',
+        }
+      }
+      const attempt = await manager.startAuthorization(clean)
+      const listedUrl = safeTry(() => manager.list?.().find(v => v.name === clean)?.authorization?.authorizationUrl, undefined)
+      const authorizationUrl = typeof attempt?.authorizationUrl === 'string' && attempt.authorizationUrl.trim().length > 0
+        ? attempt.authorizationUrl.trim()
+        : listedUrl
+      return {
+        ok: true,
+        value: { ...(authorizationUrl !== undefined ? { authorizationUrl } : {}) },
+        toast: isEn ? `Started OAuth authorization for ${clean}` : `已发起 MCP 服务 ${clean} 的 OAuth 授权`,
+      }
+    }
+    if (action === 'cancel') {
+      if (typeof manager.cancelAuthorization !== 'function') {
+        return {
+          ok: false,
+          error: isEn ? 'MCP OAuth cancellation is not supported by ctx.mcpManager.' : '当前 MCP 管理服务不支持取消 OAuth 授权。',
+        }
+      }
+      const attemptId = safeTry(() => manager.list?.().find(v => v.name === clean)?.authorization?.id, undefined)
+      await (manager.cancelAuthorization as unknown as (serverName: string, id?: unknown) => Promise<void>)(clean, attemptId)
+      return {
+        ok: true,
+        value: {},
+        toast: isEn ? `Cancelled OAuth authorization for ${clean}` : `已取消 MCP 服务 ${clean} 的授权流程`,
+      }
+    }
+    if (typeof manager.signOut !== 'function') {
+      return {
+        ok: false,
+        error: isEn ? 'MCP OAuth sign-out is not supported by ctx.mcpManager.' : '当前 MCP 管理服务不支持退出 OAuth 授权。',
+      }
+    }
+    await manager.signOut(clean)
+    return {
+      ok: true,
+      value: {},
+      toast: isEn ? `Signed out MCP server ${clean}` : `已退出 MCP 服务 ${clean} 的 OAuth 登录`,
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error: isEn
+        ? `MCP OAuth operation (${action}) failed for ${clean}: ${errorMessageText(error)}`
+        : `MCP 服务 ${clean} 授权操作失败：${errorMessageText(error)}`,
+    }
   }
 }
 
 /** Enable or disable a plugin bundle with core self-disable protection. */
 export async function setPluginBundleEnabledAction(
-  ctx: Context, name: string, enabled: boolean, knownBundles: readonly PluginBundleRow[],
+  ctx: Context, name: string, enabled: boolean, knownBundles: readonly PluginBundleRow[], locale: UiLocale = 'zh-CN',
 ): Promise<FleetActionOutcome> {
+  const isEn = locale === 'en-US'
   const clean = name.trim()
-  if (clean.length === 0) return { ok: false, error: '插件包名称不能为空。' }
+  if (clean.length === 0) return { ok: false, error: isEn ? 'Plugin bundle name cannot be empty.' : '插件包名称不能为空。' }
   if (!enabled) {
     const protectedReason = knownBundles.find(b => b.name === clean)?.protectedReason ?? resolveProtectedBundleReason(clean)
     if (protectedReason !== undefined) return { ok: false, error: protectedReason }
   }
   const pluginManager = safeCtxGet<PluginManager>(ctx, 'pluginManager')
   if (pluginManager === undefined || typeof pluginManager.setBundleEnabled !== 'function') {
-    return { ok: false, error: '当前运行配置未启用插件包管理器（ctx.pluginManager）。' }
+    return {
+      ok: false,
+      error: isEn
+        ? 'Plugin manager service (ctx.pluginManager) is not enabled in this profile.'
+        : '当前运行配置未启用插件包管理器（ctx.pluginManager）。',
+    }
   }
   try {
     const res = await pluginManager.setBundleEnabled(clean, enabled)
     if (res.application === 'failed' || res.error !== undefined) {
-      return { ok: false, error: `切换插件包 ${clean} 失败：${res.error?.diagnostic ?? res.error?.code ?? '未知错误'}` }
+      const diag = res.error?.diagnostic ?? res.error?.code ?? (isEn ? 'unknown error' : '未知错误')
+      return { ok: false, error: isEn ? `Failed to toggle plugin bundle ${clean}: ${diag}` : `切换插件包 ${clean} 失败：${diag}` }
     }
-    const suffix = res.application === 'restart-required' ? '（重启后生效）' : ''
-    return { ok: true, value: undefined, toast: `${enabled ? '已启用' : '已禁用'}插件包 ${clean}${suffix}` }
+    const suffix = res.application === 'restart-required' ? (isEn ? ' (restart required)' : '（重启后生效）') : ''
+    return {
+      ok: true,
+      value: undefined,
+      toast: isEn
+        ? `${enabled ? 'Enabled' : 'Disabled'} plugin bundle ${clean}${suffix}`
+        : `${enabled ? '已启用' : '已禁用'}插件包 ${clean}${suffix}`,
+    }
   } catch (error) {
-    return { ok: false, error: `切换插件包 ${clean} 失败：${errorMessageText(error)}` }
+    return { ok: false, error: isEn ? `Failed to toggle plugin bundle ${clean}: ${errorMessageText(error)}` : `切换插件包 ${clean} 失败：${errorMessageText(error)}` }
   }
 }
 
 /** Install a new plugin bundle into the active profile via `ctx.pluginManager`. */
-export async function installPluginBundleAction(ctx: Context, spec: string): Promise<FleetActionOutcome> {
+export async function installPluginBundleAction(
+  ctx: Context,
+  spec: string,
+  options?: { readonly registry?: string; readonly locale?: UiLocale },
+): Promise<FleetActionOutcome> {
+  const isEn = options?.locale === 'en-US'
   const clean = spec.trim()
-  if (clean.length === 0) return { ok: false, error: '请输入要安装的插件包规范（npm 包名、本地路径或 Git 地址）。' }
+  if (clean.length === 0) {
+    return {
+      ok: false,
+      error: isEn
+        ? 'Please enter a plugin bundle install spec (npm package, local path, or Git URL).'
+        : '请输入要安装的插件包规范（npm 包名、本地路径或 Git 地址）。',
+    }
+  }
   const pluginManager = safeCtxGet<PluginManager>(ctx, 'pluginManager')
   if (pluginManager === undefined || typeof pluginManager.installBundle !== 'function') {
-    return { ok: false, error: '当前运行配置未启用插件包管理器（ctx.pluginManager）。' }
-  }
-  try {
-    const res = await pluginManager.installBundle(clean, { enabled: true })
-    if (res.application === 'failed' || res.error !== undefined) {
-      return { ok: false, error: `安装插件包 ${clean} 失败：${res.error?.diagnostic ?? res.error?.code ?? '安装未完成'}` }
+    return {
+      ok: false,
+      error: isEn
+        ? 'Plugin manager service (ctx.pluginManager) is not enabled in this profile.'
+        : '当前运行配置未启用插件包管理器（ctx.pluginManager）。',
     }
-    return { ok: true, value: undefined, toast: `已安装插件包 ${res.bundle ?? clean}` }
-  } catch (error) {
-    return { ok: false, error: `安装插件包 ${clean} 失败：${errorMessageText(error)}` }
   }
+  const cleanRegistry = typeof options?.registry === 'string' && options.registry.trim().length > 0
+    ? options.registry.trim()
+    : undefined
+  try {
+    const res = await pluginManager.installBundle(clean, {
+      enabled: true,
+      ...(cleanRegistry !== undefined ? { registry: cleanRegistry as never } : {}),
+    })
+    if (res.application === 'failed' || res.error !== undefined) {
+      const diag = res.error?.diagnostic ?? res.error?.code ?? (isEn ? 'install incomplete' : '安装未完成')
+      return {
+        ok: false,
+        error: isEn ? `Failed to install plugin bundle ${clean}: ${diag}` : `安装插件包 ${clean} 失败：${diag}`,
+      }
+    }
+    return {
+      ok: true,
+      value: undefined,
+      toast: isEn ? `Installed plugin bundle ${res.bundle ?? clean}` : `已安装插件包 ${res.bundle ?? clean}`,
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error: isEn
+        ? `Failed to install plugin bundle ${clean}: ${errorMessageText(error)}`
+        : `安装插件包 ${clean} 失败：${errorMessageText(error)}`,
+    }
+  }
+}
+
+/** Install a plugin market listing row (preserving `row.registry`) or raw install spec string. */
+export async function installMarketPluginAction(
+  ctx: Context,
+  rowOrSpec: PluginMarketRow | string,
+  locale: UiLocale = 'zh-CN',
+): Promise<FleetActionOutcome> {
+  if (typeof rowOrSpec === 'string') {
+    return installPluginBundleAction(ctx, rowOrSpec, { locale })
+  }
+  const spec = rowOrSpec.installSpec.trim().length > 0 ? rowOrSpec.installSpec : rowOrSpec.name
+  return installPluginBundleAction(ctx, spec, {
+    ...(rowOrSpec.registry !== undefined ? { registry: rowOrSpec.registry } : {}),
+    locale,
+  })
 }
 
 /** Remove an installed plugin bundle with core self-remove protection. */
 export async function removePluginBundleAction(
-  ctx: Context, name: string, knownBundles: readonly PluginBundleRow[],
+  ctx: Context, name: string, knownBundles: readonly PluginBundleRow[], locale: UiLocale = 'zh-CN',
 ): Promise<FleetActionOutcome> {
+  const isEn = locale === 'en-US'
   const clean = name.trim()
-  if (clean.length === 0) return { ok: false, error: '插件包名称不能为空。' }
+  if (clean.length === 0) return { ok: false, error: isEn ? 'Plugin bundle name cannot be empty.' : '插件包名称不能为空。' }
   const protectedReason = knownBundles.find(b => b.name === clean)?.protectedReason ?? resolveProtectedBundleReason(clean)
   if (protectedReason !== undefined) return { ok: false, error: protectedReason }
   const pluginManager = safeCtxGet<PluginManager>(ctx, 'pluginManager')
   if (pluginManager === undefined || typeof pluginManager.removeBundle !== 'function') {
-    return { ok: false, error: '当前运行配置未启用插件包管理器（ctx.pluginManager）。' }
+    return {
+      ok: false,
+      error: isEn
+        ? 'Plugin manager service (ctx.pluginManager) is not enabled in this profile.'
+        : '当前运行配置未启用插件包管理器（ctx.pluginManager）。',
+    }
   }
   try {
     const res = await pluginManager.removeBundle(clean)
     if (res.application === 'failed' || res.error !== undefined) {
-      return { ok: false, error: `移除插件包 ${clean} 失败：${res.error?.diagnostic ?? res.error?.code ?? '操作被拒绝'}` }
+      const diag = res.error?.diagnostic ?? res.error?.code ?? (isEn ? 'operation refused' : '操作被拒绝')
+      return { ok: false, error: isEn ? `Failed to remove plugin bundle ${clean}: ${diag}` : `移除插件包 ${clean} 失败：${diag}` }
     }
-    return { ok: true, value: undefined, toast: `已移除插件包 ${clean}` }
+    return { ok: true, value: undefined, toast: isEn ? `Removed plugin bundle ${clean}` : `已移除插件包 ${clean}` }
   } catch (error) {
-    return { ok: false, error: `移除插件包 ${clean} 失败：${errorMessageText(error)}` }
+    return { ok: false, error: isEn ? `Failed to remove plugin bundle ${clean}: ${errorMessageText(error)}` : `移除插件包 ${clean} 失败：${errorMessageText(error)}` }
   }
 }
 
 /** Request termination of a running background job via `ctx.jobs`. */
-export function killBackgroundJobAction(ctx: Context, sessionId: SessionId | undefined, jobId: string): FleetActionOutcome {
+export function killBackgroundJobAction(
+  ctx: Context, sessionId: SessionId | undefined, jobId: string, locale: UiLocale = 'zh-CN',
+): FleetActionOutcome {
+  const isEn = locale === 'en-US'
   const clean = jobId.trim()
-  if (clean.length === 0) return { ok: false, error: '任务 ID 不能为空。' }
+  if (clean.length === 0) return { ok: false, error: isEn ? 'Job ID cannot be empty.' : '任务 ID 不能为空。' }
   const jobsSvc = safeCtxGet<JobRegistry>(ctx, 'jobs')
-  if (jobsSvc === undefined || typeof jobsSvc.kill !== 'function') return { ok: false, error: '当前宿主未挂载后台任务注册表（ctx.jobs）。' }
+  if (jobsSvc === undefined || typeof jobsSvc.kill !== 'function') {
+    return { ok: false, error: isEn ? 'Background job registry (ctx.jobs) is not mounted.' : '当前宿主未挂载后台任务注册表（ctx.jobs）。' }
+  }
   try {
-    const res = jobsSvc.kill(JobId(clean), sessionId, 'TUI 用户手动终止')
-    return { ok: true, value: undefined, toast: res === 'requested' ? `已请求终止后台任务 ${clean}` : `后台任务 ${clean} 已结束` }
+    const res = jobsSvc.kill(JobId(clean), sessionId, isEn ? 'Terminated by TUI user' : 'TUI 用户手动终止')
+    return {
+      ok: true,
+      value: undefined,
+      toast: res === 'requested'
+        ? (isEn ? `Requested termination of job ${clean}` : `已请求终止后台任务 ${clean}`)
+        : (isEn ? `Job ${clean} already settled` : `后台任务 ${clean} 已结束`),
+    }
   } catch (error) {
-    return { ok: false, error: `终止后台任务失败：${errorMessageText(error)}` }
+    return { ok: false, error: isEn ? `Failed to terminate background job: ${errorMessageText(error)}` : `终止后台任务失败：${errorMessageText(error)}` }
   }
 }
 
@@ -2858,9 +3661,30 @@ export async function loadWorkspaceFileDiffAction(
 }
 
 /** Import a local DeepSeek chat export ZIP archive into the active workspace. */
-export async function importDeepseekChatArchiveAction(ctx: Context, cwd: string, archivePath: string): Promise<FleetActionOutcome> {
+export async function importDeepseekChatArchiveAction(
+  ctx: Context,
+  cwd: string,
+  archivePath: string,
+  locale: UiLocale = 'zh-CN',
+): Promise<FleetActionOutcome> {
+  const isEn = locale === 'en-US'
   const cleanPath = archivePath.trim()
-  if (cleanPath.length === 0) return { ok: false, error: '请输入要导入的 DeepSeek 聊天导出 ZIP 文件路径。' }
+  if (cleanPath.length === 0) {
+    return {
+      ok: false,
+      error: isEn
+        ? 'Please enter the path to a DeepSeek chat export .zip archive.'
+        : '请输入要导入的 DeepSeek 聊天导出 ZIP 文件路径。',
+    }
+  }
+  if (cleanPath.toLowerCase().endsWith('.json')) {
+    return {
+      ok: false,
+      error: isEn
+        ? 'Raw .json files cannot be imported directly; DeepSeek v3 .zip export archives (deepseek_data-*.zip) are required.'
+        : '不支持直接导入 .json 文件，请提供 DeepSeek v3 导出的 .zip 压缩归档文件（deepseek_data-*.zip）。',
+    }
+  }
   const absPath = path.resolve(cwd, cleanPath)
 
   const importSvc = safeCtxGet<DeepseekChatImportService & { importArchive?: (filePath: string) => Promise<{ imported?: number } | void> }>(ctx, 'deepseekChatImport')
@@ -2868,20 +3692,41 @@ export async function importDeepseekChatArchiveAction(ctx: Context, cwd: string,
     try {
       const res = await importSvc.importArchive(absPath)
       const count = isPlainRecord(res) && typeof res.imported === 'number' ? res.imported : undefined
-      return { ok: true, value: undefined, toast: count !== undefined ? `已导入 ${String(count)} 个历史会话` : '已完成对话归档导入' }
+      return {
+        ok: true,
+        value: undefined,
+        toast: count !== undefined
+          ? (isEn ? `Imported ${String(count)} historical session(s)` : `已导入 ${String(count)} 个历史会话`)
+          : (isEn ? 'Completed chat archive import' : '已完成对话归档导入'),
+      }
     } catch (error) {
-      return { ok: false, error: `导入对话归档失败：${errorMessageText(error)}` }
+      return {
+        ok: false,
+        error: isEn ? `Failed to import chat archive: ${errorMessageText(error)}` : `导入对话归档失败：${errorMessageText(error)}`,
+      }
     }
   }
   const fileStat = await stat(absPath).catch(() => undefined)
-  if (fileStat === undefined || !fileStat.isFile()) return { ok: false, error: `找不到归档文件：${cleanPath}` }
+  if (fileStat === undefined || !fileStat.isFile()) {
+    return {
+      ok: false,
+      error: isEn ? `Archive file not found: ${cleanPath}` : `找不到归档文件：${cleanPath}`,
+    }
+  }
 
   const workspaceRegistry = safeCtxGet<WorkspaceRegistry>(ctx, 'workspaceRegistry')
   const connection = safeCtxGet<HostConnectionService>(ctx, 'connection')
   if (
     importSvc === undefined || workspaceRegistry === undefined || connection === undefined
     || typeof workspaceRegistry.create !== 'function' || typeof connection.createSharedFetchHandler !== 'function'
-  ) return { ok: false, error: '当前宿主未挂载完整的会话归档导入服务（deepseekChatImport / workspaceRegistry）。' }
+  ) {
+    return {
+      ok: false,
+      error: isEn
+        ? 'Chat archive import service (deepseekChatImport / workspaceRegistry) is not mounted.'
+        : '当前宿主未挂载完整的会话归档导入服务（deepseekChatImport / workspaceRegistry）。',
+    }
+  }
 
   try {
     const workspace = await workspaceRegistry.create(cwd)
@@ -2893,86 +3738,237 @@ export async function importDeepseekChatArchiveAction(ctx: Context, cwd: string,
       connection.browserPeer,
     )
     const bodyText = await response.text()
-    if (response.status >= 400) return { ok: false, error: `导入归档失败（HTTP ${String(response.status)}）：${bodyText.trim() || '请求被拒绝'}` }
-    const lines = bodyText.split('\n').map((l: string) => l.trim()).filter((l: string) => l.length > 0)
-    const lastJson = lines.length > 0 ? safeTry(() => JSON.parse(lines[lines.length - 1] ?? '') as unknown, undefined) : undefined
-    if (isPlainRecord(lastJson) && lastJson.ok === false) {
-      const msg = typeof lastJson.message === 'string' ? lastJson.message : String(lastJson.reason ?? '归档解析失败')
-      return { ok: false, error: `导入归档失败：${msg}` }
+    if (response.status >= 400) {
+      const detail = bodyText.trim() || (isEn ? 'Request rejected' : '请求被拒绝')
+      return {
+        ok: false,
+        error: isEn
+          ? `Failed to import archive (HTTP ${String(response.status)}): ${detail}`
+          : `导入归档失败（HTTP ${String(response.status)}）：${detail}`,
+      }
     }
-    const count = isPlainRecord(lastJson) && isPlainRecord(lastJson.result) && typeof lastJson.result.imported === 'number' ? lastJson.result.imported : undefined
-    return { ok: true, value: undefined, toast: count !== undefined ? `已导入 ${String(count)} 个历史会话` : '已完成对话归档导入' }
+    const parsedLines = bodyText
+      .split('\n')
+      .map((l: string) => l.trim())
+      .filter((l: string) => l.length > 0)
+      .map((l: string) => safeTry(() => JSON.parse(l) as unknown, undefined))
+      .filter((item): item is Record<string, unknown> => isPlainRecord(item))
+
+    let outcomeRecord: Record<string, unknown> | undefined
+    for (let i = parsedLines.length - 1; i >= 0; i -= 1) {
+      if (parsedLines[i]?.type === 'outcome') {
+        outcomeRecord = parsedLines[i]
+        break
+      }
+    }
+    const lastJson = outcomeRecord ?? parsedLines[parsedLines.length - 1]
+    if (lastJson === undefined) {
+      return {
+        ok: false,
+        error: isEn ? 'Archive import failed without an outcome payload.' : '导入归档失败：未收到有效的导入结果响应。',
+      }
+    }
+
+    if (lastJson.type === 'outcome') {
+      const outcome = isPlainRecord(lastJson.outcome) ? lastJson.outcome : undefined
+      if (outcome?.ok !== true) {
+        const errObj = isPlainRecord(outcome?.error) ? outcome.error : undefined
+        const reason = typeof errObj?.reason === 'string' ? errObj.reason : undefined
+        const rawMsg = typeof errObj?.message === 'string' && errObj.message.trim().length > 0
+          ? errObj.message.trim()
+          : (reason ?? (isEn ? 'Invalid DeepSeek .zip export archive' : '归档解析失败，请提供 DeepSeek v3 .zip 导出归档'))
+        return {
+          ok: false,
+          error: isEn ? `Failed to import archive: ${rawMsg}` : `导入归档失败：${rawMsg}`,
+        }
+      }
+      const val = isPlainRecord(outcome.value) ? outcome.value : undefined
+      const count = Array.isArray(val?.sessionIds)
+        ? val.sessionIds.length
+        : (typeof val?.imported === 'number' ? val.imported : undefined)
+      return {
+        ok: true,
+        value: undefined,
+        toast: count !== undefined
+          ? (isEn ? `Imported ${String(count)} historical session(s)` : `已导入 ${String(count)} 个历史会话`)
+          : (isEn ? 'Completed chat archive import' : '已完成对话归档导入'),
+      }
+    }
+
+    if (lastJson.ok === false) {
+      const msg = typeof lastJson.message === 'string'
+        ? lastJson.message
+        : String(lastJson.reason ?? (isEn ? 'Archive parse failed' : '归档解析失败'))
+      return {
+        ok: false,
+        error: isEn ? `Failed to import archive: ${msg}` : `导入归档失败：${msg}`,
+      }
+    }
+    const legacyCount = isPlainRecord(lastJson.result) && typeof lastJson.result.imported === 'number'
+      ? lastJson.result.imported
+      : undefined
+    return {
+      ok: true,
+      value: undefined,
+      toast: legacyCount !== undefined
+        ? (isEn ? `Imported ${String(legacyCount)} historical session(s)` : `已导入 ${String(legacyCount)} 个历史会话`)
+        : (isEn ? 'Completed chat archive import' : '已完成对话归档导入'),
+    }
   } catch (error) {
-    return { ok: false, error: `导入对话归档失败：${errorMessageText(error)}` }
+    return {
+      ok: false,
+      error: isEn ? `Failed to import chat archive: ${errorMessageText(error)}` : `导入对话归档失败：${errorMessageText(error)}`,
+    }
   }
 }
 
-/** Pause or resume the current session Goal via `ctx.goals`. */
+/** Pause or resume (including `paused`, `blocked`, or `disarmed`) the current session Goal via `ctx.goals`. */
 export function pauseResumeGoalAction(
-  ctx: Context, agent: Agent | undefined, projections: Readonly<Record<string, unknown>>, action: 'pause' | 'resume',
+  ctx: Context,
+  agent: Agent | undefined,
+  projections: Readonly<Record<string, unknown>>,
+  action: 'pause' | 'resume',
+  locale: UiLocale = 'zh-CN',
 ): FleetActionOutcome {
-  if (agent === undefined) return { ok: false, error: '当前无活动会话。' }
+  const isEn = locale === 'en-US'
+  if (agent === undefined) return { ok: false, error: isEn ? 'No active session.' : '当前无活动会话。' }
   const goalsSvc = safeCtxGet<GoalService>(ctx, 'goals')
-  if (goalsSvc === undefined) return { ok: false, error: '当前宿主未挂载目标服务（ctx.goals）。' }
+  if (goalsSvc === undefined) {
+    return { ok: false, error: isEn ? 'Goal service (ctx.goals) is not mounted.' : '当前宿主未挂载目标服务（ctx.goals）。' }
+  }
   const active = collectActiveGoal(ctx, agent, projections)
-  if (active === null) return { ok: false, error: '当前会话尚无活动目标。' }
+  if (active === null) {
+    return { ok: false, error: isEn ? 'No active goal in current session.' : '当前会话尚无活动目标。' }
+  }
   const ref = { id: brandString<Parameters<GoalService['pause']>[1]['id']>(active.id), revision: active.revision }
   try {
-    if (action === 'pause') { goalsSvc.pause(agent, ref); return { ok: true, value: undefined, toast: '已暂停当前目标' } }
+    if (action === 'pause') {
+      goalsSvc.pause(agent, ref)
+      return { ok: true, value: undefined, toast: isEn ? 'Paused active goal' : '已暂停当前目标' }
+    }
+    if (active.phase === 'complete') {
+      return { ok: false, error: isEn ? 'Completed goals cannot be resumed.' : '已完成的目标无法恢复，请创建新目标。' }
+    }
     goalsSvc.resume(agent, ref)
-    return { ok: true, value: undefined, toast: '已恢复当前目标' }
+    return { ok: true, value: undefined, toast: isEn ? 'Resumed session goal' : '已恢复当前目标' }
   } catch (error) {
-    return { ok: false, error: `${action === 'pause' ? '暂停' : '恢复'}目标失败：${errorMessageText(error)}` }
+    return {
+      ok: false,
+      error: isEn
+        ? `Failed to ${action} goal: ${errorMessageText(error)}`
+        : `${action === 'pause' ? '暂停' : '恢复'}目标失败：${errorMessageText(error)}`,
+    }
   }
 }
 
 /** Pause, resume, or delete a scheduled task via `ctx.schedule`. */
 export async function manageScheduleTaskAction(
-  ctx: Context, actorSessionId: SessionId | undefined, action: 'pause' | 'resume' | 'delete', id: string,
+  ctx: Context, actorSessionId: SessionId | undefined, action: 'pause' | 'resume' | 'delete', id: string, locale: UiLocale = 'zh-CN',
 ): Promise<FleetActionOutcome> {
+  const isEn = locale === 'en-US'
   const cleanId = id.trim()
-  if (cleanId.length === 0) return { ok: false, error: '定时任务 ID 不能为空。' }
+  if (cleanId.length === 0) return { ok: false, error: isEn ? 'Schedule ID cannot be empty.' : '定时任务 ID 不能为空。' }
   const scheduleSvc = safeCtxGet<ScheduleService>(ctx, 'schedule')
-  if (scheduleSvc === undefined || typeof scheduleSvc.edit !== 'function') return { ok: false, error: '当前宿主未挂载定时任务服务（ctx.schedule）。' }
+  if (scheduleSvc === undefined || typeof scheduleSvc.edit !== 'function') {
+    return { ok: false, error: isEn ? 'Schedule service (ctx.schedule) is not mounted.' : '当前宿主未挂载定时任务服务（ctx.schedule）。' }
+  }
   try {
     const req = action === 'delete'
       ? ({ id: ScheduleId(cleanId), action: 'delete' } as const)
       : ({ id: ScheduleId(cleanId), action: 'update', patch: { active: action === 'resume' } } as const)
     const res = await scheduleSvc.edit(req, actorSessionId)
-    if ('code' in res) return { ok: false, error: `操作定时任务失败：${res.code}` }
-    const verb = action === 'delete' ? '已删除' : (action === 'pause' ? '已暂停' : '已恢复')
-    return { ok: true, value: undefined, toast: `${verb}定时任务 ${cleanId}` }
+    if ('code' in res) {
+      return { ok: false, error: isEn ? `Schedule operation failed: ${res.code}` : `操作定时任务失败：${res.code}` }
+    }
+    const verb = isEn
+      ? (action === 'delete' ? 'Deleted' : (action === 'pause' ? 'Paused' : 'Resumed'))
+      : (action === 'delete' ? '已删除' : (action === 'pause' ? '已暂停' : '已恢复'))
+    return {
+      ok: true,
+      value: undefined,
+      toast: isEn ? `${verb} schedule ${cleanId}` : `${verb}定时任务 ${cleanId}`,
+    }
   } catch (error) {
-    return { ok: false, error: `操作定时任务失败：${errorMessageText(error)}` }
+    return { ok: false, error: isEn ? `Schedule operation failed: ${errorMessageText(error)}` : `操作定时任务失败：${errorMessageText(error)}` }
   }
 }
 
 /** Submit thumbs-up / thumbs-down feedback on the latest committed assistant message via `ctx.messageFeedback`. */
 export async function submitMessageFeedbackAction(
-  ctx: Context, session: Session | undefined, rating: 'up' | 'down', note?: string,
+  ctx: Context,
+  session: Session | undefined,
+  rating: 'up' | 'down',
+  note?: string,
+  locale: UiLocale = 'zh-CN',
 ): Promise<FleetActionOutcome<string>> {
-  if (session === undefined) return { ok: false, error: '当前无活动会话。' }
+  const isEn = locale === 'en-US'
+  if (session === undefined) return { ok: false, error: isEn ? 'No active session.' : '当前无活动会话。' }
+  const cleanNote = note !== undefined && note.trim().length > 0 ? note.trim() : undefined
+  if (cleanNote !== undefined && Buffer.byteLength(cleanNote, 'utf8') > 8192) {
+    return {
+      ok: false,
+      error: isEn ? 'Feedback note exceeds 8192 bytes' : '反馈备注不能超过 8192 字节',
+    }
+  }
   const feedbackSvc = safeCtxGet<MessageFeedbackService>(ctx, 'messageFeedback')
-  if (feedbackSvc === undefined || typeof feedbackSvc.put !== 'function') return { ok: false, error: '当前宿主未挂载消息反馈服务（ctx.messageFeedback）。' }
+  if (feedbackSvc === undefined || typeof feedbackSvc.put !== 'function') {
+    return {
+      ok: false,
+      error: isEn
+        ? 'Message feedback service (ctx.messageFeedback) is not mounted.'
+        : '当前宿主未挂载消息反馈服务（ctx.messageFeedback）。',
+    }
+  }
   const events = await session.readEvents().catch(() => [])
   let targetMessageId: MessageId | undefined
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const ev = events[i]
     if (ev?.type === 'assistant/message') { targetMessageId = ev.data.message.id; break }
   }
-  if (targetMessageId === undefined) return { ok: false, error: '当前会话尚无已完成的助手回复可评价。' }
+  if (targetMessageId === undefined) {
+    return {
+      ok: false,
+      error: isEn ? 'No completed assistant reply available to rate.' : '当前会话尚无已完成的助手回复可评价。',
+    }
+  }
   try {
     const listed = typeof feedbackSvc.list === 'function' ? await feedbackSvc.list({ sessionId: session.id }).catch(() => undefined) : undefined
     const existing = listed?.ok === true ? listed.value.items.find(it => it.messageId === targetMessageId) : undefined
-    const cleanNote = note !== undefined && note.trim().length > 0 ? note.trim() : undefined
     const mappedRating: MessageFeedbackRating = rating === 'up' ? 'positive' : 'negative'
     const res = await feedbackSvc.put({
       sessionId: session.id, messageId: targetMessageId, rating: mappedRating,
       ...(cleanNote !== undefined ? { note: cleanNote } : {}), ifVersion: existing?.version ?? null,
     })
-    return res.ok ? { ok: true, value: String(targetMessageId), toast: '已提交消息反馈' } : { ok: false, error: `提交消息反馈失败：${res.error.code}` }
+    if (res.ok) {
+      return {
+        ok: true,
+        value: String(targetMessageId),
+        toast: isEn ? 'Submitted message feedback' : '已提交消息反馈',
+      }
+    }
+    const rawCode = String(res.error.code ?? '')
+    if (rawCode === 'note-too-large' || rawCode.toLowerCase().includes('note-too-large') || rawCode.toLowerCase().includes('too_large')) {
+      return {
+        ok: false,
+        error: isEn ? 'Feedback note exceeds 8192 bytes' : '反馈备注不能超过 8192 字节',
+      }
+    }
+    return {
+      ok: false,
+      error: isEn ? `Failed to submit feedback: ${rawCode}` : `提交消息反馈失败：${rawCode}`,
+    }
   } catch (error) {
-    return { ok: false, error: `提交消息反馈失败：${errorMessageText(error)}` }
+    const msg = errorMessageText(error)
+    if (msg.includes('note-too-large')) {
+      return {
+        ok: false,
+        error: isEn ? 'Feedback note exceeds 8192 bytes' : '反馈备注不能超过 8192 字节',
+      }
+    }
+    return {
+      ok: false,
+      error: isEn ? `Failed to submit feedback: ${msg}` : `提交消息反馈失败：${msg}`,
+    }
   }
 }
 
@@ -3402,22 +4398,92 @@ export async function discoverAgentPresets(
   return { activePreset: composed ?? recorded ?? presetsSvc.defaultId ?? usable[0] ?? 'default', availablePresets: usable }
 }
 
-/** Select an Agent Preset on `ctx.agentPresets`, falling back cleanly when `0` definitions are registered. */
-export async function selectAgentPresetAction(ctx: Context, agent: Agent | undefined, presetName: string): Promise<FleetActionOutcome<string>> {
+/** Select an Agent Preset on `ctx.agentPresets`, rejecting unknown/non-default presets honestly. */
+export async function selectAgentPresetAction(
+  ctx: Context,
+  agent: Agent | undefined,
+  presetName: string,
+  locale: UiLocale = 'zh-CN',
+): Promise<FleetActionOutcome<string>> {
+  const isEn = locale === 'en-US'
   const clean = presetName.trim()
-  if (clean.length === 0) return { ok: false, error: '预设名称不能为空。' }
-  if (agent === undefined) return { ok: false, error: '当前无活动会话。' }
+  if (clean.length === 0) {
+    return { ok: false, error: isEn ? 'Preset name cannot be empty.' : '预设名称不能为空。' }
+  }
+  if (agent === undefined) {
+    return { ok: false, error: isEn ? 'No active session.' : '当前无活动会话。' }
+  }
   const presetsSvc = safeCtxGet<AgentPresetRegistry>(ctx, 'agentPresets')
   if (presetsSvc === undefined || typeof presetsSvc.list !== 'function') {
-    return { ok: true, value: 'default', toast: `当前使用宿主${localizeStatusEnum('default', 'zh-CN')}预设` }
+    if (clean.toLowerCase() === 'default') {
+      return {
+        ok: true,
+        value: 'default',
+        toast: isEn ? 'Using default host preset' : `当前使用宿主${localizeStatusEnum('default', 'zh-CN')}预设`,
+      }
+    }
+    return {
+      ok: false,
+      error: isEn
+        ? 'Agent presets are not enabled or none are registered in this profile.'
+        : '当前配置未启用或未注册任何 Agent 预设。',
+    }
   }
   const declared = await presetsSvc.list().catch(() => [])
-  if (declared.length === 0) return { ok: true, value: 'default', toast: '当前未定义额外 Agent 预设，已保持宿主默认配置' }
-  if (typeof presetsSvc.select !== 'function') return { ok: false, error: '当前 Agent 预设注册表不支持动态切换。' }
+  if (declared.length === 0) {
+    if (clean.toLowerCase() === 'default') {
+      return {
+        ok: true,
+        value: 'default',
+        toast: isEn ? 'Using default host preset' : '当前未定义额外 Agent 预设，已保持宿主默认配置',
+      }
+    }
+    return {
+      ok: false,
+      error: isEn
+        ? 'Agent presets are not enabled or none are registered in this profile.'
+        : '当前配置未启用或未注册任何 Agent 预设。',
+    }
+  }
+  const matched = declared.find(p => p.id === clean)
+  if (matched === undefined) {
+    const availableIds = declared.map(p => p.id).join(', ')
+    return {
+      ok: false,
+      error: isEn
+        ? `Unknown agent preset "${clean}" (available: ${availableIds}).`
+        : `未知的 Agent 预设 "${clean}"（可选：${availableIds}）。`,
+    }
+  }
+  if (matched.broken !== undefined) {
+    return {
+      ok: false,
+      error: isEn
+        ? `Agent preset "${clean}" is broken: ${matched.broken}`
+        : `Agent 预设 "${clean}" 不可用：${matched.broken}`,
+    }
+  }
+  if (typeof presetsSvc.select !== 'function') {
+    return {
+      ok: false,
+      error: isEn ? 'Agent preset registry does not support dynamic switching.' : '当前 Agent 预设注册表不支持动态切换。',
+    }
+  }
   try {
     const selected = await presetsSvc.select(agent, clean)
-    return { ok: true, value: selected, toast: `已切换 Agent 预设为 ${localizeStatusEnum(selected, 'zh-CN')}` }
+    return {
+      ok: true,
+      value: selected,
+      toast: isEn
+        ? `Switched agent preset to ${selected}`
+        : `已切换 Agent 预设为 ${localizeStatusEnum(selected, 'zh-CN')}`,
+    }
   } catch (error) {
-    return { ok: false, error: `切换 Agent 预设失败：${errorMessageText(error)}` }
+    return {
+      ok: false,
+      error: isEn
+        ? `Failed to switch agent preset: ${errorMessageText(error)}`
+        : `切换 Agent 预设失败：${errorMessageText(error)}`,
+    }
   }
 }

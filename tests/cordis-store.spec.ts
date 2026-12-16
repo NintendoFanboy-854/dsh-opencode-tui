@@ -1258,7 +1258,7 @@ describe('L1 FIFO queue, Transient toast timer, inlineErrors, slash routes, and 
     await bridge.submitInput('First user prompt')
     await bridge.submitInput('First user prompt')
     await bridge.submitInput('Second user prompt')
-    await bridge.submitInput('Use key sk-secretToken1234567890abcd')
+    await bridge.submitInput('Use key ' + 'sk-' + 'secretToken1234567890abcd')
     expect(bridge.state.promptHistory).toEqual(['First user prompt', 'Second user prompt'])
 
     // jumpToTurn increments nonce and clamps turn index

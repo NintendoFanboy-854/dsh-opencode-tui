@@ -823,36 +823,26 @@ export function L1InlineActionDrawer(props: {
   }
 
   const handleDrawerKeyPress = (evt: KeyEvent): void => {
+    if ((evt as { readonly eventType?: string }).eventType === 'release') return
     if (isModalLocked()) return
     const current = head()
     if (!current) return
+    const plainNav = !evt.ctrl && !evt.meta && !evt.option && !evt.shift
 
     if (current.kind === 'approval') {
       const choices = approvalChoices()
       const last = choices.length - 1
-      if (isCtrlKey(evt, 'u') || evt.name === 'pageup') {
-        const step = Math.max(1, Math.ceil(approvalScrollHeight() / 2))
-        approvalScrollRef?.scrollBy(-step)
-        stopKey(evt)
-        return
-      }
-      if (isCtrlKey(evt, 'd') || evt.name === 'pagedown') {
-        const step = Math.max(1, Math.ceil(approvalScrollHeight() / 2))
-        approvalScrollRef?.scrollBy(step)
-        stopKey(evt)
-        return
-      }
-      if (evt.name === 'up' || (!evt.ctrl && !evt.meta && evt.name === 'k')) {
+      if ((plainNav && evt.name === 'up') || (!evt.ctrl && !evt.meta && !evt.option && evt.name === 'k')) {
         setApprovalCursor((i) => Math.max(0, i - 1))
         stopKey(evt)
-      } else if (evt.name === 'down' || (!evt.ctrl && !evt.meta && evt.name === 'j')) {
+      } else if ((plainNav && evt.name === 'down') || (!evt.ctrl && !evt.meta && !evt.option && evt.name === 'j')) {
         setApprovalCursor((i) => Math.min(last, i + 1))
         stopKey(evt)
-      } else if (evt.name === 'home') {
+      } else if (plainNav && evt.name === 'home') {
         setApprovalCursor(0)
         approvalScrollRef?.scrollTo(0)
         stopKey(evt)
-      } else if (evt.name === 'end') {
+      } else if (plainNav && evt.name === 'end') {
         setApprovalCursor(last)
         stopKey(evt)
       } else if (isPlainEnter(evt)) {
@@ -873,22 +863,10 @@ export function L1InlineActionDrawer(props: {
       const lastRow = hasCustomQuestionInput() ? opts.length : Math.max(0, opts.length - 1)
       const q = currentQuestion()
       if (evt.name === 'escape') { cancelQuestion(current.item); stopKey(evt); return }
-      if (evt.name === 'up') { setQuestionRow((r) => Math.max(0, r - 1)); stopKey(evt); return }
-      if (evt.name === 'down') { setQuestionRow((r) => Math.min(lastRow, r + 1)); stopKey(evt); return }
-      if (evt.name === 'pageup' || isCtrlKey(evt, 'u')) {
-        const step = Math.max(1, Math.ceil(questionScrollHeight() / 2))
-        setQuestionRow((r) => Math.max(0, r - step))
-        stopKey(evt)
-        return
-      }
-      if (evt.name === 'pagedown' || isCtrlKey(evt, 'd')) {
-        const step = Math.max(1, Math.ceil(questionScrollHeight() / 2))
-        setQuestionRow((r) => Math.min(lastRow, r + step))
-        stopKey(evt)
-        return
-      }
-      if (!isCustomQuestionInputFocused() && evt.name === 'home') { setQuestionRow(0); stopKey(evt); return }
-      if (!isCustomQuestionInputFocused() && evt.name === 'end') { setQuestionRow(lastRow); stopKey(evt); return }
+      if (plainNav && evt.name === 'up') { setQuestionRow((r) => Math.max(0, r - 1)); stopKey(evt); return }
+      if (plainNav && evt.name === 'down') { setQuestionRow((r) => Math.min(lastRow, r + 1)); stopKey(evt); return }
+      if (plainNav && !isCustomQuestionInputFocused() && evt.name === 'home') { setQuestionRow(0); stopKey(evt); return }
+      if (plainNav && !isCustomQuestionInputFocused() && evt.name === 'end') { setQuestionRow(lastRow); stopKey(evt); return }
       if (evt.name === 'tab' && current.item.items.length > 1) {
         const count = current.item.items.length
         setQuestionIdx((i) => (i + (evt.shift ? -1 : 1) + count) % count)
@@ -948,37 +926,38 @@ export function L1InlineActionDrawer(props: {
         stopKey(evt)
         return
       }
-      if (isCtrlKey(evt, 'u')) {
+      const planScrollable = maxScroll > 0
+      if (planScrollable && isCtrlKey(evt, 'u')) {
         applyPlanScroll(planScrollOffset() - halfPageStep)
         stopKey(evt)
         return
       }
-      if (isCtrlKey(evt, 'd')) {
+      if (planScrollable && isCtrlKey(evt, 'd')) {
         applyPlanScroll(planScrollOffset() + halfPageStep)
         stopKey(evt)
         return
       }
-      if (evt.name === 'pageup') {
+      if (planScrollable && !evt.ctrl && evt.name === 'pageup') {
         applyPlanScroll(planScrollOffset() - fullPageStep)
         stopKey(evt)
         return
       }
-      if (evt.name === 'pagedown') {
+      if (planScrollable && !evt.ctrl && evt.name === 'pagedown') {
         applyPlanScroll(planScrollOffset() + fullPageStep)
         stopKey(evt)
         return
       }
-      if (planCursor() !== 2 && evt.name === 'home') {
+      if (planScrollable && plainNav && planCursor() !== 2 && evt.name === 'home') {
         applyPlanScroll(0)
         stopKey(evt)
         return
       }
-      if (planCursor() !== 2 && evt.name === 'end') {
+      if (planScrollable && plainNav && planCursor() !== 2 && evt.name === 'end') {
         applyPlanScroll(maxScroll)
         stopKey(evt)
         return
       }
-      if (evt.name === 'up') {
+      if (plainNav && evt.name === 'up') {
         setPlanCursor((r) => Math.max(0, r - 1))
         if (!planChoicesPinned()) {
           keepRowVisibleInScrollBox(planScrollRef, formattedPlanLines().length + Math.max(0, planCursor() - 1), planScrollBoxHeight())
@@ -986,7 +965,7 @@ export function L1InlineActionDrawer(props: {
         stopKey(evt)
         return
       }
-      if (evt.name === 'down') {
+      if (plainNav && evt.name === 'down') {
         setPlanCursor((r) => Math.min(2, r + 1))
         if (!planChoicesPinned()) {
           keepRowVisibleInScrollBox(planScrollRef, formattedPlanLines().length + Math.min(2, planCursor() + 1), planScrollBoxHeight())
