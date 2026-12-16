@@ -1,0 +1,142 @@
+# Profile bundle patch for @local/dsh-opencode-tui over @deepseek-ai/dsh-base.
+# Installed via `dsh plugin --profile tui add <path>` and booted via `dsh tui` (`dsh --profile tui`).
+
+- id: system-prompt
+  config:
+    personaPrefix: >-
+      You are an interactive coding agent running inside a terminal user interface powered by the {{model}} model.
+
+- id: tool-plugin-manager
+  disabled: !!js "!ctx.get('profileContext')"
+
+- id: typert-gateway
+  disabled: true
+
+- id: agent-preset-registry
+  disabled: true
+
+- id: typert-loader
+  config:
+    packages: ['@deepseek-ai/dsh-file-reference']
+
+- id: session-query-sqlite
+  config:
+    path: !!js dshHomePath('cache', 'session-query.sqlite')
+    openAt: first-search
+
+- insert:
+    - id: webserver
+      name: '@deepseek-ai/dsh-host-webserver'
+      config:
+        host: 127.0.0.1
+        port: !!js "(() => { const cmdSvc = ctx.get('cmdlineArgs'); const args = typeof cmdSvc?.get === 'function' ? cmdSvc.get() : (cmdSvc?.args ?? []); const idx = args.findIndex(a => a === '--port' || a.startsWith('--port=')); if (idx >= 0) { const raw = args[idx].includes('=') ? args[idx].slice(args[idx].indexOf('=') + 1) : args[idx + 1]; if (raw !== undefined && String(raw).trim() !== '') { const n = Number(raw); if (Number.isInteger(n) && n >= 0 && n <= 65535) return n; } } const envRaw = (process.env.DSH_TUI_PORT ?? '').trim(); const envN = envRaw === '' ? 0 : Number(envRaw); return Number.isInteger(envN) && envN >= 0 && envN <= 65535 ? envN : 0; })()"
+
+    - id: connection
+      name: '@deepseek-ai/dsh-client-connection'
+
+    - id: workspace
+      name: '@deepseek-ai/dsh-workspace'
+
+    - id: plugin-market
+      name: '@deepseek-ai/dsh-plugin-market'
+      disabled: !!js "!ctx.get('profileContext')"
+
+    - id: plugin-market-tools
+      name: '@deepseek-ai/dsh-plugin-market/tools'
+      disabled: !!js "!ctx.get('profileContext')"
+
+    - id: session-log-download
+      name: '@deepseek-ai/dsh-session-log-export'
+
+    - id: deepseek-chat-import
+      name: '@deepseek-ai/dsh-deepseek-chat-import'
+      config:
+        stagingDirectory: !!js dshHomePath('cache', 'deepseek-chat-import')
+
+    - id: ui-connector-account
+      name: '@deepseek-ai/dsh-client-ui-connector-account'
+
+    - id: settings-controller
+      name: '@deepseek-ai/dsh-api-settings-controller'
+
+    - id: mcp-manager
+      name: '@deepseek-ai/dsh-mcp-manager'
+      inject: [credentials]
+
+    - id: mcp-account
+      name: '@deepseek-ai/dsh-mcp-account'
+
+    - id: cordis-host-runner
+      name: '@deepseek-ai/dsh-cordis-host-runner'
+
+    - id: tool-cordis
+      name: '@deepseek-ai/dsh-tool-cordis'
+
+    - id: tool-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+      config:
+        mode: legacy
+
+    - id: file-reference-local
+      name: '@deepseek-ai/dsh-file-reference-local'
+
+    - id: deliverable-file-references
+      name: '@deepseek-ai/dsh-deliverable-file-references'
+
+    - id: present
+      name: '@deepseek-ai/dsh-tool-present'
+
+    - id: time-context
+      name: '@deepseek-ai/dsh-time-context'
+
+    - id: session-stats
+      name: '@deepseek-ai/dsh-session-stats'
+
+    - id: session-turn-outline
+      name: '@deepseek-ai/dsh-session-turn-outline'
+
+    - id: workspace-changes
+      name: '@deepseek-ai/dsh-workspace-changes'
+
+    - id: schedule
+      name: '@deepseek-ai/dsh-schedule'
+
+    - id: tool-schedule
+      name: '@deepseek-ai/dsh-tool-schedule'
+
+    - id: message-feedback
+      name: '@deepseek-ai/dsh-message-feedback'
+      config:
+        maxNoteBytes: 8192
+
+    - id: office-kit
+      name: '@deepseek-ai/dsh-office-kit'
+      config:
+        outputDirectory: !!js dshHomePath('office-kit', 'outputs')
+
+    - id: tool-document
+      name: '@deepseek-ai/dsh-tool-document'
+
+    - id: skill-office
+      name: '@deepseek-ai/dsh-skill-office'
+      config:
+        pythonEnvironment: 'user'
+
+    - id: terminal
+      name: '@deepseek-ai/dsh-terminal'
+
+    - id: terminal-bash
+      name: '@deepseek-ai/dsh-terminal-bash'
+      config:
+        shellDialect: !!js "process.platform === 'win32' ? 'pwsh' : 'bash'"
+
+    - id: dsh-opencode-tui
+      name: '@local/dsh-opencode-tui'
+      config:
+        themeName: opencode
+        theme: dark
+        locale: zh-CN
+        sidebarMinColumns: 120
+        defaultSubmitMode: followup
+        maxTranscriptItems: 500
+        leaderTimeoutMs: 1500

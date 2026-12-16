@@ -1,0 +1,3423 @@
+/**
+ * Layer 2 (`bridge`): Runtime Fleet inspector, action dispatcher, model/session/file
+ * discovery helpers, session lifecycle (search/rename/fork/archive/pin),
+ * subagent/team/market/action-card controls, deep-link modal routing, stage-2 slash
+ * argument completion, localized status enums, and Context Meter (`0` fake `$` cost).
+ */
+
+import { Buffer } from 'node:buffer'
+import { randomUUID } from 'node:crypto'
+import { readdir, readFile, stat } from 'node:fs/promises'
+import path from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Entry, Loader } from '@deepseek-ai/cordis-plugin-loader'
+import { installModelSelection, type Agent, type AgentHandle, type AgentOptions, type ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { AgentDefaultModelConfig } from '@deepseek-ai/dsh-agent-default-model'
+import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
+import type { TeamService } from '@deepseek-ai/dsh-agent-team'
+import type { ModelController } from '@deepseek-ai/dsh-api-settings-controller'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
+import type { CommandDescriptor } from '@deepseek-ai/dsh-commands'
+import { resolveCommand } from '@deepseek-ai/dsh-commands/builtin'
+import type { ConfigEditor } from '@deepseek-ai/dsh-config-editor'
+import type DeepseekChatImportService from '@deepseek-ai/dsh-deepseek-chat-import'
+import { activeAtToken, formatFileMention, type FileReferenceCandidate, type FileReferenceService } from '@deepseek-ai/dsh-file-reference'
+import type { GoalService } from '@deepseek-ai/dsh-goal'
+import { JobId, type JobRegistry } from '@deepseek-ai/dsh-jobs'
+import type { LlmRuntime, MessageId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type McpServerManager from '@deepseek-ai/dsh-mcp-manager'
+import type { McpManagedServerStatus, McpManagedServerView } from '@deepseek-ai/dsh-mcp-manager'
+import type { MessageFeedbackRating, MessageFeedbackService } from '@deepseek-ai/dsh-message-feedback'
+import { PROTECTED_PLUGINS } from '@deepseek-ai/dsh-official-bundles'
+import type { PermissionPresetService } from '@deepseek-ai/dsh-permission-presets'
+import type { PlanModeController } from '@deepseek-ai/dsh-plan-mode'
+import type PluginManager from '@deepseek-ai/dsh-plugin-manager'
+import type { BundleInfo } from '@deepseek-ai/dsh-plugin-manager'
+import type PluginMarket from '@deepseek-ai/dsh-plugin-market'
+import { formatScheduleLocalTime, ScheduleId, type ScheduleService } from '@deepseek-ai/dsh-schedule'
+import { SessionId, SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import type { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
+import type { SettingsForms, SettingsPathOp } from '@deepseek-ai/dsh-settings'
+import type SkillRegistry from '@deepseek-ai/dsh-skill'
+import type { SubagentPromptRequestId, SubagentRuntime } from '@deepseek-ai/dsh-subagent'
+import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
+import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace'
+import type { WorkspaceChanges } from '@deepseek-ai/dsh-workspace-changes'
+import type {
+  ActionCardRow, ActiveDialogKind, ActiveModalName, BackgroundJobRow, CollaborationMode, ContextMeterView,
+  FileMentionSuggestion, FleetSnapshot, GoalSummaryView, McpServerRow, ModalRouteTarget, ModelBadgeView,
+  ModelCatalogFailureView, ModelOption, ModelProviderGroup, ModelSearchableEntry,
+  PermissionPresetCatalogOption, PluginBundleRow, PluginMarketRow, PresentedDeliverableItem,
+  PromptDeliveryMode, ScheduleTaskRow, SessionSummaryItem, SkillCatalogRow, SlashArgCompletionItem,
+  SlashCommandDescriptor, SubagentMemberRow, TeamTaskRow, ThemeName, TodoRowView, TuiStoreState,
+  TurnOutlineRow, UiLocale, WorkflowRunRow, WorkspaceChangedFileRow, WorkspaceFileDiffView,
+} from '../types.ts'
+import { errorMessageText, isPlainRecord, safeCtxGet, safeTry, setNestedConfigValue, thawForStore } from './adaptive-schema.ts'
+
+/** Outcome returned by mutating Fleet actions so callers map failures to persistent `InlineError`. */
+export type FleetActionOutcome<T = void> =
+  | { readonly ok: true; readonly value: T; readonly toast?: string }
+  | { readonly ok: false; readonly error: string }
+
+type ForkableSessionData = Parameters<Context['agents']['createFromData']>[0]
+
+export interface ForkedSessionOutcome {
+  readonly sessionId: string
+  readonly handle?: AgentHandle
+}
+
+export interface CollectedModelCatalogResult {
+  readonly models: ModelOption[]
+  readonly failures: ModelCatalogFailureView[]
+  readonly currentModelRoutable: boolean
+  readonly modelBadge: ModelBadgeView | null
+}
+
+/** Providers where reasoning effort `'off'` is hidden unless `'off'` is the model's explicit `defaultEffort`. */
+export const OFF_HIDDEN_PROVIDERS: ReadonlySet<string> = new Set(['deepseek-account', 'deepseek-official'])
+
+const MAX_FALLBACK_FILE_SUGGESTIONS = 30
+const IGNORED_FALLBACK_DIRS = new Set(['.git', 'node_modules'])
+const DELIVERABLE_IMAGE_RE = /\.(?:png|jpe?g|webp|gif)$/i
+
+const KNOWN_PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  'deepseek-account': 'DeepSeek Account', 'deepseek-official': 'DeepSeek API', deepseek: 'DeepSeek',
+  openai: 'OpenAI', anthropic: 'Anthropic', gemini: 'Google Gemini', google: 'Google', openrouter: 'OpenRouter',
+  xai: 'xAI', groq: 'Groq', together: 'Together AI', fireworks: 'Fireworks AI', ollama: 'Ollama',
+  bedrock: 'Amazon Bedrock', azure: 'Azure OpenAI', vertex: 'Google Vertex AI',
+}
+
+const ZH_BUILTIN_COMMAND_ALIASES: Readonly<Record<string, string>> = {
+  '权限': 'permission',
+  '计划': 'plan',
+  '目标': 'goal',
+  '压缩': 'compact',
+  '反馈': 'feedback',
+  '导出': 'export',
+}
+
+const STANDARD_CREDENTIAL_REF_COMPLETIONS: ReadonlyArray<{ readonly ref: string; readonly label: string }> = [
+  { ref: 'DEEPSEEK_API_KEY', label: 'DeepSeek 官方 API Key' },
+  { ref: 'OPENAI_API_KEY', label: 'OpenAI API Key' },
+  { ref: 'ANTHROPIC_API_KEY', label: 'Anthropic Claude API Key' },
+  { ref: 'GEMINI_API_KEY', label: 'Google Gemini API Key' },
+  { ref: 'OPENROUTER_API_KEY', label: 'OpenRouter 聚合路由 API Key' },
+]
+
+const THEME_COMPLETION_ITEMS: ReadonlyArray<{ readonly id: ThemeName; readonly zhDesc: string; readonly enDesc: string }> = [
+  { id: 'opencode', zhDesc: 'OpenCode 默认中性配色', enDesc: 'OpenCode default neutral palette' },
+  { id: 'tokyonight', zhDesc: 'Tokyo Night 蓝紫夜景配色', enDesc: 'Tokyo Night indigo dark/light palette' },
+  { id: 'catppuccin', zhDesc: 'Catppuccin 柔和暖调配色', enDesc: 'Catppuccin pastel dark/light palette' },
+  { id: 'dracula', zhDesc: 'Dracula 高对比暗紫配色', enDesc: 'Dracula high-contrast purple palette' },
+  { id: 'gruvbox', zhDesc: 'Gruvbox 暖棕复古配色', enDesc: 'Gruvbox warm retro palette' },
+  { id: 'nord', zhDesc: 'Nord 极地冷蓝配色', enDesc: 'Nord arctic blue palette' },
+]
+
+const ZH_CN_STATUS_ENUM_MAP: Readonly<Record<string, string>> = {
+  connected: '已连接', connecting: '连接中', reconnecting: '重连中', disconnected: '已断开',
+  disabled: '已禁用', authorizing: '授权中', checking: '检测中', unavailable: '不可用',
+  'waiting-authorization': '等待授权', 'waiting-credentials': '等待凭证', closed: '已关闭',
+  idle: '空闲', running: '运行中', 'streaming-args': '生成参数中', in_progress: '进行中', 'in-progress': '进行中',
+  pending: '待处理', completed: '已完成', complete: '已完成', done: '已完成', succeeded: '已成功',
+  active: '活动中', paused: '已暂停', blocked: '已受阻', ended: '已结束', cancelled: '已取消', canceled: '已取消',
+  failed: '失败', error: '错误', killed: '已终止', stopping: '停止中', deleted: '已删除',
+  armed: '已启用', disarmed: '未启用', allow: '允许', always: '始终允许', 'allow-always': '始终允许',
+  'allow-once': '仅允许一次', ask: '询问', deny: '拒绝', never: '免审批',
+  high: '高', medium: '中', low: '低', minimal: '极低', xhigh: '极高', max: '最高', none: '无', off: '关闭',
+  seq: '序号', atseq: '事件序号', 'read-only': '只读', readonly: '只读',
+  'workspace-write': '工作区读写', 'danger-full-access': '完全访问', auto: '自动评审', custom: '自定义', default: '默认',
+  followup: '跟进', steer: '引导', plan: '规划', context: '上下文',
+  'signed-out': '未登录', 'credential-stored': '已登录', initializing: '初始化中',
+  'waiting-browser': '等待浏览器授权', exchanging: '交换凭证中', committing: '保存凭证中',
+  expired: '已过期', opening: '正在打开', opened: '已打开',
+  'no-response': '无响应', network: '网络错误', protocol: '协议错误', storage: '存储错误',
+  installation: '已安装', profile: '当前配置', missing: '缺失',
+  projected: '预估', measured: '实测', usage: '用量',
+  live: '活动', archived: '已归档', pinned: '已置顶', subagent: '子代理',
+  accept: '接受', dismiss: '忽略', enable: '启用', create: '创建',
+}
+
+/** Localize machine status, phase, permission, effort, and sequence enums into `zh-CN` when active. */
+export function localizeStatusEnum(value: string, locale: string = 'zh-CN'): string {
+  if (typeof value !== 'string' || value.length === 0) return value
+  const isZh = locale.trim().length === 0 || locale.toLowerCase().startsWith('zh')
+  if (!isZh) return value
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return value
+  const direct = ZH_CN_STATUS_ENUM_MAP[trimmed.toLowerCase()]
+  if (direct !== undefined) return direct
+  const seqMatch = /^seq(?:\s+|([:#=])\s*)(\d+)$/i.exec(trimmed)
+  if (seqMatch !== null) {
+    const sep = seqMatch[1]
+    const digits = seqMatch[2] ?? ''
+    return sep !== undefined ? `序号${sep}${digits}` : `序号 ${digits}`
+  }
+  return value
+}
+
+/** Normalize a slash command token (including Chinese built-in aliases) to its canonical registered name. */
+export function normalizeSlashCommandName(
+  rawToken: string,
+  ctx?: Context,
+  agent?: Agent,
+): string {
+  const clean = rawToken.trim().replace(/^\//u, '').toLowerCase()
+  if (clean.length === 0) return clean
+  if (ctx !== undefined && agent !== undefined && typeof ctx.commands?.list === 'function') {
+    const descriptors = safeTry(() => [...ctx.commands.list(agent)], [])
+    if (descriptors.length > 0) {
+      const resolved = safeTry(() => resolveCommand(clean, descriptors), undefined)
+      if (resolved !== undefined) return resolved.name.toLowerCase()
+    }
+  }
+  return ZH_BUILTIN_COMMAND_ALIASES[clean] ?? clean
+}
+
+const VALID_MODAL_SURFACES: ReadonlySet<ActiveDialogKind> = new Set<ActiveDialogKind>([
+  'none', 'approval', 'question', 'settings', 'palette', 'sessions', 'models',
+  'themes', 'account', 'mcp', 'plugins', 'skills', 'tasks', 'changes', 'status',
+  'image-preview', 'help',
+])
+
+/** Canonical deep-link modal routing table for slash commands (fixing all 7 multi-view subview links). */
+export const SLASH_COMMAND_MODAL_ROUTES: Readonly<Record<string, ModalRouteTarget>> = {
+  schedule: { surface: 'tasks', subview: 'schedules' },
+  schedules: { surface: 'tasks', subview: 'schedules' },
+  team: { surface: 'tasks', subview: 'team' },
+  apikey: { surface: 'account', subview: 'apikey' },
+  market: { surface: 'plugins', subview: 'market' },
+  timeline: { surface: 'sessions', subview: 'timeline' },
+  import: { surface: 'sessions', subview: 'import' },
+  preset: { surface: 'models', subview: 'presets' },
+  presets: { surface: 'models', subview: 'presets' },
+  login: { surface: 'account', subview: 'login' },
+  account: { surface: 'account', subview: 'status' },
+  model: { surface: 'models', subview: 'picker' },
+  models: { surface: 'models', subview: 'picker' },
+  theme: { surface: 'themes' },
+  themes: { surface: 'themes' },
+  mcp: { surface: 'mcp' },
+  plugins: { surface: 'plugins', subview: 'installed' },
+  settings: { surface: 'plugins', subview: 'settings' },
+  skills: { surface: 'skills' },
+  tasks: { surface: 'tasks', subview: 'tasks' },
+  jobs: { surface: 'tasks', subview: 'jobs' },
+  ptc: { surface: 'tasks', subview: 'ptc' },
+  changes: { surface: 'changes' },
+  images: { surface: 'image-preview' },
+  sessions: { surface: 'sessions', subview: 'list' },
+  outline: { surface: 'sessions', subview: 'outline' },
+  context: { surface: 'status', subview: 'context' },
+  stats: { surface: 'status', subview: 'stats' },
+  status: { surface: 'status', subview: 'overview' },
+  help: { surface: 'help' },
+}
+
+const HYBRID_ACTION_WITH_ARGS_COMMANDS = new Set(['model', 'theme', 'preset', 'import', 'team'])
+
+/** Resolve a slash command name or full `/command [args]` line to its `ModalRouteTarget` deep-link. */
+export function resolveSlashModalRoute(
+  rawCommandOrLine: string,
+  options?: { readonly onlyWhenModalInvocation?: boolean },
+): ModalRouteTarget | undefined {
+  const trimmed = rawCommandOrLine.trim()
+  if (trimmed.length === 0) return undefined
+  const withoutSlash = trimmed.startsWith('/') ? trimmed.slice(1).trim() : trimmed
+  if (withoutSlash.length === 0) return undefined
+  const spaceIdx = withoutSlash.search(/\s/u)
+  const rawName = (spaceIdx >= 0 ? withoutSlash.slice(0, spaceIdx) : withoutSlash).toLowerCase()
+  const cmdName = normalizeSlashCommandName(rawName)
+  const argTail = spaceIdx >= 0 ? withoutSlash.slice(spaceIdx + 1).trim() : ''
+  const baseRoute = SLASH_COMMAND_MODAL_ROUTES[cmdName]
+  if (baseRoute === undefined) return undefined
+
+  if (options?.onlyWhenModalInvocation === true && argTail.length > 0) {
+    if (HYBRID_ACTION_WITH_ARGS_COMMANDS.has(cmdName)) return undefined
+    if (cmdName === 'apikey' && /\s/u.test(argTail)) return undefined
+  }
+
+  if (argTail.length > 0 && (cmdName === 'apikey' || cmdName === 'market' || cmdName === 'schedule' || cmdName === 'plugins')) {
+    const firstToken = cmdName === 'apikey' ? argTail.split(/\s+/u)[0] : argTail
+    if (firstToken !== undefined && firstToken.length > 0) {
+      return { ...baseRoute, itemId: firstToken }
+    }
+  }
+  return { ...baseRoute }
+}
+
+/** Parse a `ModalRouteTarget` object, `"surface:subview[:itemId]"` shorthand, or `"/command"` string. */
+export function parseModalRouteTarget(target: string | ModalRouteTarget): ModalRouteTarget | undefined {
+  if (typeof target !== 'string') {
+    if (!VALID_MODAL_SURFACES.has(target.surface)) return undefined
+    return {
+      surface: target.surface,
+      ...(typeof target.subview === 'string' && target.subview.trim().length > 0 ? { subview: target.subview.trim() } : {}),
+      ...(typeof target.itemId === 'string' && target.itemId.trim().length > 0 ? { itemId: target.itemId.trim() } : {}),
+    }
+  }
+  const trimmed = target.trim()
+  if (trimmed.length === 0) return undefined
+  if (trimmed.includes(':') && !trimmed.startsWith('/')) {
+    const [rawSurface = '', rawSubview = '', ...restItem] = trimmed.split(':')
+    const surface = rawSurface.trim() as ActiveModalName
+    if (!VALID_MODAL_SURFACES.has(surface)) return undefined
+    const subview = rawSubview.trim()
+    const itemId = restItem.join(':').trim()
+    return {
+      surface,
+      ...(subview.length > 0 ? { subview } : {}),
+      ...(itemId.length > 0 ? { itemId } : {}),
+    }
+  }
+  const fromSlash = resolveSlashModalRoute(trimmed)
+  if (fromSlash !== undefined) return fromSlash
+  if (VALID_MODAL_SURFACES.has(trimmed as ActiveDialogKind)) {
+    return { surface: trimmed as ActiveModalName }
+  }
+  return undefined
+}
+
+function providerOrderRank(providerId: string): number {
+  if (providerId === 'deepseek-account') return 0
+  if (providerId === 'deepseek-official') return 1
+  return 2
+}
+
+/**
+ * Put `deepseek-account` (rank `0`) and `deepseek-official` (rank `1`) first,
+ * preserving relative catalog order for every other provider (rank `2`).
+ */
+export function orderModelProviders<T extends { readonly id?: string; readonly providerId?: string }>(
+  groups: readonly T[],
+): T[] {
+  return [...groups].sort((left, right) => {
+    const leftId = left.id ?? left.providerId ?? ''
+    const rightId = right.id ?? right.providerId ?? ''
+    return providerOrderRank(leftId) - providerOrderRank(rightId)
+  })
+}
+
+function extractRawProviderLabel(prov: unknown): string | undefined {
+  if (!isPlainRecord(prov)) return undefined
+  if (typeof prov.label === 'string' && prov.label.trim().length > 0) return prov.label.trim()
+  if (typeof prov.name === 'string' && prov.name.trim().length > 0) return prov.name.trim()
+  return undefined
+}
+
+function resolveProviderLabel(providerId: string, rawName?: string, locale: UiLocale = 'zh-CN'): string {
+  if (providerId === 'deepseek-account') {
+    return locale === 'en-US' ? 'DeepSeek Account' : 'DeepSeek 账号'
+  }
+  const cleanRaw = typeof rawName === 'string' ? rawName.trim() : ''
+  if (providerId === 'deepseek-official') {
+    return cleanRaw.length > 0 && cleanRaw !== providerId
+      ? cleanRaw
+      : 'DeepSeek API'
+  }
+  if (cleanRaw.length > 0 && cleanRaw !== providerId) {
+    return cleanRaw
+  }
+  return KNOWN_PROVIDER_LABELS[providerId] ?? (cleanRaw || providerId)
+}
+
+function extractModelVariants(modelId: string, rawEntry?: unknown): string[] {
+  const variants: string[] = []
+  const pushUnique = (val: string): void => {
+    const clean = val.trim()
+    if (clean.length > 0 && !variants.some(v => v.toLowerCase() === clean.toLowerCase())) {
+      variants.push(clean)
+    }
+  }
+  const colonIdx = modelId.indexOf(':')
+  if (colonIdx >= 0 && colonIdx + 1 < modelId.length) {
+    for (const part of modelId.slice(colonIdx + 1).split(':')) pushUnique(part)
+  }
+  if (isPlainRecord(rawEntry)) {
+    if (Array.isArray(rawEntry.variants)) {
+      for (const item of rawEntry.variants) {
+        if (typeof item === 'string') pushUnique(item)
+        else if (isPlainRecord(item) && typeof item.id === 'string') pushUnique(item.id)
+        else if (isPlainRecord(item) && typeof item.name === 'string') pushUnique(item.name)
+      }
+    } else if (isPlainRecord(rawEntry.variants)) {
+      for (const key of Object.keys(rawEntry.variants)) pushUnique(key)
+    }
+  }
+  return variants
+}
+
+function buildModelDisplayName(modelId: string, rawName?: string): string {
+  const cleanModelId = modelId.trim()
+  const cleanRawName = typeof rawName === 'string' ? rawName.trim() : ''
+  if (cleanRawName.length === 0 || cleanRawName === cleanModelId) return cleanModelId
+  const colonIdx = cleanModelId.indexOf(':')
+  if (colonIdx >= 0 && colonIdx + 1 < cleanModelId.length) {
+    const colonTail = cleanModelId.slice(colonIdx)
+    const variantTokens = colonTail.slice(1).split(':').filter(Boolean)
+    const lowerName = cleanRawName.toLowerCase()
+    const missingVariant = variantTokens.some(tok => !lowerName.includes(tok.toLowerCase()))
+    if (missingVariant) return `${cleanRawName} (${colonTail})`
+  }
+  return cleanRawName
+}
+
+function splitWordSegments(text: string): string[] {
+  return text.split(/[\s/\-_:.()[\]]+/u).filter(Boolean)
+}
+
+function scoreSingleTokenOnEntry(
+  token: string,
+  fields: {
+    readonly id: string
+    readonly providerId: string
+    readonly providerLabel: string
+    readonly modelId: string
+    readonly displayName: string
+    readonly variants: readonly string[]
+    readonly efforts: readonly string[]
+    readonly modelSegments: readonly string[]
+    readonly displaySegments: readonly string[]
+    readonly providerSegments: readonly string[]
+  },
+): number {
+  const bareToken = token.startsWith(':') && token.length > 1 ? token.slice(1) : token
+  let best = 0
+
+  if (token.startsWith(':') && (fields.modelId.includes(token) || fields.displayName.includes(token))) {
+    best = Math.max(best, 55)
+  }
+  for (const variant of fields.variants) {
+    if (variant === bareToken) best = Math.max(best, 52)
+    else if (variant.startsWith(bareToken)) best = Math.max(best, 40)
+    else if (variant.includes(bareToken)) best = Math.max(best, 24)
+  }
+  if (fields.modelId === token || fields.displayName === token) best = Math.max(best, 60)
+  if (fields.providerId === token || fields.providerLabel === token) best = Math.max(best, 48)
+
+  if (fields.modelSegments.some(seg => seg === bareToken) || fields.displaySegments.some(seg => seg === bareToken)) {
+    best = Math.max(best, 46)
+  }
+  if (fields.providerSegments.some(seg => seg === bareToken)) {
+    best = Math.max(best, 42)
+  }
+  if (
+    fields.modelId.startsWith(token)
+    || fields.displayName.startsWith(token)
+    || fields.modelSegments.some(seg => seg.startsWith(bareToken))
+    || fields.displaySegments.some(seg => seg.startsWith(bareToken))
+  ) {
+    best = Math.max(best, 35)
+  }
+  if (
+    fields.providerId.startsWith(bareToken)
+    || fields.providerLabel.startsWith(bareToken)
+    || fields.providerSegments.some(seg => seg.startsWith(bareToken))
+  ) {
+    best = Math.max(best, 32)
+  }
+  if (fields.displayName.includes(token) || fields.modelId.includes(token) || fields.id.includes(token)) {
+    best = Math.max(best, 22)
+  }
+  if (fields.providerId.includes(bareToken) || fields.providerLabel.includes(bareToken)) {
+    best = Math.max(best, 18)
+  }
+  for (const effort of fields.efforts) {
+    if (effort === bareToken) best = Math.max(best, 25)
+    else if (effort.startsWith(bareToken)) best = Math.max(best, 18)
+  }
+  return best
+}
+
+/**
+ * Score a multi-token model search query across `providerId`, `providerLabel`, `modelId`,
+ * `displayName`, `variants`, and `effortLevels` regardless of token order (`0` = no match).
+ */
+export function scoreTokenizedModelMatch(entry: ModelSearchableEntry, query: string): number {
+  const normalizedQuery = query.trim().toLowerCase()
+  if (normalizedQuery.length === 0) return 1
+
+  const providerId = (entry.providerId ?? entry.provider ?? '').toLowerCase()
+  const providerLabel = (entry.providerLabel ?? KNOWN_PROVIDER_LABELS[providerId] ?? '').toLowerCase()
+  const modelId = (entry.modelId ?? entry.model ?? '').toLowerCase()
+  const displayName = (entry.displayName ?? entry.label ?? modelId).toLowerCase()
+  const id = (entry.id ?? (providerId.length > 0 && modelId.length > 0 ? `${providerId}/${modelId}` : modelId)).toLowerCase()
+  const rawVariants = entry.variants !== undefined && entry.variants.length > 0
+    ? entry.variants
+    : extractModelVariants(modelId)
+  const variants = rawVariants.map(v => v.toLowerCase())
+  const efforts = (entry.effortLevels ?? entry.reasoningEfforts ?? []).map(e => e.toLowerCase())
+
+  const fields = {
+    id,
+    providerId,
+    providerLabel,
+    modelId,
+    displayName,
+    variants,
+    efforts,
+    modelSegments: splitWordSegments(modelId),
+    displaySegments: splitWordSegments(displayName),
+    providerSegments: [...splitWordSegments(providerId), ...splitWordSegments(providerLabel)],
+  }
+
+  const rawTokens = normalizedQuery.split(/\s+/u).filter(Boolean)
+  let totalScore = 10
+  for (const token of rawTokens) {
+    const directScore = scoreSingleTokenOnEntry(token, fields)
+    if (directScore > 0) {
+      totalScore += directScore
+      continue
+    }
+    if (token.includes('/')) {
+      const subParts = token.split('/').filter(Boolean)
+      if (subParts.length > 1) {
+        let subSum = 0
+        let allMatched = true
+        for (const sub of subParts) {
+          const subScore = scoreSingleTokenOnEntry(sub, fields)
+          if (subScore <= 0) { allMatched = false; break }
+          subSum += subScore
+        }
+        if (allMatched) {
+          totalScore += Math.round(subSum / subParts.length)
+          continue
+        }
+      }
+    }
+    return 0
+  }
+
+  if (id === normalizedQuery || modelId === normalizedQuery || displayName === normalizedQuery) {
+    totalScore += 200
+  } else if (modelId.startsWith(normalizedQuery) || displayName.startsWith(normalizedQuery) || id.startsWith(normalizedQuery)) {
+    totalScore += 80
+  } else if (id.includes(normalizedQuery) || `${providerId} ${displayName}`.includes(normalizedQuery)) {
+    totalScore += 35
+  }
+  return totalScore
+}
+
+/** Filter and rank model entries by `scoreTokenizedModelMatch` (`query === ''` preserves input order). */
+export function filterAndRankModels<T extends ModelSearchableEntry>(entries: readonly T[], query: string): T[] {
+  const clean = query.trim()
+  if (clean.length === 0) return [...entries]
+  const scored: Array<{ readonly entry: T; readonly score: number; readonly index: number }> = []
+  for (const [index, entry] of entries.entries()) {
+    const score = scoreTokenizedModelMatch(entry, clean)
+    if (score > 0) scored.push({ entry, score, index })
+  }
+  scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index))
+  return scored.map(item => item.entry)
+}
+
+function canonicalEntryId(entry: ModelSearchableEntry): string {
+  if (typeof entry.id === 'string' && entry.id.length > 0) return entry.id
+  const prov = entry.providerId ?? entry.provider ?? ''
+  const mod = entry.modelId ?? entry.model ?? ''
+  return prov.length > 0 && mod.length > 0 ? `${prov}/${mod}` : mod
+}
+
+/** Group structured model entries by `providerId`, ordering providers via `orderModelProviders` after any `'recent'` bucket. */
+export function groupModelsByProvider<T extends ModelSearchableEntry = ModelOption>(
+  entries: readonly T[],
+  recentIds?: readonly string[],
+  locale: UiLocale = 'zh-CN',
+): ModelProviderGroup<T>[] {
+  const recentGroups: ModelProviderGroup<T>[] = []
+
+  if (Array.isArray(recentIds) && recentIds.length > 0) {
+    const recentItems: T[] = []
+    const seenRecent = new Set<string>()
+    for (const rawRecentId of recentIds) {
+      const target = rawRecentId.trim()
+      if (target.length === 0) continue
+      const lowerTarget = target.toLowerCase()
+      const matched = entries.find((item) => {
+        const fullId = canonicalEntryId(item).toLowerCase()
+        const modId = (item.modelId ?? item.model ?? '').toLowerCase()
+        return fullId === lowerTarget || modId === lowerTarget
+      })
+      if (matched !== undefined) {
+        const key = canonicalEntryId(matched)
+        if (!seenRecent.has(key)) {
+          seenRecent.add(key)
+          recentItems.push(matched)
+        }
+      }
+    }
+    if (recentItems.length > 0) {
+      recentGroups.push({
+        providerId: 'recent',
+        providerLabel: locale === 'en-US' ? 'Recent' : '最近使用',
+        models: recentItems,
+        items: recentItems,
+        isRecent: true,
+        routable: true,
+      })
+    }
+  }
+
+  const buckets = new Map<string, { rawLabel?: string; list: T[] }>()
+  for (const entry of entries) {
+    const providerId = (entry.providerId ?? entry.provider ?? 'default').trim() || 'default'
+    let bucket = buckets.get(providerId)
+    if (bucket === undefined) {
+      bucket = {
+        ...(entry.providerLabel !== undefined && entry.providerLabel.trim().length > 0
+          ? { rawLabel: entry.providerLabel.trim() }
+          : {}),
+        list: [],
+      }
+      buckets.set(providerId, bucket)
+    } else if (
+      bucket.rawLabel === undefined
+      && entry.providerLabel !== undefined
+      && entry.providerLabel.trim().length > 0
+    ) {
+      bucket.rawLabel = entry.providerLabel.trim()
+    }
+    bucket.list.push(entry)
+  }
+
+  const providerGroups: ModelProviderGroup<T>[] = []
+  for (const [providerId, bucket] of buckets) {
+    const routable = bucket.list.every(
+      it => !('routable' in it) || (it as { readonly routable?: boolean }).routable !== false,
+    ) || bucket.list.some(it => (it as { readonly routable?: boolean }).routable === true)
+    providerGroups.push({
+      providerId,
+      providerLabel: resolveProviderLabel(providerId, bucket.rawLabel, locale),
+      models: bucket.list,
+      items: bucket.list,
+      routable,
+    })
+  }
+  return [...recentGroups, ...orderModelProviders(providerGroups)]
+}
+
+const CORE_PROTECTED_REASONS: Readonly<Record<string, string>> = {
+  '@local/dsh-opencode-tui': '当前正在运行的 TUI 终端界面核心插件，禁止禁用或卸载。',
+  'dsh-opencode-tui': '当前正在运行的 TUI 终端界面核心插件，禁止禁用或卸载。',
+  '@deepseek-ai/dsh-base': 'DeepSeek Harness 基础运行时核心组件，禁止禁用或卸载。',
+  'dsh-base': 'DeepSeek Harness 基础运行时核心组件，禁止禁用或卸载。',
+  '@deepseek-ai/dsh-agent-loop': 'Agent 循环核心驱动插件，禁止禁用或卸载。',
+  'dsh-agent-loop': 'Agent 循环核心驱动插件，禁止禁用或卸载。',
+}
+
+function filterCompletionItems(
+  items: ReadonlyArray<SlashArgCompletionItem>,
+  prefix: string,
+): Array<{ value: string; label: string; description?: string }> {
+  const needle = prefix.trim().toLowerCase()
+  const filtered = needle.length === 0
+    ? items
+    : items.filter(
+      it => it.value.toLowerCase().includes(needle)
+        || it.label.toLowerCase().includes(needle)
+        || (it.description?.toLowerCase().includes(needle) ?? false),
+    )
+  return filtered.map(it => ({
+    value: it.value,
+    label: it.label,
+    ...(it.description !== undefined ? { description: it.description } : {}),
+  }))
+}
+
+export function collectQuickSyncModels(state?: Partial<TuiStoreState>): ModelSearchableEntry[] {
+  return state?.availableModels !== undefined && state.availableModels.length > 0
+    ? [...state.availableModels]
+    : []
+}
+
+const PERMISSION_PRESET_DESCRIPTIONS: Readonly<Record<string, { readonly zh: string; readonly en: string }>> = {
+  'workspace-write': {
+    zh: '工作区读写沙箱，越界或高风险操作需审批',
+    en: 'Write inside workspace; wider actions ask for approval',
+  },
+  'danger-full-access': {
+    zh: '完全读写与命令访问权限，免除审批弹窗',
+    en: 'Full filesystem and shell access without approval prompts',
+  },
+  'read-only': {
+    zh: '只读沙箱模式，禁止修改工作区文件',
+    en: 'Read-only sandbox policy',
+  },
+  auto: {
+    zh: '自动安全评审模式，仅在策略拦截时询问',
+    en: 'Automated review policy; prompts only on blocked actions',
+  },
+}
+
+/** Build `PermissionPresetCatalogOption[]` from `ctx.get('permissionPresets')?.catalog()?.options`, falling back to `PERMISSION_PRESET_DESCRIPTIONS`. */
+export function collectPermissionPresetOptions(
+  ctx?: Context,
+  locale: UiLocale = 'zh-CN',
+): PermissionPresetCatalogOption[] {
+  const isZh = locale !== 'en-US'
+  const presetsSvc = ctx !== undefined
+    ? safeCtxGet<PermissionPresetService & { readonly catalog?: () => { readonly options?: readonly unknown[] } }>(ctx, 'permissionPresets')
+    : undefined
+
+  if (presetsSvc !== undefined && typeof presetsSvc.catalog === 'function') {
+    const cat = safeTry(() => presetsSvc.catalog!(), undefined)
+    if (cat !== undefined && Array.isArray(cat.options) && cat.options.length > 0) {
+      const mapped: PermissionPresetCatalogOption[] = []
+      for (const rawOpt of cat.options) {
+        if (!isPlainRecord(rawOpt)) continue
+        const key = typeof rawOpt.value === 'string' && rawOpt.value.trim().length > 0
+          ? rawOpt.value.trim()
+          : (typeof rawOpt.name === 'string' && rawOpt.name.trim().length > 0 ? rawOpt.name.trim() : '')
+        if (key.length === 0) continue
+        const rawLabel = typeof rawOpt.label === 'string' && rawOpt.label.trim().length > 0
+          ? rawOpt.label.trim()
+          : (typeof rawOpt.name === 'string' && rawOpt.name.trim().length > 0 ? rawOpt.name.trim() : key)
+        const fallbackDesc = PERMISSION_PRESET_DESCRIPTIONS[key]
+        const description = typeof rawOpt.description === 'string' && rawOpt.description.trim().length > 0
+          ? rawOpt.description.trim()
+          : (fallbackDesc !== undefined ? (isZh ? fallbackDesc.zh : fallbackDesc.en) : undefined)
+        mapped.push({
+          name: key,
+          label: rawLabel,
+          ...(description !== undefined ? { description } : {}),
+        })
+      }
+      if (mapped.length > 0) return mapped
+    }
+  }
+
+  const fallbackNames = presetsSvc !== undefined && Array.isArray(presetsSvc.names) && presetsSvc.names.length > 0
+    ? [...presetsSvc.names]
+    : ['workspace-write', 'danger-full-access']
+
+  return fallbackNames.map((name) => {
+    const meta = PERMISSION_PRESET_DESCRIPTIONS[name]
+    const localizedLabel = localizeStatusEnum(name, locale)
+    return {
+      name,
+      label: isZh && localizedLabel !== name ? `${name} (${localizedLabel})` : name,
+      ...(meta !== undefined ? { description: isZh ? meta.zh : meta.en } : {}),
+    }
+  })
+}
+
+/** Produce stage-2 argument completion candidates for a slash command (`completeArgs(prefix, state)`). */
+export function completeSlashCommandArgs(
+  commandName: string,
+  prefix: string,
+  state?: Partial<TuiStoreState>,
+  ctx?: Context,
+  agent?: Agent,
+  locale: UiLocale = 'zh-CN',
+): Array<{ value: string; label: string; description?: string }> {
+  const cleanCmd = normalizeSlashCommandName(commandName, ctx, agent)
+  const effectiveLocale: UiLocale = state?.locale ?? locale
+  const isZh = effectiveLocale !== 'en-US'
+
+  switch (cleanCmd) {
+    case 'goal': {
+      const activeGoal = state?.fleet?.activeGoal ?? (ctx !== undefined ? collectActiveGoal(ctx, agent, state?.projections ?? {}) : null)
+      const phaseSuffix = activeGoal !== null
+        ? (isZh ? `（当前：${localizeStatusEnum(activeGoal.phase, effectiveLocale)}）` : ` (current: ${activeGoal.phase})`)
+        : ''
+      const items: SlashArgCompletionItem[] = [
+        {
+          value: 'pause',
+          label: 'pause',
+          description: isZh ? `暂停当前会话目标自动推进${phaseSuffix}` : `Pause active session goal${phaseSuffix}`,
+        },
+        {
+          value: 'resume',
+          label: 'resume',
+          description: isZh ? `恢复已暂停的会话目标${phaseSuffix}` : `Resume paused session goal${phaseSuffix}`,
+        },
+        {
+          value: 'edit ',
+          label: isZh ? 'edit <新目标>' : 'edit <objective>',
+          description: isZh ? '修改当前活动目标的描述文本' : 'Edit the current goal objective',
+        },
+        {
+          value: 'clear',
+          label: 'clear',
+          description: isZh ? '清除当前会话目标' : 'Clear the current session goal',
+        },
+      ]
+      return filterCompletionItems(items, prefix)
+    }
+    case 'permission': {
+      const presetsSvc = ctx !== undefined ? safeCtxGet<PermissionPresetService>(ctx, 'permissionPresets') : undefined
+      const catalogOpts = state?.permissionPresetOptions !== undefined && state.permissionPresetOptions.length > 0
+        ? [...state.permissionPresetOptions]
+        : collectPermissionPresetOptions(ctx, effectiveLocale)
+      const activePerm = state?.permissionPreset
+        ?? (agent !== undefined && presetsSvc !== undefined && typeof presetsSvc.current === 'function'
+          ? safeTry(() => presetsSvc.current(agent.session), undefined)
+          : undefined)
+      if (
+        typeof activePerm === 'string'
+        && activePerm.length > 0
+        && activePerm !== 'custom'
+        && !catalogOpts.some(opt => opt.name === activePerm)
+      ) {
+        const meta = PERMISSION_PRESET_DESCRIPTIONS[activePerm]
+        catalogOpts.unshift({
+          name: activePerm,
+          label: isZh ? `${activePerm} (${localizeStatusEnum(activePerm, effectiveLocale)})` : activePerm,
+          ...(meta !== undefined ? { description: isZh ? meta.zh : meta.en } : {}),
+        })
+      }
+      const items: SlashArgCompletionItem[] = catalogOpts.map((opt) => {
+        const currentTag = activePerm === opt.name ? (isZh ? ' · 当前使用' : ' · current') : ''
+        const baseDesc = opt.description ?? localizeStatusEnum(opt.name, effectiveLocale)
+        return {
+          value: opt.name,
+          label: opt.label,
+          description: `${baseDesc}${currentTag}`,
+        }
+      })
+      return filterCompletionItems(items, prefix)
+    }
+    case 'model': {
+      const candidates = collectQuickSyncModels(state)
+      const ranked = filterAndRankModels(candidates, prefix)
+      return ranked.slice(0, 25).map((entry) => {
+        const providerId = entry.providerId ?? entry.provider ?? ''
+        const modelId = entry.modelId ?? entry.model ?? ''
+        const id = entry.id ?? (providerId.length > 0 ? `${providerId}/${modelId}` : modelId)
+        const displayName = entry.displayName ?? entry.label ?? modelId
+        const providerLabel = entry.providerLabel ?? resolveProviderLabel(providerId, undefined, effectiveLocale)
+        const currentTag = entry.isCurrent === true ? (isZh ? ' · 当前模型' : ' · current') : ''
+        return {
+          value: id,
+          label: displayName,
+          description: `${providerLabel} · ${modelId}${currentTag}`,
+        }
+      })
+    }
+    case 'theme':
+    case 'themes': {
+      const cleanPrefix = prefix.trim().toLowerCase()
+      const matchedThemeForMode = THEME_COMPLETION_ITEMS.find(
+        t => cleanPrefix === t.id || cleanPrefix.startsWith(`${t.id} `),
+      )
+      const items: SlashArgCompletionItem[] = []
+      if (matchedThemeForMode !== undefined && cleanPrefix.includes(' ')) {
+        for (const mode of ['dark', 'light'] as const) {
+          items.push({
+            value: `${matchedThemeForMode.id} ${mode}`,
+            label: `${matchedThemeForMode.id} ${mode}`,
+            description: isZh
+              ? `${matchedThemeForMode.zhDesc}（${mode === 'dark' ? '深色' : '浅色'}模式）`
+              : `${matchedThemeForMode.enDesc} (${mode} mode)`,
+          })
+        }
+        return filterCompletionItems(items, prefix)
+      }
+      for (const themeItem of THEME_COMPLETION_ITEMS) {
+        const activeTag = state?.themeName === themeItem.id ? (isZh ? ' · 当前主题' : ' · current') : ''
+        items.push({
+          value: themeItem.id,
+          label: themeItem.id,
+          description: `${isZh ? themeItem.zhDesc : themeItem.enDesc}${activeTag}`,
+        })
+      }
+      items.push(
+        {
+          value: 'dark',
+          label: 'dark',
+          description: isZh ? '切换为深色界面模式' : 'Switch to dark theme mode',
+        },
+        {
+          value: 'light',
+          label: 'light',
+          description: isZh ? '切换为浅色界面模式' : 'Switch to light theme mode',
+        },
+      )
+      return filterCompletionItems(items, prefix)
+    }
+    case 'preset': {
+      const names = state?.availablePresets !== undefined && state.availablePresets.length > 0
+        ? [...state.availablePresets]
+        : ['default']
+      if (!names.includes('default')) names.unshift('default')
+      const items: SlashArgCompletionItem[] = names.map((id) => {
+        const currentTag = state?.activePreset === id ? (isZh ? ' · 当前预设' : ' · current') : ''
+        return {
+          value: id,
+          label: id,
+          description: isZh
+            ? `${id === 'default' ? '宿主默认会话预设' : `切换至预设 ${id}`}${currentTag}`
+            : `${id === 'default' ? 'Default host agent preset' : `Switch to preset ${id}`}${currentTag}`,
+        }
+      })
+      return filterCompletionItems(items, prefix)
+    }
+    case 'effort': {
+      const activeMod = (state?.availableModels ?? []).find(
+        m => m.isCurrent || (Boolean(state?.provider) && m.provider === state?.provider && m.model === state?.model),
+      )
+      const modelEfforts = activeMod?.reasoningEfforts ?? activeMod?.effortLevels ?? []
+      const levels = state?.supportedEfforts !== undefined && state.supportedEfforts.length > 0
+        ? state.supportedEfforts
+        : modelEfforts
+      const items: SlashArgCompletionItem[] = levels.map((lvl) => {
+        const localized = localizeStatusEnum(lvl, effectiveLocale)
+        const currentTag = state?.reasoningEffort === lvl ? (isZh ? ' · 当前强度' : ' · current') : ''
+        return {
+          value: lvl,
+          label: isZh ? `${lvl} (${localized})` : lvl,
+          description: isZh ? `推理强度：${localized}${currentTag}` : `Reasoning effort: ${lvl}${currentTag}`,
+        }
+      })
+      return filterCompletionItems(items, prefix)
+    }
+    case 'plan': {
+      const items: SlashArgCompletionItem[] = [
+        { value: 'off', label: 'off', description: isZh ? '退出规划模式并恢复执行' : 'Leave plan mode' },
+      ]
+      return filterCompletionItems(items, prefix)
+    }
+    case 'team': {
+      const items: SlashArgCompletionItem[] = [
+        { value: 'on', label: 'on', description: isZh ? '启用多代理协作任务看板' : 'Enable shared team task board' },
+        { value: 'off', label: 'off', description: isZh ? '关闭多代理协作任务看板' : 'Disable shared team task board' },
+      ]
+      return filterCompletionItems(items, prefix)
+    }
+    case 'feedback': {
+      const items: SlashArgCompletionItem[] = [
+        { value: 'up', label: 'up', description: isZh ? '对最新一条助手回复提交好评' : 'Submit positive feedback on last reply' },
+        { value: 'down', label: 'down', description: isZh ? '对最新一条助手回复提交问题反馈' : 'Submit negative feedback on last reply' },
+      ]
+      return filterCompletionItems(items, prefix)
+    }
+    case 'export': {
+      const items: SlashArgCompletionItem[] = [
+        { value: 'session.md', label: 'session.md', description: isZh ? '导出脱敏 Markdown 会话文本记录' : 'Export redacted Markdown transcript' },
+        { value: 'session.zip', label: 'session.zip', description: isZh ? '导出完整会话事件 ZIP 归档' : 'Export full session log ZIP archive' },
+      ]
+      return filterCompletionItems(items, prefix)
+    }
+    case 'apikey': {
+      const seen = new Set<string>()
+      const items: SlashArgCompletionItem[] = []
+      for (const row of state?.account?.apiKeys ?? []) {
+        seen.add(row.ref)
+        items.push({
+          value: row.ref,
+          label: row.ref,
+          description: isZh
+            ? `${row.label ?? row.ref}（${row.configured ? '已配置' : '未配置'}）`
+            : `${row.label ?? row.ref} (${row.configured ? 'configured' : 'not configured'})`,
+        })
+      }
+      for (const std of STANDARD_CREDENTIAL_REF_COMPLETIONS) {
+        if (!seen.has(std.ref)) {
+          items.push({ value: std.ref, label: std.ref, description: std.label })
+        }
+      }
+      return filterCompletionItems(items, prefix)
+    }
+    case 'fork': {
+      const outline = state?.fleet?.turnOutline ?? []
+      const items: SlashArgCompletionItem[] = outline.map(row => ({
+        value: String(row.seq),
+        label: isZh ? `${String(row.seq)}（第 ${String(row.turn)} 轮 · ${localizeStatusEnum('seq', effectiveLocale)} ${String(row.seq)}）` : `${String(row.seq)} (turn ${String(row.turn)})`,
+        description: row.prompt.replace(/\s+/gu, ' ').trim().slice(0, 48),
+      }))
+      return filterCompletionItems(items, prefix)
+    }
+    default:
+      return []
+  }
+}
+
+interface SlashCommandMetaSpec {
+  readonly zhDescription: string
+  readonly enDescription: string
+  readonly zhArgHint?: string
+  readonly enArgHint?: string
+  readonly hasCompleter?: boolean
+}
+
+const SLASH_COMMAND_META_SPECS: Readonly<Record<string, SlashCommandMetaSpec>> = {
+  goal: {
+    zhDescription: '设定、暂停、恢复或清除当前多轮会话目标',
+    enDescription: 'Set, pause, resume, or clear the multi-round session goal',
+    zhArgHint: '[目标描述 | pause | resume | edit <新目标> | clear]',
+    enArgHint: '[<objective> | pause | resume | edit <objective> | clear]',
+    hasCompleter: true,
+  },
+  login: {
+    zhDescription: '登录或管理 DeepSeek 官方账号与远程授权回调',
+    enDescription: 'Sign in or manage DeepSeek account and SSH callback',
+  },
+  account: {
+    zhDescription: '打开账号状态、余额与第三方授权中心',
+    enDescription: 'Open account status, balance, and OAuth center',
+  },
+  apikey: {
+    zhDescription: '配置或清除多提供商 API Key 凭证',
+    enDescription: 'Configure or remove multi-provider API key credentials',
+    zhArgHint: '[凭证名称]',
+    enArgHint: '[CREDENTIAL_REF]',
+    hasCompleter: true,
+  },
+  model: {
+    zhDescription: '切换当前会话模型或按关键词跨提供商搜索模型',
+    enDescription: 'Switch active session model or search across providers',
+    zhArgHint: '[提供商/模型 或 搜索词]',
+    enArgHint: '[provider/model or query]',
+    hasCompleter: true,
+  },
+  theme: {
+    zhDescription: '切换界面主题配色或深浅色模式',
+    enDescription: 'Switch UI color theme or dark/light mode',
+    zhArgHint: '[主题名称 | dark | light]',
+    enArgHint: '[theme | dark | light]',
+    hasCompleter: true,
+  },
+  effort: {
+    zhDescription: '循环或指定当前模型的推理强度',
+    enDescription: 'Cycle or select reasoning effort level for the active model',
+    zhArgHint: '[强度等级]',
+    enArgHint: '[effort]',
+    hasCompleter: true,
+  },
+  plan: {
+    zhDescription: '进入或退出只读规划模式',
+    enDescription: 'Enter or leave read-only plan mode',
+    zhArgHint: '[off | 规划说明]',
+    enArgHint: '[off | message]',
+    hasCompleter: true,
+  },
+  permission: {
+    zhDescription: '切换沙箱与审批权限预设',
+    enDescription: 'Switch sandbox and approval permission preset',
+    zhArgHint: '<权限预设>',
+    enArgHint: '<preset>',
+    hasCompleter: true,
+  },
+  preset: {
+    zhDescription: '打开预设面板或切换当前会话预设配置',
+    enDescription: 'Open agent presets view or switch active session preset',
+    zhArgHint: '[预设名称]',
+    enArgHint: '[preset-id]',
+    hasCompleter: true,
+  },
+  mcp: {
+    zhDescription: '查看或重启 MCP 服务连接',
+    enDescription: 'Inspect or restart MCP server connections',
+  },
+  plugins: {
+    zhDescription: '管理已安装插件包与动态配置表单',
+    enDescription: 'Manage installed plugin bundles and configuration forms',
+  },
+  market: {
+    zhDescription: '打开插件市场并搜索安装扩展包',
+    enDescription: 'Browse and search the plugin market',
+    zhArgHint: '[搜索关键词]',
+    enArgHint: '[query]',
+  },
+  skills: {
+    zhDescription: '查看已发现的可用技能目录',
+    enDescription: 'Browse discovered workspace and user skills',
+  },
+  jobs: {
+    zhDescription: '查看或终止后台任务与子代理',
+    enDescription: 'Inspect or terminate background jobs and subagents',
+  },
+  team: {
+    zhDescription: '打开多代理协作任务看板或切换启用状态',
+    enDescription: 'Open shared team task board or toggle team mode',
+    zhArgHint: '[on | off]',
+    enArgHint: '[on | off]',
+    hasCompleter: true,
+  },
+  schedule: {
+    zhDescription: '打开定时任务面板并管理提醒计划',
+    enDescription: 'Open scheduled tasks and reminders view',
+  },
+  changes: {
+    zhDescription: '查看当前会话变更文件与差异对比',
+    enDescription: 'Inspect changed workspace files and unified diffs',
+  },
+  images: {
+    zhDescription: '预览当前会话图像附件与交付物图片',
+    enDescription: 'Preview session image attachments and deliverables',
+  },
+  sessions: {
+    zhDescription: '浏览、切换或新建历史会话',
+    enDescription: 'Browse, switch, or create sessions',
+  },
+  timeline: {
+    zhDescription: '打开会话时间线与轮次大纲并跳转或分叉节点',
+    enDescription: 'Open session turn timeline to jump or fork turns',
+  },
+  fork: {
+    zhDescription: '从最新完成轮次或指定事件序号分叉新会话',
+    enDescription: 'Fork a new session from latest turn or specific event seq',
+    zhArgHint: '[事件序号]',
+    enArgHint: '[seq]',
+    hasCompleter: true,
+  },
+  rename: {
+    zhDescription: '重命名当前会话标题',
+    enDescription: 'Rename the active session title',
+    zhArgHint: '<新标题>',
+    enArgHint: '<title>',
+  },
+  copy: {
+    zhDescription: '复制最新一条助手回复全文到剪贴板',
+    enDescription: 'Copy latest assistant reply to clipboard',
+  },
+  import: {
+    zhDescription: '打开历史导入视图或导入聊天导出归档文件',
+    enDescription: 'Open session archive import view or import ZIP archive',
+    zhArgHint: '[归档路径.zip]',
+    enArgHint: '[archive.zip]',
+  },
+  export: {
+    zhDescription: '导出当前会话记录（.md 脱敏文本或 .zip 完整日志归档）',
+    enDescription: 'Export current session (.md transcript or .zip archive)',
+    zhArgHint: '[session.md | session.zip]',
+    enArgHint: '[session.md | session.zip]',
+    hasCompleter: true,
+  },
+  feedback: {
+    zhDescription: '对最新助手回复提交好评或问题反馈',
+    enDescription: 'Submit thumbs-up or thumbs-down feedback on latest reply',
+    zhArgHint: '<up | down> [备注]',
+    enArgHint: '<up | down> [note]',
+    hasCompleter: true,
+  },
+  compact: {
+    zhDescription: '压缩早期对话历史以释放上下文窗口空间',
+    enDescription: 'Compact older conversation history to free context window',
+  },
+  context: {
+    zhDescription: '查看剩余上下文窗口、令牌构成与缓存命中率',
+    enDescription: 'Inspect remaining context window and token breakdown',
+  },
+  stats: {
+    zhDescription: '查看全会话轮次、首字延迟、解码速率与耗时统计',
+    enDescription: 'Inspect session turns, TTFT, decode speed, and latency stats',
+  },
+  status: {
+    zhDescription: '查看上下文令牌、账号与运行状态概览',
+    enDescription: 'Inspect context usage, account, and runtime status overview',
+  },
+  help: {
+    zhDescription: '查看快捷键与命令帮助',
+    enDescription: 'View keyboard shortcuts and slash command reference',
+  },
+}
+
+const BUILTIN_TUI_COMMAND_ORDER: readonly string[] = [
+  'login', 'account', 'apikey', 'model', 'theme', 'effort', 'plan', 'permission', 'preset',
+  'goal', 'mcp', 'plugins', 'market', 'skills', 'jobs', 'team', 'schedule', 'changes',
+  'images', 'sessions', 'timeline', 'fork', 'rename', 'copy', 'import', 'export',
+  'feedback', 'context', 'stats', 'status', 'help',
+]
+
+function decorateCommandDescriptor(
+  base: CommandDescriptor,
+  ctx: Context,
+  agent: Agent,
+  locale: UiLocale,
+): SlashCommandDescriptor {
+  const cleanName = base.name.trim().toLowerCase()
+  const spec = SLASH_COMMAND_META_SPECS[cleanName]
+  const route = SLASH_COMMAND_MODAL_ROUTES[cleanName]
+  const isZh = locale !== 'en-US'
+  const description = spec !== undefined
+    ? (isZh ? spec.zhDescription : spec.enDescription)
+    : base.description
+  const argHint = spec !== undefined
+    ? (isZh ? spec.zhArgHint : spec.enArgHint)
+    : base.input?.hint
+  const completeArgs = spec?.hasCompleter === true
+    ? (prefix: string, state?: Partial<TuiStoreState>) =>
+      completeSlashCommandArgs(cleanName, prefix, state, ctx, agent, state?.locale ?? locale)
+    : undefined
+
+  return {
+    ...base,
+    description,
+    ...(argHint !== undefined ? { argHint } : {}),
+    ...(route !== undefined ? { modalRoute: { ...route } } : {}),
+    ...(completeArgs !== undefined ? { completeArgs } : {}),
+  }
+}
+
+/** Merge live host `/` commands with built-in TUI slash commands, modal deep-links, and stage-2 completers. */
+export function buildMergedCommands(ctx: Context, agent: Agent, locale: UiLocale = 'zh-CN'): SlashCommandDescriptor[] {
+  const hostCmds = safeTry(() => [...ctx.commands.list(agent)], [])
+  const seen = new Set<string>()
+  const merged: SlashCommandDescriptor[] = []
+  for (const hostCmd of hostCmds) {
+    seen.add(hostCmd.name)
+    merged.push(decorateCommandDescriptor(hostCmd, ctx, agent, locale))
+  }
+  for (const name of BUILTIN_TUI_COMMAND_ORDER) {
+    if (seen.has(name)) continue
+    const spec = SLASH_COMMAND_META_SPECS[name]
+    if (spec === undefined) continue
+    seen.add(name)
+    merged.push(
+      decorateCommandDescriptor(
+        { name, description: locale === 'en-US' ? spec.enDescription : spec.zhDescription },
+        ctx,
+        agent,
+        locale,
+      ),
+    )
+  }
+  return thawForStore(merged)
+}
+
+/** Return an empty baseline `FleetSnapshot`. */
+export function createEmptyFleetSnapshot(): FleetSnapshot {
+  return {
+    mcpServers: [], pluginBundles: [], skills: [], activeGoal: null, todos: [],
+    jobs: [], subagents: [], schedules: [], workspaceChanges: [], turnOutline: [],
+    deliverables: [], actionCards: [], workflows: [], teamTasks: [], teamEnabled: false,
+    marketPlugins: [],
+  }
+}
+
+/** Determine whether a plugin bundle or entry is core-protected. */
+export function resolveProtectedBundleReason(
+  name: string, rowModuleNames: readonly string[] = [], readOnlyReason?: string,
+): string | undefined {
+  const clean = name.trim()
+  if (CORE_PROTECTED_REASONS[clean] !== undefined) return CORE_PROTECTED_REASONS[clean]
+  for (const modName of rowModuleNames) {
+    if (CORE_PROTECTED_REASONS[modName] !== undefined) return CORE_PROTECTED_REASONS[modName]
+    if (PROTECTED_PLUGINS.has(modName)) return '宿主管理链路必需的核心插件组件，禁止禁用或卸载。'
+  }
+  return PROTECTED_PLUGINS.has(clean) || readOnlyReason !== undefined
+    ? '宿主管理链路必需的核心插件组件，禁止禁用或卸载。'
+    : undefined
+}
+
+function localizeManifestField(raw: unknown, locale: UiLocale): string | undefined {
+  if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim()
+  if (!isPlainRecord(raw)) return undefined
+  const prefKeys = locale === 'en-US'
+    ? ['en-US', 'en_US', 'en', 'zh-CN', 'zh_CN', 'zh']
+    : [locale, 'zh-CN', 'zh_CN', 'zh', 'en-US', 'en_US', 'en']
+  for (const key of prefKeys) {
+    const candidate = raw[key]
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
+  }
+  return Object.values(raw).find((v): v is string => typeof v === 'string' && v.trim().length > 0)?.trim()
+}
+
+/** Normalize raw `files` array from a `deliverables/presented` session event into `PresentedDeliverableItem[]`. */
+export function parsePresentedDeliverableFiles(
+  rawFiles: unknown, turn: number, callId: string, cwd: string,
+): PresentedDeliverableItem[] {
+  if (!Array.isArray(rawFiles)) return []
+  const out: PresentedDeliverableItem[] = []
+  for (const raw of rawFiles) {
+    if (!isPlainRecord(raw) || typeof raw.path !== 'string' || raw.path.trim().length === 0) continue
+    const rawPath = raw.path.trim()
+    const hostPath = path.resolve(cwd, rawPath)
+    const rel = path.relative(cwd, hostPath)
+    const displayPath = rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel)
+      ? rel.split(path.sep).join('/')
+      : rawPath
+    const description = typeof raw.description === 'string' && raw.description.trim().length > 0
+      ? raw.description.trim()
+      : undefined
+    out.push({
+      path: rawPath,
+      displayPath,
+      ...(description !== undefined ? { description } : {}),
+      isImage: DELIVERABLE_IMAGE_RE.test(rawPath),
+      hostPath,
+      turn,
+      callId,
+    })
+  }
+  return out
+}
+
+function mapMcpStatusToRowState(
+  status: McpManagedServerStatus, hasActiveOAuth: boolean,
+): { readonly state: McpServerRow['state']; readonly toolCount?: number; readonly lastError?: string } {
+  if (hasActiveOAuth) {
+    return { state: 'authorizing', ...('lastError' in status && typeof status.lastError === 'string' ? { lastError: status.lastError } : {}) }
+  }
+  switch (status.state) {
+    case 'connected': return { state: 'connected', toolCount: status.toolCount }
+    case 'connecting': return { state: 'connecting' }
+    case 'reconnecting': return { state: 'reconnecting', lastError: status.lastError }
+    case 'disabled': return { state: 'disabled' }
+    case 'waiting-authorization': return { state: 'authorizing', lastError: status.lastError }
+    case 'waiting-credentials': return { state: 'disconnected', lastError: status.lastError }
+    case 'closed': return { state: 'disconnected', ...(status.result.cleanupError !== undefined ? { lastError: status.result.cleanupError } : {}) }
+    case 'failed': {
+      const errText = 'lastError' in status ? status.lastError : ('result' in status ? status.result.cleanupError : undefined)
+      return { state: 'failed', ...(errText !== undefined ? { lastError: errText } : {}) }
+    }
+  }
+}
+
+function collectMcpServers(ctx: Context): McpServerRow[] {
+  const manager = safeCtxGet<McpServerManager>(ctx, 'mcpManager')
+  if (manager === undefined || typeof manager.list !== 'function') return []
+  const configuredEntries = safeTry(() => manager.config?.servers?.get?.() ?? {}, {})
+  const views: readonly McpManagedServerView[] = safeTry(() => manager.list(), [])
+  return views.map((view) => {
+    const authPhase = view.authorization?.phase
+    const hasOAuth = authPhase === 'starting' || authPhase === 'waiting-browser' || authPhase === 'exchanging' || authPhase === 'committing'
+    const mapped = mapMcpStatusToRowState(view.status, hasOAuth)
+    const entryCfg = isPlainRecord(configuredEntries) ? configuredEntries[view.name] : undefined
+    const transport = isPlainRecord(entryCfg) && (entryCfg.transport === 'stdio' || entryCfg.transport === 'streamable-http') ? entryCfg.transport : undefined
+    return {
+      name: view.name, configured: view.configured, state: mapped.state,
+      ...(transport !== undefined ? { transport } : {}),
+      ...(mapped.toolCount !== undefined ? { toolCount: mapped.toolCount } : {}),
+      ...(mapped.lastError !== undefined ? { lastError: mapped.lastError } : {}),
+      ...(view.authorization?.authorizationUrl !== undefined ? { authorizationUrl: view.authorization.authorizationUrl } : {}),
+    }
+  })
+}
+
+async function collectPluginBundles(ctx: Context, locale: UiLocale): Promise<PluginBundleRow[]> {
+  const pluginManager = safeCtxGet<PluginManager>(ctx, 'pluginManager')
+  const rows: PluginBundleRow[] = []
+  const seen = new Set<string>()
+
+  if (pluginManager !== undefined && typeof pluginManager.listBundles === 'function') {
+    const bundles: readonly BundleInfo[] = await pluginManager.listBundles().catch(() => [])
+    for (const bundle of bundles) {
+      seen.add(bundle.name)
+      const rowModules = Array.isArray(bundle.rows) ? bundle.rows.map(r => r.moduleName) : []
+      const protectedReason = resolveProtectedBundleReason(bundle.name, rowModules, bundle.readOnlyReason)
+      const title = localizeManifestField(bundle.meta?.title, locale)
+      const description = localizeManifestField(bundle.meta?.description, locale) ?? bundle.description
+      const errText = bundle.error?.diagnostic ?? bundle.error?.code
+      rows.push({
+        name: bundle.name, ...(title !== undefined ? { title } : {}),
+        ...(bundle.version !== undefined ? { version: bundle.version } : {}),
+        ...(description !== undefined ? { description } : {}),
+        official: Boolean(bundle.official), enabled: Boolean(bundle.enabled), installed: Boolean(bundle.installed),
+        availability: bundle.availability,
+        ...(protectedReason !== undefined ? { protectedReason } : {}),
+        ...(errText !== undefined ? { error: errText } : {}),
+      })
+    }
+  }
+  if (rows.length === 0) {
+    const loader = safeCtxGet<Loader>(ctx, 'loader')
+    if (loader !== undefined && typeof loader.entries === 'function') {
+      for (const entry of safeTry(() => [...loader.entries()], [])) {
+        const pkgName = entry.options.name
+        if (typeof pkgName !== 'string' || pkgName.length === 0 || seen.has(pkgName)) continue
+        seen.add(pkgName)
+        const protectedReason = resolveProtectedBundleReason(pkgName, [entry.id])
+        rows.push({
+          name: pkgName, title: entry.options.id || pkgName, official: pkgName.startsWith('@deepseek-ai/'),
+          enabled: !entry.disabled, installed: true, availability: 'installation',
+          ...(protectedReason !== undefined ? { protectedReason } : {}),
+        })
+      }
+    }
+  }
+  if (!seen.has('@local/dsh-opencode-tui')) {
+    rows.unshift({
+      name: '@local/dsh-opencode-tui', title: 'dsh tui', official: false, enabled: true, installed: true,
+      availability: 'profile', protectedReason: CORE_PROTECTED_REASONS['@local/dsh-opencode-tui'],
+    })
+  }
+  return rows
+}
+
+async function collectSkills(ctx: Context, cwd: string): Promise<SkillCatalogRow[]> {
+  const skillsSvc = safeCtxGet<SkillRegistry>(ctx, 'skills')
+  if (skillsSvc === undefined || typeof skillsSvc.list !== 'function') return []
+  return (await skillsSvc.list({ cwd }).catch(() => [])).map((skill) => {
+    const location = skill.path ?? (skill.resourceBase?.kind === 'directory' ? skill.resourceBase.path : undefined)
+    return { name: skill.name, description: skill.description, source: skill.source, ...(location !== undefined ? { location } : {}) }
+  })
+}
+
+function collectActiveGoal(ctx: Context, agent: Agent | undefined, projections: Readonly<Record<string, unknown>>): GoalSummaryView | null {
+  if (agent !== undefined) {
+    const goalsSvc = safeCtxGet<GoalService>(ctx, 'goals')
+    const liveView = goalsSvc !== undefined && typeof goalsSvc.get === 'function' ? safeTry(() => goalsSvc.get(agent), undefined) : undefined
+    if (liveView !== undefined) {
+      return {
+        id: liveView.id, revision: liveView.revision, objective: liveView.objective, phase: liveView.phase,
+        activation: liveView.activation, roundsStarted: liveView.roundsStarted, maxGoalRounds: liveView.maxGoalRounds,
+        ...(liveView.blockedReason !== undefined ? { blockedReason: liveView.blockedReason } : {}),
+      }
+    }
+  }
+  const rawGoal = projections.goal
+  if (!isPlainRecord(rawGoal)) return null
+  const inner = isPlainRecord(rawGoal.goal) ? rawGoal.goal : rawGoal
+  if (
+    typeof inner.id !== 'string' || typeof inner.objective !== 'string'
+    || (inner.phase !== 'active' && inner.phase !== 'paused' && inner.phase !== 'blocked' && inner.phase !== 'complete')
+  ) return null
+  const blocked = isPlainRecord(inner.blockedReason) && typeof inner.blockedReason.code === 'string' && typeof inner.blockedReason.message === 'string'
+    ? { code: inner.blockedReason.code, message: inner.blockedReason.message }
+    : undefined
+  return {
+    id: inner.id, revision: typeof inner.revision === 'number' ? inner.revision : 1,
+    objective: inner.objective, phase: inner.phase,
+    ...(rawGoal.activation === 'armed' || rawGoal.activation === 'disarmed' ? { activation: rawGoal.activation } : {}),
+    roundsStarted: typeof rawGoal.roundsStarted === 'number' ? rawGoal.roundsStarted : 0,
+    maxGoalRounds: typeof inner.maxGoalRounds === 'number' ? inner.maxGoalRounds : 256,
+    ...(blocked !== undefined ? { blockedReason: blocked } : {}),
+  }
+}
+
+function collectTodos(projections: Readonly<Record<string, unknown>>): TodoRowView[] {
+  const rawList = Array.isArray(projections.todos) ? projections.todos : (Array.isArray(projections.todo) ? projections.todo : [])
+  const out: TodoRowView[] = []
+  for (const [idx, item] of rawList.entries()) {
+    if (!isPlainRecord(item) || typeof item.content !== 'string') continue
+    const status = item.status === 'pending' || item.status === 'in_progress' || item.status === 'completed' || item.status === 'cancelled'
+      ? item.status : 'pending'
+    const priority = item.priority === 'high' || item.priority === 'medium' || item.priority === 'low' ? item.priority : undefined
+    out.push({
+      id: typeof item.id === 'string' && item.id.length > 0 ? item.id : `todo-${String(idx + 1)}`,
+      content: item.content, status, ...(priority !== undefined ? { priority } : {}),
+    })
+  }
+  return out
+}
+
+function collectJobs(ctx: Context, sessionId: SessionId | undefined): BackgroundJobRow[] {
+  const jobsSvc = safeCtxGet<JobRegistry>(ctx, 'jobs')
+  if (jobsSvc === undefined || typeof jobsSvc.list !== 'function') return []
+  return safeTry(() => jobsSvc.list(sessionId), []).map((job) => {
+    const status: BackgroundJobRow['status'] = job.status === 'stopping' ? 'running' : job.status
+    let outputPreview: string | undefined
+    if (typeof jobsSvc.readAt === 'function' && job.output.total > 0) {
+      const from = Math.max(job.output.earliest, job.output.total - 512)
+      const joined = safeTry(() => jobsSvc.readAt(job.id, from, sessionId), undefined)?.chunks.map(c => c.text).join('').trim()
+      if (joined !== undefined && joined.length > 0) outputPreview = joined
+    }
+    const detail = job.detail ?? job.progress
+    return {
+      jobId: job.id, kind: job.kind, label: job.label, status, startedAt: job.startedAt,
+      ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+      ...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
+      ...(detail !== undefined ? { detail } : {}),
+      ...(outputPreview !== undefined ? { outputPreview } : {}),
+    }
+  })
+}
+
+function normalizeSubagentStatus(raw: unknown, liveAgent: Agent | undefined): SubagentMemberRow['status'] {
+  if (liveAgent !== undefined) return liveAgent.status === 'running' ? 'running' : 'idle'
+  if (raw === 'running' || raw === 'idle' || raw === 'completed' || raw === 'failed' || raw === 'cancelled') return raw
+  if (raw === 'succeeded' || raw === 'done') return 'completed'
+  if (raw === 'aborted' || raw === 'interrupted') return 'cancelled'
+  return 'completed'
+}
+
+function readSubagentTimingEnrichment(
+  ctx: Context, sid: string, liveChild: Agent | undefined, parentProjections: Readonly<Record<string, unknown>>,
+): { readonly elapsedMs?: number; readonly activeTurn?: boolean; readonly mode?: string } {
+  const projectionsSvc = safeCtxGet<SessionProjectionRegistry>(ctx, 'sessionProjections')
+  const childSess = safeTry(() => ctx.sessions?.get?.(SessionId(sid)), undefined) ?? liveChild?.session
+  let childProj: Record<string, unknown> | undefined
+  if (childSess !== undefined && projectionsSvc !== undefined && typeof projectionsSvc.getProjections === 'function') {
+    childProj = safeTry(() => projectionsSvc.getProjections(childSess).values as Record<string, unknown>, undefined)
+  }
+  const rawTiming = isPlainRecord(childProj?.subagentTiming)
+    ? childProj.subagentTiming
+    : (isPlainRecord(parentProjections.subagentTiming) && isPlainRecord((parentProjections.subagentTiming as Record<string, unknown>)[sid])
+        ? ((parentProjections.subagentTiming as Record<string, unknown>)[sid] as Record<string, unknown>)
+        : undefined)
+  const mode = isPlainRecord(childProj?.subagent) && typeof childProj.subagent.mode === 'string'
+    ? childProj.subagent.mode
+    : undefined
+  if (rawTiming === undefined) return mode !== undefined ? { mode } : {}
+  const settledMs = typeof rawTiming.settledMs === 'number' && Number.isFinite(rawTiming.settledMs) ? Math.max(0, rawTiming.settledMs) : 0
+  const active = isPlainRecord(rawTiming.active) && typeof rawTiming.active.since === 'number' ? rawTiming.active : undefined
+  const activeDelta = active !== undefined ? Math.max(0, Date.now() - (active.since as number)) : 0
+  return {
+    elapsedMs: settledMs + activeDelta,
+    activeTurn: active !== undefined,
+    ...(mode !== undefined ? { mode } : {}),
+  }
+}
+
+async function collectSubagents(
+  ctx: Context, agent: Agent | undefined, projections: Readonly<Record<string, unknown>>, locale: UiLocale = 'zh-CN',
+): Promise<SubagentMemberRow[]> {
+  if (agent === undefined) return []
+  const subagentsSvc = safeCtxGet<SubagentRuntime>(ctx, 'subagents')
+  const teamSvc = safeCtxGet<TeamService>(ctx, 'agentTeams')
+  const teamEnabled = teamSvc !== undefined && typeof teamSvc.isEnabled === 'function' ? safeTry(() => teamSvc.isEnabled(agent), false) : false
+  const rowsById = new Map<string, SubagentMemberRow>()
+
+  if (subagentsSvc !== undefined && typeof subagentsSvc.listDescendants === 'function') {
+    for (const entry of await subagentsSvc.listDescendants(agent.session.id).catch(() => [])) {
+      const sid = entry.id
+      if (typeof sid !== 'string' || sid.length === 0) continue
+      const liveChild = safeTry(() => ctx.agents?.get?.(entry.id), undefined)
+      const modelSel = liveChild?.model?.current?.()
+      const rawName = ('name' in entry && typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : undefined)
+        ?? ('label' in entry && typeof entry.label === 'string' && entry.label.length > 0 ? entry.label : undefined)
+      const status: SubagentMemberRow['status'] = entry.kind === 'diagnostic'
+        ? 'failed'
+        : (entry.activity === 'running' ? 'running' : normalizeSubagentStatus(undefined, liveChild))
+      const timing = readSubagentTimingEnrichment(ctx, sid, liveChild, projections)
+      const entryMode = entry.kind === 'child' ? entry.mode : timing.mode
+      const rawRole = entry.kind === 'child' ? entry.mode : entry.reason
+      rowsById.set(sid, {
+        sessionId: sid, name: entry.path ?? rawName ?? sid.slice(0, 12),
+        ...(typeof rawRole === 'string' && rawRole.length > 0 ? { role: localizeStatusEnum(rawRole, locale) } : {}),
+        status,
+        ...(modelSel !== undefined ? { model: `${modelSel.provider}/${modelSel.model}` } : {}),
+        parentSessionId: entry.parentId, ...(teamEnabled ? { teamName: 'team' } : {}),
+        ...(timing.elapsedMs !== undefined ? { elapsedMs: timing.elapsedMs } : {}),
+        ...(timing.activeTurn !== undefined ? { activeTurn: timing.activeTurn } : {}),
+        ...(entryMode !== undefined ? { mode: localizeStatusEnum(entryMode, locale) } : {}),
+      })
+    }
+  }
+  for (const raw of Array.isArray(projections.subagentCatalog) ? projections.subagentCatalog : []) {
+    if (!isPlainRecord(raw) || typeof raw.id !== 'string' || rowsById.has(raw.id)) continue
+    const liveChild = safeTry(() => ctx.agents?.get?.(raw.id as SessionId), undefined)
+    const displayName = (typeof raw.name === 'string' && raw.name.length > 0 ? raw.name : undefined)
+      ?? (typeof raw.label === 'string' && raw.label.length > 0 ? raw.label : undefined) ?? raw.id.slice(0, 12)
+    const timing = readSubagentTimingEnrichment(ctx, raw.id, liveChild, projections)
+    const rawMode = typeof raw.mode === 'string' ? raw.mode : timing.mode
+    rowsById.set(raw.id, {
+      sessionId: raw.id, name: displayName,
+      ...(typeof raw.mode === 'string' ? { role: localizeStatusEnum(raw.mode, locale) } : {}),
+      status: normalizeSubagentStatus(raw.status, liveChild),
+      parentSessionId: agent.session.id, ...(teamEnabled ? { teamName: 'team' } : {}),
+      ...(timing.elapsedMs !== undefined ? { elapsedMs: timing.elapsedMs } : {}),
+      ...(timing.activeTurn !== undefined ? { activeTurn: timing.activeTurn } : {}),
+      ...(rawMode !== undefined ? { mode: localizeStatusEnum(rawMode, locale) } : {}),
+    })
+  }
+  for (const candidate of safeTry(() => ctx.agents?.list?.() ?? [], [])) {
+    if (candidate.id === agent.id || rowsById.has(candidate.id)) continue
+    const header = candidate.session.header as unknown as Record<string, unknown>
+    const parentId = typeof header.parentSessionId === 'string'
+      ? header.parentSessionId
+      : (typeof header.parentSession === 'string' ? header.parentSession : undefined)
+    if (parentId !== agent.session.id && candidate.session.header.origin !== 'subagent') continue
+    const modelSel = candidate.model?.current?.()
+    const timing = readSubagentTimingEnrichment(ctx, candidate.id, candidate, projections)
+    rowsById.set(candidate.id, {
+      sessionId: candidate.id, name: candidate.id.slice(0, 12),
+      status: candidate.status === 'running' ? 'running' : 'idle',
+      ...(modelSel !== undefined ? { model: `${modelSel.provider}/${modelSel.model}` } : {}),
+      parentSessionId: parentId ?? agent.session.id, ...(teamEnabled ? { teamName: 'team' } : {}),
+      ...(timing.elapsedMs !== undefined ? { elapsedMs: timing.elapsedMs } : {}),
+      ...(timing.activeTurn !== undefined ? { activeTurn: timing.activeTurn } : {}),
+      ...(timing.mode !== undefined ? { mode: localizeStatusEnum(timing.mode, locale) } : {}),
+    })
+  }
+  return [...rowsById.values()]
+}
+
+function collectSubagentCapacity(
+  ctx: Context, agent: Agent | undefined,
+): { readonly running: number; readonly limit: number } | undefined {
+  if (agent === undefined) return undefined
+  const subagentsSvc = safeCtxGet<SubagentRuntime>(ctx, 'subagents')
+  if (subagentsSvc === undefined || typeof subagentsSvc.capacityOf !== 'function') return undefined
+  const raw = safeTry(() => subagentsSvc.capacityOf(agent), undefined)
+  return isPlainRecord(raw) && typeof raw.running === 'number' && typeof raw.limit === 'number'
+    ? { running: raw.running, limit: raw.limit }
+    : undefined
+}
+
+function collectTeamState(
+  ctx: Context, agent: Agent | undefined, projections: Readonly<Record<string, unknown>>,
+): { readonly teamEnabled: boolean; readonly teamTasks: TeamTaskRow[] } {
+  const teamSvc = safeCtxGet<TeamService>(ctx, 'agentTeams')
+  const projTeam = isPlainRecord(projections.agentTeam)
+    ? projections.agentTeam
+    : (isPlainRecord(projections.team) ? projections.team : undefined)
+  const svcEnabled = agent !== undefined && teamSvc !== undefined && typeof teamSvc.isEnabled === 'function'
+    ? safeTry(() => teamSvc.isEnabled(agent), undefined)
+    : undefined
+  const teamEnabled = svcEnabled ?? (typeof projTeam?.enabled === 'boolean' ? projTeam.enabled : false)
+
+  const svcTasks = agent !== undefined && teamSvc !== undefined && typeof teamSvc.listTasks === 'function'
+    ? safeTry(() => teamSvc.listTasks(agent), undefined)
+    : undefined
+  const rawTasks: readonly unknown[] = Array.isArray(svcTasks)
+    ? svcTasks
+    : (Array.isArray(projTeam?.tasks) ? projTeam.tasks : [])
+  const teamTasks: TeamTaskRow[] = []
+  for (const item of rawTasks) {
+    if (!isPlainRecord(item) || typeof item.id !== 'string' || typeof item.subject !== 'string') continue
+    const status: TeamTaskRow['status'] = (
+      item.status === 'pending' || item.status === 'in_progress' || item.status === 'completed' || item.status === 'deleted'
+    ) ? item.status : 'pending'
+    teamTasks.push({
+      id: item.id,
+      revision: typeof item.revision === 'number' ? item.revision : 1,
+      subject: item.subject,
+      description: typeof item.description === 'string' ? item.description : '',
+      status,
+      ...(typeof item.ownerName === 'string' && item.ownerName.length > 0 ? { ownerName: item.ownerName } : {}),
+      blockedBy: Array.isArray(item.blockedBy) ? item.blockedBy.map(String) : [],
+      writeScopes: Array.isArray(item.writeScopes) ? item.writeScopes.map(String) : [],
+      ready: typeof item.ready === 'boolean' ? item.ready : status === 'pending',
+    })
+  }
+  return { teamEnabled, teamTasks }
+}
+
+async function collectDeliverables(session: Session | undefined, cwd: string): Promise<PresentedDeliverableItem[]> {
+  if (session === undefined) return []
+  const events = await session.readEvents().catch(() => [])
+  const out: PresentedDeliverableItem[] = []
+  for (const ev of events) {
+    const dyn = ev as unknown as { readonly type: string; readonly seq: number; readonly data?: unknown }
+    if (dyn.type === 'deliverables/presented' && isPlainRecord(dyn.data)) {
+      const turn = typeof dyn.data.turn === 'number' ? dyn.data.turn : 0
+      const callId = typeof dyn.data.callId === 'string' ? dyn.data.callId : `call-${String(dyn.seq)}`
+      out.push(...parsePresentedDeliverableFiles(dyn.data.files, turn, callId, cwd))
+    }
+  }
+  return out
+}
+
+interface ActionCardsServiceLike {
+  view?: (session: Session) => unknown
+  act?: (agent: Agent, cardId: string, verb: string, payload?: Record<string, unknown>) => Promise<unknown>
+}
+
+function defaultActionCardVerbs(action: string, details: unknown): readonly string[] {
+  if (isPlainRecord(details) && Array.isArray(details.verbs) && details.verbs.every(v => typeof v === 'string')) {
+    const list = details.verbs as string[]
+    return list.includes('dismiss') ? list : [...list, 'dismiss']
+  }
+  if (action.includes('plugin')) return ['enable', 'dismiss']
+  if (action.includes('create') || action.includes('page')) return ['create', 'dismiss']
+  return ['accept', 'dismiss']
+}
+
+function collectActionCards(
+  ctx: Context, agent: Agent | undefined, projections: Readonly<Record<string, unknown>>,
+): ActionCardRow[] {
+  const svc = safeCtxGet<ActionCardsServiceLike>(ctx, 'actionCards')
+  const rawView = (agent !== undefined && svc !== undefined && typeof svc.view === 'function'
+    ? safeTry(() => svc.view!(agent.session), undefined)
+    : undefined) ?? projections.actionCards
+  if (rawView === undefined) return []
+  if (Array.isArray(rawView)) {
+    return rawView
+      .filter((r): r is Record<string, unknown> => isPlainRecord(r) && typeof r.cardId === 'string' && typeof r.title === 'string')
+      .map(r => ({
+        cardId: r.cardId as string,
+        turn: typeof r.turn === 'number' ? r.turn : 0,
+        action: typeof r.action === 'string' ? r.action : 'card',
+        title: r.title as string,
+        brief: typeof r.brief === 'string' ? r.brief : '',
+        ...(typeof r.phase === 'string' ? { phase: r.phase } : {}),
+        verbs: Array.isArray(r.verbs) ? r.verbs.map(String) : defaultActionCardVerbs(String(r.action ?? ''), r.details),
+      }))
+  }
+  if (!isPlainRecord(rawView)) return []
+  const inner = isPlainRecord(rawView.view) ? rawView.view : rawView
+  if (!isPlainRecord(inner.proposals)) return []
+  const decisions = isPlainRecord(inner.decisions) ? inner.decisions : {}
+  const rows: ActionCardRow[] = []
+  for (const prop of Object.values(inner.proposals)) {
+    if (!isPlainRecord(prop) || typeof prop.cardId !== 'string' || typeof prop.title !== 'string') continue
+    const dec = isPlainRecord(decisions[prop.cardId]) ? (decisions[prop.cardId] as Record<string, unknown>) : undefined
+    const phase = typeof dec?.phase === 'string' ? dec.phase : undefined
+    const action = typeof prop.action === 'string' ? prop.action : 'card'
+    const verbs = Array.isArray(prop.verbs)
+      ? prop.verbs.map(String)
+      : defaultActionCardVerbs(action, prop.details)
+    rows.push({
+      cardId: prop.cardId,
+      turn: typeof prop.turn === 'number' ? prop.turn : 0,
+      action,
+      title: prop.title,
+      brief: typeof prop.brief === 'string' ? prop.brief : '',
+      ...(phase !== undefined ? { phase } : {}),
+      verbs,
+    })
+  }
+  rows.sort((a, b) => a.turn - b.turn)
+  return rows
+}
+
+function mapMarketEntryToRow(indexUrl: string, rawEntry: unknown, locale: UiLocale): PluginMarketRow | undefined {
+  if (!isPlainRecord(rawEntry) || typeof rawEntry.name !== 'string' || rawEntry.name.trim().length === 0) return undefined
+  const name = rawEntry.name.trim()
+  const versions = Array.isArray(rawEntry.versions) ? rawEntry.versions.filter(isPlainRecord) : []
+  const defaultVerStr = typeof rawEntry.defaultVersion === 'string' ? rawEntry.defaultVersion : undefined
+  const pickedVer = (defaultVerStr !== undefined ? versions.find(v => v.version === defaultVerStr) : undefined) ?? versions[0]
+  const version = typeof rawEntry.version === 'string' && rawEntry.version.length > 0
+    ? rawEntry.version
+    : (defaultVerStr ?? (typeof pickedVer?.version === 'string' ? pickedVer.version : '0.0.0'))
+  const title = localizeManifestField(rawEntry.title, locale) ?? name
+  const description = localizeManifestField(rawEntry.description, locale) ?? ''
+  const installObj = isPlainRecord(pickedVer?.install) ? pickedVer.install : undefined
+  const installSpec = typeof rawEntry.installSpec === 'string' && rawEntry.installSpec.length > 0
+    ? rawEntry.installSpec
+    : (typeof installObj?.spec === 'string' && installObj.spec.length > 0 ? installObj.spec : name)
+  const installation = isPlainRecord(rawEntry.installation) ? rawEntry.installation : undefined
+  const instStatus = typeof installation?.status === 'string' ? installation.status : undefined
+  const installed = typeof rawEntry.installed === 'boolean'
+    ? rawEntry.installed
+    : (instStatus === 'installed' || instStatus === 'provided' || instStatus === 'update-available' || instStatus === 'different-version')
+  const compatObj = isPlainRecord(pickedVer?.compatibility) ? pickedVer.compatibility : undefined
+  const compatible = typeof rawEntry.compatible === 'boolean'
+    ? rawEntry.compatible
+    : (typeof compatObj?.compatible === 'boolean' ? compatObj.compatible : defaultVerStr !== undefined || versions.length === 0)
+  return { indexUrl, name, version, title, description, installSpec, installed, compatible }
+}
+
+interface PluginMarketLike extends Partial<PluginMarket> {
+  readonly query?: (indexId: string, params: { readonly search?: string }) => Promise<unknown>
+}
+
+async function queryMarketRowsSafe(ctx: Context, queryText: string, locale: UiLocale): Promise<PluginMarketRow[]> {
+  const marketSvc = safeCtxGet<PluginMarketLike>(ctx, 'pluginMarket')
+  if (
+    marketSvc === undefined
+    || typeof marketSvc.listIndexes !== 'function'
+    || (typeof marketSvc.query !== 'function' && typeof marketSvc.search !== 'function')
+  ) {
+    return []
+  }
+  let indexes: unknown
+  try {
+    indexes = await marketSvc.listIndexes!()
+  } catch {
+    indexes = []
+  }
+  if (!Array.isArray(indexes) || indexes.length === 0) return []
+  const cleanQuery = queryText.trim()
+  const rows: PluginMarketRow[] = []
+  for (const idx of indexes) {
+    if (!isPlainRecord(idx)) continue
+    const idxId = typeof idx.id === 'string' && idx.id.trim().length > 0 ? idx.id.trim() : undefined
+    const idxUrl = typeof idx.url === 'string' && idx.url.trim().length > 0 ? idx.url.trim() : undefined
+    const indexLabel = idxUrl ?? idxId ?? ''
+    if (indexLabel.length === 0) continue
+
+    let res: unknown
+    try {
+      if (typeof marketSvc.query === 'function' && (idxId !== undefined || idxUrl !== undefined)) {
+        const cleanReq = { ...(cleanQuery.length > 0 ? { search: cleanQuery } : {}) }
+        res = await marketSvc.query(idxId ?? idxUrl!, cleanReq)
+      } else if (typeof marketSvc.search === 'function' && idxUrl !== undefined) {
+        const cleanReq = {
+          ...(cleanQuery.length > 0 ? { text: cleanQuery } : {}),
+          sort: cleanQuery.length > 0 ? ({ kind: 'relevance' } as const) : ({ kind: 'index' } as const),
+          offset: 0,
+          limit: 20,
+        }
+        res = await marketSvc.search(idxUrl, cleanReq)
+      }
+    } catch {
+      res = undefined
+    }
+
+    const rawList = isPlainRecord(res)
+      ? (Array.isArray(res.entries) ? res.entries : (Array.isArray(res.items) ? res.items : (Array.isArray(res.plugins) ? res.plugins : [])))
+      : (Array.isArray(res) ? res : [])
+    for (const entry of rawList) {
+      const mapped = mapMarketEntryToRow(indexLabel, entry, locale)
+      if (mapped !== undefined) rows.push(mapped)
+    }
+  }
+  return rows
+}
+
+async function collectSchedules(ctx: Context): Promise<ScheduleTaskRow[]> {
+  const scheduleSvc = safeCtxGet<ScheduleService>(ctx, 'schedule')
+  if (scheduleSvc === undefined) return []
+  const items = typeof scheduleSvc.list === 'function'
+    ? (await scheduleSvc.list({ limit: 100 }).catch(() => ({ items: [] }))).items
+    : (typeof scheduleSvc.catalog === 'function' ? await scheduleSvc.catalog().catch(() => []) : [])
+  return items.map((entry) => {
+    const localStr = safeTry(() => formatScheduleLocalTime(entry, entry.scheduledAt), undefined)
+    return {
+      id: entry.id, title: entry.title, prompt: entry.prompt, kind: entry.kind,
+      status: entry.status, scheduledAt: entry.scheduledAt,
+      ...(localStr !== undefined ? { scheduledAtLocal: localStr } : {}),
+    }
+  })
+}
+
+async function collectWorkspaceChanges(ctx: Context, session: Session | undefined): Promise<WorkspaceChangedFileRow[]> {
+  const changesSvc = safeCtxGet<WorkspaceChanges>(ctx, 'workspaceChanges')
+  if (changesSvc === undefined || session === undefined || typeof changesSvc.summary !== 'function') return []
+  const events = await session.readEvents().catch(() => [])
+  const latestSeqByTurn = new Map<number, number>()
+  for (const ev of events) {
+    if (ev.type === 'workspace/changes' && isPlainRecord(ev.data) && typeof ev.data.turn === 'number') {
+      latestSeqByTurn.set(ev.data.turn, ev.seq)
+    }
+  }
+  const byDisplay = new Map<string, WorkspaceChangedFileRow>()
+  const applySummary = (turn: number | undefined, seq: number): void => {
+    const summary = safeTry(() => changesSvc.summary(session.id, seq), undefined)
+    if (summary === undefined || !Array.isArray(summary.files)) return
+    for (const [index, file] of summary.files.entries()) {
+      byDisplay.set(file.display, {
+        path: file.path, display: file.display, added: file.added, deleted: file.deleted,
+        turn: turn ?? summary.turn, seq, index,
+        ...(file.binary === true ? { binary: true } : {}),
+        ...(file.oversized === true ? { oversized: true } : {}),
+      })
+    }
+  }
+  if (latestSeqByTurn.size > 0) {
+    for (const [turn, seq] of [...latestSeqByTurn.entries()].sort((a, b) => a[0] - b[0])) applySummary(turn, seq)
+  } else applySummary(undefined, 0)
+  return [...byDisplay.values()]
+}
+
+function collectTurnOutline(projections: Readonly<Record<string, unknown>>): TurnOutlineRow[] {
+  if (!Array.isArray(projections.turnOutline)) return []
+  return projections.turnOutline
+    .filter((it): it is Record<string, unknown> => (
+      isPlainRecord(it) && typeof it.turn === 'number' && typeof it.seq === 'number'
+      && typeof it.prompt === 'string' && typeof it.response === 'string'
+    ))
+    .map(it => ({ turn: it.turn as number, seq: it.seq as number, prompt: it.prompt as string, response: it.response as string }))
+}
+
+/** Collect a complete `FleetSnapshot` from all mounted host services and session projections. */
+export async function collectFleetSnapshot(
+  ctx: Context,
+  agent: Agent | undefined,
+  projections: Readonly<Record<string, unknown>> = {},
+  cwd: string = '',
+  locale: UiLocale = 'zh-CN',
+  activeWorkflows: readonly WorkflowRunRow[] = [],
+): Promise<FleetSnapshot> {
+  const [mcpServers, activeGoal, todos, jobs, turnOutline, actionCards, subagentCapacity] = [
+    collectMcpServers(ctx), collectActiveGoal(ctx, agent, projections),
+    collectTodos(projections), collectJobs(ctx, agent?.session.id), collectTurnOutline(projections),
+    collectActionCards(ctx, agent, projections), collectSubagentCapacity(ctx, agent),
+  ]
+  const { teamEnabled, teamTasks } = collectTeamState(ctx, agent, projections)
+  const [pluginBundles, skills, subagents, schedules, workspaceChanges, deliverables, marketPlugins] = await Promise.all([
+    collectPluginBundles(ctx, locale), collectSkills(ctx, cwd),
+    collectSubagents(ctx, agent, projections, locale), collectSchedules(ctx), collectWorkspaceChanges(ctx, agent?.session),
+    collectDeliverables(agent?.session, cwd), queryMarketRowsSafe(ctx, '', locale),
+  ])
+  return {
+    mcpServers, pluginBundles, skills, activeGoal, todos, jobs, subagents, schedules, workspaceChanges, turnOutline,
+    deliverables, actionCards, workflows: [...activeWorkflows], teamTasks, teamEnabled,
+    ...(subagentCapacity !== undefined ? { subagentCapacity } : {}),
+    marketPlugins,
+  }
+}
+
+/** Compute `ContextMeterView` from `tokenUsage`/`contextPressure`/`contextBreakdown`/`sessionStats` (`0` fake `$` cost). */
+export function computeContextMeterView(
+  ctx: Context,
+  session: Session | undefined,
+  projections: Readonly<Record<string, unknown>>,
+  knownContextWindow?: number,
+  fallbackTranscriptTokens = 0,
+  _activeRoute?: { readonly provider: string; readonly model: string },
+): ContextMeterView {
+  const rawUsage = isPlainRecord(projections.tokenUsage) ? projections.tokenUsage : undefined
+  const rawPressure = isPlainRecord(projections.contextPressure) ? projections.contextPressure : undefined
+  const rawBreakdownOuter = isPlainRecord(projections.contextBreakdown) ? projections.contextBreakdown : undefined
+  const rawBreakdown = isPlainRecord(rawBreakdownOuter?.breakdown) ? rawBreakdownOuter.breakdown : rawBreakdownOuter
+  const rawStats = isPlainRecord(projections.sessionStats) ? projections.sessionStats : undefined
+
+  const tokenMeter = safeCtxGet<TokenMeter>(ctx, 'tokenMeter')
+  const meterPressure = session !== undefined && tokenMeter !== undefined && typeof tokenMeter.contextPressure === 'function'
+    ? safeTry(() => tokenMeter.contextPressure(session), undefined) : undefined
+  const meterMeasurement = session !== undefined && tokenMeter !== undefined && typeof tokenMeter.measure === 'function'
+    ? safeTry(() => tokenMeter.measure(session), undefined) : undefined
+
+  const uncachedIn = typeof rawUsage?.uncachedInputTokens === 'number' ? rawUsage.uncachedInputTokens : undefined
+  const cacheRead = typeof rawUsage?.cacheReadTokens === 'number' ? rawUsage.cacheReadTokens : 0
+  const cacheWrite = typeof rawUsage?.cacheWriteTokens === 'number' ? rawUsage.cacheWriteTokens : 0
+  const hasCache = rawUsage !== undefined && (typeof rawUsage.cacheReadTokens === 'number' || typeof rawUsage.cacheWriteTokens === 'number')
+  const cachedTokens = hasCache ? cacheRead + cacheWrite : undefined
+  const inputTokens = uncachedIn !== undefined ? uncachedIn + cacheRead + cacheWrite : undefined
+  const outputTokens = typeof rawUsage?.outputTokens === 'number' ? rawUsage.outputTokens : undefined
+
+  const hasProjected = typeof rawPressure?.projectedTokens === 'number'
+  const hasMeasured = !hasProjected && (
+    typeof rawPressure?.pressureTokens === 'number'
+    || typeof meterPressure?.pressureTokens === 'number'
+    || typeof meterMeasurement?.totalTokens === 'number'
+  )
+  const pressureSource: ContextMeterView['pressureSource'] = hasProjected
+    ? 'projected'
+    : (hasMeasured ? 'measured' : 'usage')
+
+  const projectedPressure = hasProjected
+    ? (rawPressure!.projectedTokens as number)
+    : (typeof rawPressure?.pressureTokens === 'number' ? rawPressure.pressureTokens : meterPressure?.pressureTokens)
+  const usageSum = (inputTokens ?? 0) + (outputTokens ?? 0)
+  const totalTokens = Math.max(0, projectedPressure ?? meterMeasurement?.totalTokens ?? (usageSum > 0 ? usageSum : fallbackTranscriptTokens))
+
+  const contextWindow = (typeof rawPressure?.contextWindow === 'number' && rawPressure.contextWindow > 0 ? rawPressure.contextWindow : undefined)
+    ?? (typeof meterPressure?.contextWindow === 'number' && meterPressure.contextWindow > 0 ? meterPressure.contextWindow : undefined)
+    ?? (typeof knownContextWindow === 'number' && knownContextWindow > 0 ? knownContextWindow : undefined)
+
+  const percentUsed = contextWindow !== undefined ? Math.min(100, Math.round((totalTokens / contextWindow) * 1000) / 10) : 0
+  const remainingTokens = contextWindow !== undefined ? Math.max(0, contextWindow - totalTokens) : undefined
+  const percentRemaining = contextWindow !== undefined ? Math.max(0, Math.round((100 - percentUsed) * 10) / 10) : undefined
+
+  const breakdown = (
+    rawBreakdown !== undefined
+    && typeof rawBreakdown.systemTokens === 'number'
+    && typeof rawBreakdown.toolsTokens === 'number'
+    && typeof rawBreakdown.messageTokens === 'number'
+  )
+    ? {
+      systemTokens: rawBreakdown.systemTokens,
+      toolsTokens: rawBreakdown.toolsTokens,
+      messageTokens: rawBreakdown.messageTokens,
+    }
+    : undefined
+
+  const hasUsageFields = rawUsage !== undefined && (
+    typeof rawUsage.uncachedInputTokens === 'number'
+    || typeof rawUsage.cacheReadTokens === 'number'
+    || typeof rawUsage.cacheWriteTokens === 'number'
+    || typeof rawUsage.outputTokens === 'number'
+  )
+  let usage: ContextMeterView['usage']
+  if (hasUsageFields && rawUsage !== undefined) {
+    const uIn = typeof rawUsage.uncachedInputTokens === 'number' ? rawUsage.uncachedInputTokens : 0
+    const cRead = typeof rawUsage.cacheReadTokens === 'number' ? rawUsage.cacheReadTokens : 0
+    const cWrite = typeof rawUsage.cacheWriteTokens === 'number' ? rawUsage.cacheWriteTokens : 0
+    const outTok = typeof rawUsage.outputTokens === 'number' ? rawUsage.outputTokens : 0
+    const totalPromptInput = uIn + cRead + cWrite
+    const cacheHitPercent = totalPromptInput > 0
+      ? Math.round((cRead / totalPromptInput) * 1000) / 10
+      : undefined
+    usage = {
+      uncachedInputTokens: uIn,
+      cacheReadTokens: cRead,
+      cacheWriteTokens: cWrite,
+      outputTokens: outTok,
+      ...(cacheHitPercent !== undefined ? { cacheHitPercent } : {}),
+    }
+  }
+
+  let sessionStats: ContextMeterView['sessionStats']
+  if (rawStats !== undefined && typeof rawStats.turns === 'number' && typeof rawStats.steps === 'number') {
+    const turns = rawStats.turns
+    const steps = rawStats.steps
+    const llmMs = typeof rawStats.llmMs === 'number' ? rawStats.llmMs : 0
+    const toolMs = typeof rawStats.toolMs === 'number' ? rawStats.toolMs : 0
+    const ttftMs = typeof rawStats.ttftMs === 'number' ? rawStats.ttftMs : 0
+    const ttftSteps = typeof rawStats.ttftSteps === 'number' ? rawStats.ttftSteps : 0
+    const decodeMs = typeof rawStats.decodeMs === 'number' ? rawStats.decodeMs : 0
+    const decodeTokens = typeof rawStats.decodeTokens === 'number' ? rawStats.decodeTokens : 0
+    const avgTtftMs = ttftSteps > 0 ? Math.round(ttftMs / ttftSteps) : undefined
+    const decodeTokPerSec = decodeMs > 0 && decodeTokens > 0
+      ? Math.round((decodeTokens / (decodeMs / 1000)) * 10) / 10
+      : undefined
+    sessionStats = {
+      turns, steps, llmMs, toolMs, ttftMs, ttftSteps, decodeMs, decodeTokens,
+      ...(avgTtftMs !== undefined ? { avgTtftMs } : {}),
+      ...(decodeTokPerSec !== undefined ? { decodeTokPerSec } : {}),
+    }
+  }
+
+  return {
+    totalTokens,
+    percentUsed,
+    pressureSource,
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(remainingTokens !== undefined ? { remainingTokens } : {}),
+    ...(percentRemaining !== undefined ? { percentRemaining } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+    ...(breakdown !== undefined ? { breakdown } : {}),
+    ...(usage !== undefined ? { usage } : {}),
+    ...(sessionStats !== undefined ? { sessionStats } : {}),
+  }
+}
+
+function enrichSessionHeaderMeta(
+  header: unknown, archivedSet: ReadonlySet<string>, pinnedSet: ReadonlySet<string>, sid: string,
+): Pick<SessionSummaryItem, 'archived' | 'pinned' | 'parentSessionId' | 'origin'> {
+  const rec = isPlainRecord(header) ? header : {}
+  const parentSessionId = typeof rec.parentSession === 'string'
+    ? rec.parentSession
+    : (typeof rec.parentSessionId === 'string' ? rec.parentSessionId : undefined)
+  const origin = typeof rec.origin === 'string' ? rec.origin : undefined
+  return {
+    archived: archivedSet.has(sid),
+    pinned: pinnedSet.has(sid),
+    ...(parentSessionId !== undefined ? { parentSessionId } : {}),
+    ...(origin !== undefined ? { origin } : {}),
+  }
+}
+
+function isHiddenSessionOrigin(header: unknown): boolean {
+  if (!isPlainRecord(header)) return false
+  return header.origin === 'subagent' || header.origin === 'side'
+}
+
+function resolveSessionUpdatedAt(
+  createdAt: number,
+  recordLike: unknown,
+  liveSess: Session | undefined,
+  sessionQuery: SessionQueryEngine | undefined,
+  projectionsSvc: SessionProjectionRegistry | undefined,
+): number {
+  let lastPromptAt: number | undefined
+  if (isPlainRecord(recordLike)) {
+    if (typeof recordLike.lastPromptAt === 'number' && Number.isFinite(recordLike.lastPromptAt)) {
+      lastPromptAt = recordLike.lastPromptAt
+    } else if (typeof recordLike.updatedAt === 'number' && Number.isFinite(recordLike.updatedAt)) {
+      lastPromptAt = recordLike.updatedAt
+    } else if (isPlainRecord(recordLike.header) && typeof recordLike.header.lastPromptAt === 'number' && Number.isFinite(recordLike.header.lastPromptAt)) {
+      lastPromptAt = recordLike.header.lastPromptAt
+    }
+  }
+  if (lastPromptAt === undefined && liveSess !== undefined && sessionQuery !== undefined && typeof sessionQuery.getListMetadata === 'function') {
+    const meta = safeTry(() => sessionQuery.getListMetadata(liveSess), undefined)
+    if (typeof meta?.lastPromptAt === 'number' && Number.isFinite(meta.lastPromptAt)) {
+      lastPromptAt = meta.lastPromptAt
+    }
+  }
+  if (lastPromptAt === undefined && liveSess !== undefined && projectionsSvc !== undefined && typeof projectionsSvc.getProjections === 'function') {
+    const proj = safeTry(() => projectionsSvc.getProjections(liveSess).values as Record<string, unknown>, undefined)
+    const listMeta = isPlainRecord(proj?.sessionListMetadata) ? proj.sessionListMetadata : undefined
+    if (typeof listMeta?.lastPromptAt === 'number' && Number.isFinite(listMeta.lastPromptAt)) {
+      lastPromptAt = listMeta.lastPromptAt
+    }
+  }
+  if (
+    lastPromptAt === undefined
+    && isPlainRecord(recordLike)
+    && isPlainRecord(recordLike.header)
+    && projectionsSvc !== undefined
+    && typeof (projectionsSvc as { getProjectionsFromCache?: unknown }).getProjectionsFromCache === 'function'
+  ) {
+    const cached = safeTry(
+      () => (projectionsSvc as unknown as {
+        getProjectionsFromCache: (header: unknown, keys: readonly string[]) => { values?: Record<string, unknown> } | undefined
+      }).getProjectionsFromCache(recordLike.header, ['sessionListMetadata']),
+      undefined,
+    )
+    const listMeta = isPlainRecord(cached?.values?.sessionListMetadata) ? cached.values.sessionListMetadata : undefined
+    if (typeof listMeta?.lastPromptAt === 'number' && Number.isFinite(listMeta.lastPromptAt)) {
+      lastPromptAt = listMeta.lastPromptAt
+    }
+  }
+  if (lastPromptAt === undefined && liveSess !== undefined) {
+    const inMemoryEvents = safeTry(
+      () => (typeof (liveSess as unknown as { events?: () => readonly SessionEvent[] }).events === 'function'
+        ? (liveSess as unknown as { events: () => readonly SessionEvent[] }).events()
+        : []),
+      [],
+    )
+    for (let i = inMemoryEvents.length - 1; i >= 0; i -= 1) {
+      const ev = inMemoryEvents[i]
+      if (ev?.type === 'user/message' && typeof ev.time === 'number' && Number.isFinite(ev.time)) {
+        lastPromptAt = ev.time
+        break
+      }
+    }
+  }
+  return Math.max(createdAt, lastPromptAt ?? createdAt)
+}
+
+/** Discover recent persisted and live sessions via `ctx.sessionQuery`, `ctx.sessions`, and `ctx.workspaceRegistry`. */
+export async function collectRecentSessions(
+  ctx: Context, projectionsSvc?: SessionProjectionRegistry, currentSession?: Session,
+): Promise<SessionSummaryItem[]> {
+  const currentId = currentSession?.id ?? ''
+  const sessionQuery = safeCtxGet<SessionQueryEngine>(ctx, 'sessionQuery')
+  const workspaceRegistry = safeCtxGet<WorkspaceRegistry>(ctx, 'workspaceRegistry')
+  const archivedSet = new Set<string>(safeTry(() => [...(workspaceRegistry?.archivedSessionIds ?? [])], []))
+  const pinnedSet = new Set<string>(safeTry(() => [...(workspaceRegistry?.pinnedSessionIds ?? [])], []))
+
+  const signal = new AbortController().signal
+  const summaries: SessionSummaryItem[] = []
+  const seenIds = new Set<string>()
+  const readLiveTitle = (sess: Session): string | undefined => {
+    if (projectionsSvc === undefined || typeof projectionsSvc.getProjections !== 'function') return undefined
+    const proj = safeTry(() => projectionsSvc.getProjections(sess).values as Record<string, unknown>, {})
+    return typeof proj.title === 'string' && proj.title.trim().length > 0 ? proj.title.trim() : undefined
+  }
+
+  if (sessionQuery !== undefined && typeof sessionQuery.listSessions === 'function') {
+    const records = await sessionQuery.listSessions(signal).catch(() => undefined)
+    if (records !== undefined) {
+      const visibleRecords = records.filter(rec => !isHiddenSessionOrigin(rec.header))
+      const ids = visibleRecords.map(rec => rec.header.id)
+      const titleById = new Map<string, string>()
+      if (ids.length > 0 && typeof sessionQuery.readTitleSnapshots === 'function') {
+        for (const res of await sessionQuery.readTitleSnapshots(ids, signal).catch(() => [])) {
+          if (res.status === 'fulfilled' && res.value.title?.title) titleById.set(res.sessionId, res.value.title.title)
+        }
+      }
+      for (const rec of visibleRecords) {
+        const sid = rec.header.id
+        seenIds.add(sid)
+        const liveInstance = safeTry(() => ctx.sessions?.get?.(sid), undefined)
+        const title = titleById.get(sid) ?? (liveInstance !== undefined ? readLiveTitle(liveInstance) : undefined) ?? `Session ${sid.slice(0, 12)}`
+        const updatedAt = resolveSessionUpdatedAt(rec.header.createdAt, rec, liveInstance, sessionQuery, projectionsSvc)
+        summaries.push({
+          sessionId: sid, title, createdAt: rec.header.createdAt, updatedAt, live: rec.live, isCurrent: sid === currentId,
+          ...(rec.header.cwd !== undefined ? { cwd: rec.header.cwd } : {}),
+          ...enrichSessionHeaderMeta(rec.header, archivedSet, pinnedSet, sid),
+        })
+      }
+    }
+  }
+  if (typeof ctx.sessions?.list === 'function') {
+    for (const liveSess of [...ctx.sessions.list()]) {
+      if (seenIds.has(liveSess.id) || isHiddenSessionOrigin(liveSess.header)) continue
+      seenIds.add(liveSess.id)
+      const updatedAt = resolveSessionUpdatedAt(liveSess.header.createdAt, liveSess, liveSess, sessionQuery, projectionsSvc)
+      summaries.push({
+        sessionId: liveSess.id, title: readLiveTitle(liveSess) ?? `Session ${liveSess.id.slice(0, 12)}`,
+        createdAt: liveSess.header.createdAt, updatedAt, live: true, isCurrent: liveSess.id === currentId,
+        ...(liveSess.header.cwd !== undefined ? { cwd: liveSess.header.cwd } : {}),
+        ...enrichSessionHeaderMeta(liveSess.header, archivedSet, pinnedSet, liveSess.id),
+      })
+    }
+  }
+  if (currentSession !== undefined && !seenIds.has(currentId) && !isHiddenSessionOrigin(currentSession.header)) {
+    const updatedAt = resolveSessionUpdatedAt(currentSession.header.createdAt, currentSession, currentSession, sessionQuery, projectionsSvc)
+    summaries.unshift({
+      sessionId: currentId, title: readLiveTitle(currentSession) ?? `Session ${currentId.slice(0, 12)}`,
+      createdAt: currentSession.header.createdAt, updatedAt, live: true, isCurrent: true,
+      ...(currentSession.header.cwd !== undefined ? { cwd: currentSession.header.cwd } : {}),
+      ...enrichSessionHeaderMeta(currentSession.header, archivedSet, pinnedSet, currentId),
+    })
+  }
+  summaries.sort((a, b) => {
+    if (pinnedSet.size > 0 && Boolean(a.pinned) !== Boolean(b.pinned)) {
+      return a.pinned ? -1 : 1
+    }
+    return (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt)
+  })
+  return summaries
+}
+
+/** Search sessions via `ctx.sessionQuery.searchSessions`/`searchEvents`, falling back cleanly when disabled. */
+export async function searchSessionsAction(
+  ctx: Context,
+  projectionsSvc: SessionProjectionRegistry | undefined,
+  currentSession: Session,
+  query: string,
+): Promise<readonly SessionSummaryItem[]> {
+  const allSessions = await collectRecentSessions(ctx, projectionsSvc, currentSession)
+  const cleanQuery = query.trim()
+  if (cleanQuery.length === 0) return allSessions
+
+  const byId = new Map(allSessions.map(item => [item.sessionId, item]))
+  const lower = cleanQuery.toLowerCase()
+  const substringMatches = allSessions.filter(
+    s => s.title.toLowerCase().includes(lower)
+      || s.sessionId.toLowerCase().includes(lower)
+      || (s.cwd?.toLowerCase().includes(lower) ?? false),
+  )
+
+  const sessionQuery = safeCtxGet<SessionQueryEngine>(ctx, 'sessionQuery')
+  if (sessionQuery === undefined) return substringMatches
+  const signal = new AbortController().signal
+
+  if (typeof sessionQuery.searchSessions === 'function') {
+    try {
+      const page = await sessionQuery.searchSessions({ query: cleanQuery, limit: 50 }, { signal })
+      const results: SessionSummaryItem[] = []
+      const seen = new Set<string>()
+      for (const hit of page.items ?? []) {
+        if (isHiddenSessionOrigin(hit.header)) continue
+        const sid = hit.header.id
+        seen.add(sid)
+        const base = byId.get(sid)
+        const snippet = typeof hit.bestMatch?.snippet === 'string' && hit.bestMatch.snippet.trim().length > 0
+          ? hit.bestMatch.snippet.trim()
+          : undefined
+        if (base !== undefined) {
+          results.push({ ...base, ...(snippet !== undefined ? { snippet } : {}) })
+        } else {
+          results.push({
+            sessionId: sid,
+            title: `Session ${sid.slice(0, 12)}`,
+            createdAt: hit.header.createdAt,
+            updatedAt: hit.header.createdAt,
+            live: hit.live,
+            isCurrent: sid === currentSession.id,
+            ...(hit.header.cwd !== undefined ? { cwd: hit.header.cwd } : {}),
+            ...(snippet !== undefined ? { snippet } : {}),
+          })
+        }
+      }
+      for (const sub of substringMatches) {
+        if (!seen.has(sub.sessionId)) {
+          seen.add(sub.sessionId)
+          results.push(sub)
+        }
+      }
+      return results
+    } catch {
+      // Fall through to searchEvents or title/id/cwd substring filter when search is disabled.
+    }
+  }
+
+  if (typeof sessionQuery.searchEvents === 'function') {
+    try {
+      const evPage = await sessionQuery.searchEvents({ sessionId: currentSession.id, query: cleanQuery, limit: 5 }, { signal })
+      const firstHit = evPage.items?.[0]
+      if (firstHit !== undefined && typeof firstHit.snippet === 'string') {
+        const curBase = byId.get(currentSession.id)
+        if (curBase !== undefined) {
+          const rest = substringMatches.filter(s => s.sessionId !== currentSession.id)
+          return [{ ...curBase, snippet: firstHit.snippet.trim() }, ...rest]
+        }
+      }
+    } catch {
+      // Fall back to substring matches.
+    }
+  }
+
+  return substringMatches
+}
+
+interface SessionControllerLike {
+  rename?: (req: { sessionId: SessionId; title: string }) => Promise<{ title?: string } | void>
+  fork?: (req: { sessionId: SessionId; atSeq?: number }) => Promise<{ sessionId?: string } | string>
+}
+
+interface SessionTitleLike {
+  rename?: (session: Session, title: string) => { readonly title: string; readonly eventSeq?: number }
+}
+
+/** Rename a session via `ctx.sessionController.rename` or `ctx.sessionTitle.rename`. */
+export async function renameSessionAction(
+  ctx: Context, sessionId: string, title: string,
+): Promise<FleetActionOutcome<string>> {
+  const cleanId = sessionId.trim()
+  const cleanTitle = title.trim()
+  if (cleanId.length === 0) return { ok: false, error: '会话 ID 不能为空。' }
+  if (cleanTitle.length === 0) return { ok: false, error: '会话标题不能为空。' }
+
+  const sessionController = safeCtxGet<SessionControllerLike>(ctx, 'sessionController')
+  if (sessionController !== undefined && typeof sessionController.rename === 'function') {
+    try {
+      const res = await sessionController.rename({ sessionId: SessionId(cleanId), title: cleanTitle })
+      const accepted = isPlainRecord(res) && typeof res.title === 'string' ? res.title : cleanTitle
+      return { ok: true, value: accepted, toast: `已重命名会话为 ${accepted}` }
+    } catch (error) {
+      return { ok: false, error: `重命名会话失败：${errorMessageText(error)}` }
+    }
+  }
+
+  const sessionTitle = safeCtxGet<SessionTitleLike>(ctx, 'sessionTitle')
+  if (sessionTitle === undefined || typeof sessionTitle.rename !== 'function') {
+    return { ok: false, error: '当前宿主未挂载会话标题服务（ctx.sessionTitle）。' }
+  }
+  try {
+    const liveSess = safeTry(() => ctx.sessions?.get?.(SessionId(cleanId)), undefined)
+    if (liveSess !== undefined) {
+      const accepted = sessionTitle.rename(liveSess, cleanTitle)
+      if (typeof ctx.sessions?.flush === 'function') await ctx.sessions.flush(liveSess).catch(() => false)
+      return { ok: true, value: accepted.title, toast: `已重命名会话为 ${accepted.title}` }
+    }
+    if (typeof ctx.agents?.resume === 'function') {
+      const tempHandle = await ctx.agents.resume({ resumeSessionId: SessionId(cleanId) })
+      try {
+        const accepted = sessionTitle.rename(tempHandle.agent.session, cleanTitle)
+        if (typeof ctx.sessions?.flush === 'function') await ctx.sessions.flush(tempHandle.agent.session).catch(() => false)
+        return { ok: true, value: accepted.title, toast: `已重命名会话为 ${accepted.title}` }
+      } finally {
+        await tempHandle.dispose().catch(() => {})
+      }
+    }
+    return { ok: false, error: `找不到活动会话 ${cleanId}。` }
+  } catch (error) {
+    return { ok: false, error: `重命名会话失败：${errorMessageText(error)}` }
+  }
+}
+
+function resolveForkBoundary(events: readonly SessionEvent[], atSeq: number | undefined): ReturnType<typeof SessionSeq> | undefined {
+  if (atSeq !== undefined) {
+    const matched = events.find(ev => ev.seq === atSeq)
+    return matched !== undefined ? SessionSeq(atSeq) : undefined
+  }
+  let lastTurnEnd: SessionEvent | undefined
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (events[i]?.type === 'turn/end') {
+      lastTurnEnd = events[i]
+      break
+    }
+  }
+  if (lastTurnEnd !== undefined) {
+    let boundary = lastTurnEnd.seq
+    for (const next of events) {
+      if (next.seq <= lastTurnEnd.seq) continue
+      if (
+        next.type === 'turn/start'
+        || (next.type === 'user/message' && (next as unknown as { surfaceOp?: string }).surfaceOp === 'append')
+        || (next as unknown as { type: string }).type === 'agent/inbox/spliced'
+      ) break
+      boundary = next.seq
+    }
+    return boundary
+  }
+  const lastAssistant = [...events].reverse().find(ev => ev.type === 'assistant/message')
+  return lastAssistant !== undefined ? lastAssistant.seq : undefined
+}
+
+/**
+ * Build live property getters `{ get provider(), get model(), get reasoningEffort() }`
+ * backed by `ctx.agentDefaultModel.currentSelection()` (omitting `'off'` on `OFF_HIDDEN_PROVIDERS`
+ * unless the model's explicit `defaultEffort === 'off'`).
+ */
+export function buildLiveDefaultAgentOptions(ctx: Context): AgentOptions | undefined {
+  const defaults = safeCtxGet<AgentDefaultModelConfig>(ctx, 'agentDefaultModel')
+  if (defaults === undefined || typeof defaults.currentSelection !== 'function') return undefined
+  const initialProbe = safeTry(() => defaults.currentSelection(), undefined)
+  if (initialProbe === undefined || initialProbe.provider.length === 0 || initialProbe.model.length === 0) {
+    return undefined
+  }
+  return {
+    get provider(): string {
+      return safeTry(() => defaults.currentSelection()?.provider ?? '', '')
+    },
+    get model(): string {
+      return safeTry(() => defaults.currentSelection()?.model ?? '', '')
+    },
+    get reasoningEffort(): ReasoningEffortId | undefined {
+      const sel = safeTry(() => defaults.currentSelection(), undefined)
+      if (sel === undefined || sel.reasoningEffort === undefined) return undefined
+      const effStr = String(sel.reasoningEffort)
+      if (effStr.length === 0) return undefined
+      if (effStr === 'off' && OFF_HIDDEN_PROVIDERS.has(sel.provider)) {
+        return undefined
+      }
+      return brandString<ReasoningEffortId>(effStr)
+    },
+  }
+}
+
+/** Fork a session from `atSeq` or latest completed turn via `sessionController` or `sessionQuery` + `data.fork`. */
+export async function forkSessionAction(
+  ctx: Context, sourceSessionId: string, atSeq?: number,
+): Promise<FleetActionOutcome<ForkedSessionOutcome>> {
+  const cleanSourceId = sourceSessionId.trim()
+  if (cleanSourceId.length === 0) return { ok: false, error: '源会话 ID 不能为空。' }
+  if (atSeq !== undefined && (!Number.isSafeInteger(atSeq) || atSeq < 0)) {
+    return { ok: false, error: `分叉事件${localizeStatusEnum('seq', 'zh-CN')}必须为非负整数。` }
+  }
+
+  const sessionController = safeCtxGet<SessionControllerLike>(ctx, 'sessionController')
+  if (sessionController !== undefined && typeof sessionController.fork === 'function') {
+    try {
+      const res = await sessionController.fork({
+        sessionId: SessionId(cleanSourceId),
+        ...(atSeq !== undefined ? { atSeq } : {}),
+      })
+      const childId = typeof res === 'string'
+        ? res
+        : (isPlainRecord(res) && typeof res.sessionId === 'string' ? res.sessionId : '')
+      if (childId.length === 0) return { ok: false, error: '分叉会话未返回有效的新会话 ID。' }
+      return { ok: true, value: { sessionId: childId }, toast: `已分叉新会话 ${childId.slice(0, 12)}` }
+    } catch (error) {
+      return { ok: false, error: `分叉会话失败：${errorMessageText(error)}` }
+    }
+  }
+
+  const liveSess = safeTry(() => ctx.sessions?.get?.(SessionId(cleanSourceId)), undefined)
+  if (liveSess !== undefined && typeof ctx.sessions?.flush === 'function') {
+    await ctx.sessions.flush(liveSess).catch(() => false)
+  }
+
+  const sessionQuery = safeCtxGet<SessionQueryEngine>(ctx, 'sessionQuery')
+  let observed: Awaited<ReturnType<SessionQueryEngine['observeSession']>> | undefined
+  try {
+    if (sessionQuery !== undefined && typeof sessionQuery.observeSession === 'function') {
+      observed = await sessionQuery.observeSession(SessionId(cleanSourceId))
+    }
+    const events: readonly SessionEvent[] = observed !== undefined
+      ? observed.events
+      : (liveSess !== undefined ? await liveSess.readEvents() : [])
+    const sourceHeader = observed?.header ?? liveSess?.header
+    const forkableData = (observed?.data ?? (liveSess as unknown as { data?: ForkableSessionData } | undefined)?.data) as
+      | (ForkableSessionData & { fork?: (id: SessionId, opts: { at: ReturnType<typeof SessionSeq>; meta: Record<string, unknown> }) => Promise<ForkableSessionData> })
+      | undefined
+    if (forkableData === undefined || typeof forkableData.fork !== 'function') {
+      return { ok: false, error: '当前宿主会话存储不支持精确事件前缀分叉（data.fork）。' }
+    }
+    const boundary = resolveForkBoundary(events, atSeq)
+    if (boundary === undefined) {
+      return {
+        ok: false,
+        error: atSeq === undefined ? '当前会话尚无已完成轮次可分叉。' : `找不到指定的事件序号 #${String(atSeq)}。`,
+      }
+    }
+    const childId = SessionId(`tui-fork-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`)
+    const childData = await forkableData.fork(childId, { at: boundary, meta: {} })
+    const liveAgentOpts = buildLiveDefaultAgentOptions(ctx)
+    let handle: AgentHandle | undefined
+    if (typeof ctx.agents?.createFromData === 'function') {
+      handle = await ctx.agents.createFromData(childData, {
+        mode: 'create',
+        ...(liveAgentOpts !== undefined ? { agentOptions: liveAgentOpts } : {}),
+        setup(agentCtx) { installModelSelection(agentCtx) },
+      })
+    }
+    const workspaceRegistry = safeCtxGet<WorkspaceRegistry>(ctx, 'workspaceRegistry')
+    if (workspaceRegistry !== undefined && sourceHeader?.cwd !== undefined && typeof workspaceRegistry.create === 'function') {
+      const ws = await workspaceRegistry.create(sourceHeader.cwd).catch(() => undefined)
+      if (ws !== undefined && typeof ws.attachSession === 'function') {
+        await ws.attachSession(childId).catch(() => undefined)
+      }
+    }
+    return {
+      ok: true,
+      value: { sessionId: childId, ...(handle !== undefined ? { handle } : {}) },
+      toast: `已分叉新会话 ${childId.slice(0, 12)}`,
+    }
+  } catch (error) {
+    return { ok: false, error: `分叉会话失败：${errorMessageText(error)}` }
+  } finally {
+    if (observed !== undefined) {
+      safeTry(() => (observed as unknown as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.(), undefined)
+    }
+  }
+}
+
+/** Archive or unarchive a session via `ctx.workspaceRegistry`. */
+export async function archiveSessionAction(
+  ctx: Context, sessionId: string, archived: boolean,
+): Promise<FleetActionOutcome> {
+  const cleanId = sessionId.trim()
+  if (cleanId.length === 0) return { ok: false, error: '会话 ID 不能为空。' }
+  const workspaceRegistry = safeCtxGet<WorkspaceRegistry>(ctx, 'workspaceRegistry')
+  if (workspaceRegistry === undefined) return { ok: false, error: '当前宿主未挂载工作区注册表（ctx.workspaceRegistry）。' }
+  try {
+    if (archived) {
+      await workspaceRegistry.archiveSession(SessionId(cleanId), { stopActivity: true })
+      return { ok: true, value: undefined, toast: `已归档会话 ${cleanId.slice(0, 12)}` }
+    }
+    await workspaceRegistry.unarchiveSession(SessionId(cleanId))
+    return { ok: true, value: undefined, toast: `已取消归档会话 ${cleanId.slice(0, 12)}` }
+  } catch (error) {
+    return { ok: false, error: `${archived ? '归档' : '取消归档'}会话失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Pin or unpin a session via `ctx.workspaceRegistry`. */
+export async function pinSessionAction(
+  ctx: Context, sessionId: string, pinned: boolean,
+): Promise<FleetActionOutcome> {
+  const cleanId = sessionId.trim()
+  if (cleanId.length === 0) return { ok: false, error: '会话 ID 不能为空。' }
+  const workspaceRegistry = safeCtxGet<WorkspaceRegistry>(ctx, 'workspaceRegistry')
+  if (workspaceRegistry === undefined) return { ok: false, error: '当前宿主未挂载工作区注册表（ctx.workspaceRegistry）。' }
+  try {
+    if (pinned) {
+      await workspaceRegistry.pinSession(SessionId(cleanId))
+      return { ok: true, value: undefined, toast: `已置顶会话 ${cleanId.slice(0, 12)}` }
+    }
+    await workspaceRegistry.unpinSession(SessionId(cleanId))
+    return { ok: true, value: undefined, toast: `已取消置顶会话 ${cleanId.slice(0, 12)}` }
+  } catch (error) {
+    return { ok: false, error: `${pinned ? '置顶' : '取消置顶'}会话失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Steer or continue a continuable child subagent via `ctx.subagents.prompt` or `ctx.subagents.sendMessage`. */
+export async function steerSubagentAction(
+  ctx: Context, agent: Agent | undefined, childSessionId: string, text: string,
+): Promise<FleetActionOutcome> {
+  const cleanChildId = childSessionId.trim()
+  const cleanText = text.trim()
+  if (cleanChildId.length === 0) return { ok: false, error: '子代理会话 ID 不能为空。' }
+  if (cleanText.length === 0) return { ok: false, error: '发送给子代理的引导消息不能为空。' }
+  const subagentsSvc = safeCtxGet<SubagentRuntime>(ctx, 'subagents')
+  if (subagentsSvc === undefined) return { ok: false, error: '当前宿主未挂载子代理运行时（ctx.subagents）。' }
+  const signal = new AbortController().signal
+  try {
+    if (typeof subagentsSvc.prompt === 'function') {
+      await subagentsSvc.prompt({
+        requestId: brandString<SubagentPromptRequestId>(`tui-sub-${randomUUID()}`),
+        childSessionId: SessionId(cleanChildId),
+        delivery: 'steer',
+        content: [{ type: 'text', text: cleanText }],
+      }, signal)
+      return { ok: true, value: undefined, toast: `已向子代理 ${cleanChildId.slice(0, 12)} 发送引导指令` }
+    }
+    if (agent !== undefined && typeof subagentsSvc.sendMessage === 'function') {
+      await subagentsSvc.sendMessage(agent, SessionId(cleanChildId), [{ type: 'text', text: cleanText }], { signal })
+      return { ok: true, value: undefined, toast: `已向子代理 ${cleanChildId.slice(0, 12)} 发送消息` }
+    }
+    return { ok: false, error: '当前子代理服务不支持交互式消息引导。' }
+  } catch (error) {
+    return { ok: false, error: `引导子代理失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Interrupt a running child subagent via `ctx.subagents.interruptByUser`. */
+export function interruptSubagentAction(ctx: Context, childSessionId: string): FleetActionOutcome {
+  const cleanChildId = childSessionId.trim()
+  if (cleanChildId.length === 0) return { ok: false, error: '子代理会话 ID 不能为空。' }
+  const subagentsSvc = safeCtxGet<SubagentRuntime>(ctx, 'subagents')
+  if (subagentsSvc === undefined || typeof subagentsSvc.interruptByUser !== 'function') {
+    return { ok: false, error: '当前宿主未挂载子代理中断接口（ctx.subagents.interruptByUser）。' }
+  }
+  try {
+    subagentsSvc.interruptByUser(SessionId(cleanChildId))
+    return { ok: true, value: undefined, toast: `已中断子代理 ${cleanChildId.slice(0, 12)}` }
+  } catch (error) {
+    return { ok: false, error: `中断子代理失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Enable or disable Agent Team mode on the active root session via `ctx.agentTeams.setEnabled`. */
+export async function setAgentTeamEnabledAction(
+  ctx: Context, agent: Agent | undefined, enabled: boolean,
+): Promise<FleetActionOutcome> {
+  if (agent === undefined) return { ok: false, error: '当前无活动会话。' }
+  const teamSvc = safeCtxGet<TeamService>(ctx, 'agentTeams')
+  if (teamSvc === undefined || typeof teamSvc.setEnabled !== 'function') {
+    return { ok: false, error: '当前宿主未挂载 Agent Team 服务（ctx.agentTeams）。' }
+  }
+  try {
+    await teamSvc.setEnabled(agent, enabled)
+    return { ok: true, value: undefined, toast: enabled ? '已启用 Agent Team 协作模式' : '已关闭 Agent Team 协作模式' }
+  } catch (error) {
+    return { ok: false, error: `切换 Agent Team 模式失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Search configured `ctx.pluginMarket` indexes safely. */
+export async function searchPluginMarketAction(
+  ctx: Context, query: string, locale: UiLocale = 'zh-CN',
+): Promise<FleetActionOutcome<readonly PluginMarketRow[]>> {
+  const marketSvc = safeCtxGet<PluginMarketLike>(ctx, 'pluginMarket')
+  if (
+    marketSvc === undefined
+    || typeof marketSvc.listIndexes !== 'function'
+    || (typeof marketSvc.query !== 'function' && typeof marketSvc.search !== 'function')
+  ) {
+    return { ok: false, error: '当前运行配置未启用插件市场服务（ctx.pluginMarket）。' }
+  }
+  try {
+    const rows = await queryMarketRowsSafe(ctx, query, locale)
+    return { ok: true, value: rows }
+  } catch (error) {
+    return { ok: false, error: `搜索插件市场失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Trigger a verb (`dismiss`, `enable`, `create`, etc.) on an `ActionCardRow` via `ctx.actionCards.act`. */
+export async function triggerActionCardAction(
+  ctx: Context, agent: Agent | undefined, cardId: string, verb: string, locale: UiLocale = 'zh-CN',
+): Promise<FleetActionOutcome> {
+  if (agent === undefined) return { ok: false, error: '当前无活动会话。' }
+  const cleanCardId = cardId.trim()
+  const cleanVerb = verb.trim()
+  if (cleanCardId.length === 0 || cleanVerb.length === 0) return { ok: false, error: '推荐卡片 ID 与操作动作不能为空。' }
+  const svc = safeCtxGet<ActionCardsServiceLike>(ctx, 'actionCards')
+  if (svc === undefined || typeof svc.act !== 'function') {
+    return { ok: false, error: '当前宿主未挂载推荐卡片服务（ctx.actionCards）。' }
+  }
+  try {
+    const res = await svc.act(agent, cleanCardId, cleanVerb)
+    if (isPlainRecord(res) && (res.status === 'refused' || res.status === 'unconfirmed')) {
+      const reasonText = typeof res.reason === 'string' ? res.reason : localizeStatusEnum(String(res.status), locale)
+      return { ok: false, error: `执行卡片操作失败：${reasonText}` }
+    }
+    return {
+      ok: true,
+      value: undefined,
+      toast: cleanVerb === 'dismiss' ? '已忽略推荐卡片' : `已执行卡片操作：${localizeStatusEnum(cleanVerb, locale)}`,
+    }
+  } catch (error) {
+    return { ok: false, error: `执行卡片操作失败：${errorMessageText(error)}` }
+  }
+}
+
+async function listWorkspaceCandidatesFallback(
+  workspaceRoot: string, rawQuery: string, signal: AbortSignal,
+): Promise<FileReferenceCandidate[]> {
+  signal.throwIfAborted()
+  const normalizedQuery = rawQuery.replace(/\\/g, '/')
+  const cleanRoot = path.resolve(workspaceRoot)
+  const lastSlash = normalizedQuery.lastIndexOf('/')
+  const dirPrefix = lastSlash >= 0 ? normalizedQuery.slice(0, lastSlash) : ''
+  const nameFilter = (lastSlash >= 0 ? normalizedQuery.slice(lastSlash + 1) : normalizedQuery).toLowerCase()
+  const targetDir = path.resolve(cleanRoot, dirPrefix.length > 0 ? dirPrefix : '.')
+  const relativeToRoot = path.relative(cleanRoot, targetDir)
+  if (relativeToRoot.startsWith('..') || path.isAbsolute(relativeToRoot)) return []
+
+  const dirents = await readdir(targetDir, { withFileTypes: true }).catch(() => undefined)
+  if (dirents === undefined) return []
+  signal.throwIfAborted()
+
+  const allowHidden = nameFilter.startsWith('.')
+  const matched: Array<{ candidate: FileReferenceCandidate; startsWithQuery: boolean }> = []
+  for (const dirent of dirents) {
+    const entryName = dirent.name
+    if (IGNORED_FALLBACK_DIRS.has(entryName) || (!allowHidden && entryName.startsWith('.'))) continue
+    const lowerName = entryName.toLowerCase()
+    if (nameFilter.length > 0 && !lowerName.includes(nameFilter)) continue
+    const relPosix = relativeToRoot.length > 0 ? `${relativeToRoot.split(path.sep).join('/')}/${entryName}` : entryName
+    const kind: FileReferenceCandidate['kind'] = dirent.isDirectory() ? 'directory' : 'file'
+    matched.push({ candidate: { path: relPosix, kind }, startsWithQuery: nameFilter.length === 0 || lowerName.startsWith(nameFilter) })
+  }
+  matched.sort((a, b) => (
+    a.startsWithQuery !== b.startsWithQuery
+      ? (a.startsWithQuery ? -1 : 1)
+      : (a.candidate.kind !== b.candidate.kind ? (a.candidate.kind === 'directory' ? -1 : 1) : a.candidate.path.localeCompare(b.candidate.path))
+  ))
+  return matched.slice(0, MAX_FALLBACK_FILE_SUGGESTIONS).map(item => item.candidate)
+}
+
+interface SessionReferencesLike {
+  listCandidates?: (
+    agent: Agent,
+    query?: string,
+    limit?: number,
+    signal?: AbortSignal,
+  ) => Promise<ReadonlyArray<{ readonly sessionId: string; readonly label?: string; readonly displayTitle?: string }>>
+}
+
+/** Encode a `sessionId` string into an upstream-canonical `dsh-session:<base64url(JSON.stringify(sessionId))>` URI. */
+export function encodeCanonicalSessionUri(sessionId: string): string {
+  const payload = Buffer.from(JSON.stringify(sessionId), 'utf8').toString('base64url')
+  return `dsh-session:${payload}`
+}
+
+/** Format a cross-session reference into an upstream-canonical `@[label](dsh-session:...)` Markdown mention. */
+export function formatCanonicalSessionMention(sessionId: string, label?: string): string {
+  const cleanLabel = (label && label.trim().length > 0 ? label.trim() : sessionId).replace(/[\\\]]/gu, m => `\\${m}`)
+  return `@[${cleanLabel}](${encodeCanonicalSessionUri(sessionId)})`
+}
+
+/** Query `@file`, `@image`, and `@session:<id>` completion suggestions. */
+export async function queryWorkspaceFileMentions(
+  ctx: Context, agent: Agent, fallbackCwd: string, line: string, cursorCol: number, signal: AbortSignal,
+): Promise<readonly FileMentionSuggestion[]> {
+  const clampedCol = Math.max(0, Math.min(line.length, cursorCol))
+  const token = activeAtToken(line, clampedCol)
+  if (token === undefined) return []
+
+  const isSessionPrefix = token.query.toLowerCase().startsWith('session:')
+  const beforeToken = line.slice(0, clampedCol - token.prefix.length)
+  const afterCursor = line.slice(clampedCol)
+  const suggestions: FileMentionSuggestion[] = []
+
+  if (!isSessionPrefix) {
+    const fileRefService = safeCtxGet<FileReferenceService>(ctx, 'fileReferences')
+    const candidates = await (
+      fileRefService !== undefined && typeof fileRefService.list === 'function'
+        ? fileRefService.list(agent, token.query, signal)
+        : listWorkspaceCandidatesFallback(agent.session.header.cwd ?? fallbackCwd, token.query, signal)
+    ).catch(() => [] as FileReferenceCandidate[])
+    if (signal.aborted) return []
+    for (const candidate of candidates) {
+      const formattedMention = formatFileMention(candidate, token.quoted)
+      if (formattedMention === undefined) continue
+      const needsSpace = candidate.kind === 'file' && (afterCursor.length === 0 || !/^\s/u.test(afterCursor))
+      suggestions.push({ candidate, formattedMention, replacementLine: `${beforeToken}${formattedMention}${needsSpace ? ' ' : ''}${afterCursor}` })
+    }
+  }
+
+  const sessionRefSvc = safeCtxGet<SessionReferencesLike>(ctx, 'sessionReferenceResolver')
+    ?? safeCtxGet<SessionReferencesLike>(ctx, 'sessionReferences')
+  if (isSessionPrefix || (sessionRefSvc !== undefined && typeof sessionRefSvc.listCandidates === 'function')) {
+    const subQuery = isSessionPrefix ? token.query.slice('session:'.length).trim() : token.query.trim()
+    let sessionCandidates: ReadonlyArray<{ readonly sessionId: string; readonly label?: string; readonly displayTitle?: string }> = []
+    if (sessionRefSvc !== undefined && typeof sessionRefSvc.listCandidates === 'function') {
+      sessionCandidates = await sessionRefSvc.listCandidates(agent, subQuery, 10, signal).catch(() => [])
+    } else if (isSessionPrefix) {
+      const lowerSub = subQuery.toLowerCase()
+      const seenSessionIds = new Set<string>([agent.session.id])
+      const fallbackList: Array<{ readonly sessionId: string }> = []
+      const sessionQuery = safeCtxGet<SessionQueryEngine>(ctx, 'sessionQuery')
+      if (sessionQuery !== undefined && typeof sessionQuery.listSessions === 'function') {
+        const records = await sessionQuery.listSessions(signal).catch(() => [])
+        for (const rec of records) {
+          if (isHiddenSessionOrigin(rec.header)) continue
+          const sid = rec.header.id
+          if (seenSessionIds.has(sid)) continue
+          if (lowerSub.length === 0 || sid.toLowerCase().includes(lowerSub) || (rec.header.cwd?.toLowerCase().includes(lowerSub) ?? false)) {
+            seenSessionIds.add(sid)
+            fallbackList.push({ sessionId: sid })
+            if (fallbackList.length >= 10) break
+          }
+        }
+      }
+      if (fallbackList.length < 10 && typeof ctx.sessions?.list === 'function') {
+        for (const s of ctx.sessions.list()) {
+          if (seenSessionIds.has(s.id) || isHiddenSessionOrigin(s.header)) continue
+          if (lowerSub.length === 0 || s.id.toLowerCase().includes(lowerSub)) {
+            seenSessionIds.add(s.id)
+            fallbackList.push({ sessionId: s.id })
+            if (fallbackList.length >= 10) break
+          }
+        }
+      }
+      sessionCandidates = fallbackList
+    }
+    if (!signal.aborted) {
+      const needsSpace = afterCursor.length === 0 || !/^\s/u.test(afterCursor)
+      for (const cand of sessionCandidates) {
+        if (typeof cand.sessionId !== 'string' || cand.sessionId.length === 0) continue
+        const mentionPath = `session:${cand.sessionId}`
+        const displayLabel = cand.displayTitle !== undefined && cand.displayTitle.trim().length > 0
+          ? cand.displayTitle.trim()
+          : (cand.label !== undefined && cand.label.trim().length > 0 ? cand.label.trim() : cand.sessionId)
+        const formattedMention = `@session:${displayLabel}`
+        const canonicalMention = formatCanonicalSessionMention(cand.sessionId, displayLabel)
+        suggestions.push({
+          candidate: { path: mentionPath, kind: 'file' },
+          formattedMention,
+          replacementLine: `${beforeToken}${canonicalMention}${needsSpace ? ' ' : ''}${afterCursor}`,
+        })
+      }
+    }
+  }
+
+  return suggestions
+}
+
+/** Persist one Schemastery plugin config field through `ctx.settings.mutate` (falling back to `ctx.configEditor` for loader-only entries). */
+export async function savePluginConfigFieldOnHost(
+  ctx: Context, pluginEntryRefsById: ReadonlyMap<string, Entry>, entryId: string, fieldPath: readonly string[], rawValue: unknown,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly missingService?: boolean; readonly error: string }> {
+  const configEditor = safeCtxGet<ConfigEditor>(ctx, 'configEditor')
+  const settings = safeCtxGet<SettingsForms>(ctx, 'settings')
+
+  let targetEntry = pluginEntryRefsById.get(entryId)
+    ?? (configEditor !== undefined && typeof configEditor.entries === 'function'
+      ? configEditor.entries().find(item => item.id === entryId || item.options.id === entryId)
+      : undefined)
+  if (targetEntry === undefined) {
+    const loader = safeCtxGet<Loader>(ctx, 'loader')
+    if (loader !== undefined && typeof loader.resolve === 'function') targetEntry = safeTry(() => loader.resolve(entryId), undefined)
+  }
+
+  if (settings !== undefined && typeof settings.describe === 'function' && typeof settings.mutate === 'function') {
+    const candidateNamespaces = new Set<string>([entryId])
+    if (targetEntry?.options?.id) candidateNamespaces.add(targetEntry.options.id)
+    if (targetEntry?.id) candidateNamespaces.add(targetEntry.id)
+    const descriptors = safeTry(() => settings.describe({ redactSecrets: true }), [])
+    const matchedDoc = descriptors.find(doc => candidateNamespaces.has(doc.ns))
+    if (matchedDoc !== undefined) {
+      const op: SettingsPathOp = rawValue === undefined
+        ? { op: 'unset', path: [...fieldPath] }
+        : { op: 'set', path: [...fieldPath], value: rawValue }
+      try {
+        await settings.mutate(matchedDoc.ns, [op], matchedDoc.revision)
+        return { ok: true }
+      } catch (error) {
+        const msg = errorMessageText(error)
+        const nonVolatileFallback = (msg.includes('is not volatile') || msg.includes('has no volatile fields'))
+          && configEditor !== undefined
+          && targetEntry !== undefined
+        if (!nonVolatileFallback) throw error
+      }
+    }
+  }
+
+  if (configEditor === undefined) {
+    return { ok: false, missingService: true, error: '当前宿主未挂载配置编辑器服务（ctx.settings / ctx.configEditor）。' }
+  }
+  if (targetEntry === undefined) return { ok: false, error: `找不到插件配置项：${entryId}` }
+  if (typeof configEditor.edit === 'function') await configEditor.edit(targetEntry, cur => setNestedConfigValue(cur, fieldPath, rawValue))
+  else if (typeof configEditor.editRow === 'function') await configEditor.editRow(targetEntry, cur => setNestedConfigValue(cur, fieldPath, rawValue))
+  return { ok: true }
+}
+
+/** Restart one configured or registered MCP server on `ctx.mcpManager`. */
+export async function restartMcpServerAction(ctx: Context, name: string): Promise<FleetActionOutcome> {
+  const clean = name.trim()
+  if (clean.length === 0) return { ok: false, error: 'MCP 服务名称不能为空。' }
+  const manager = safeCtxGet<McpServerManager>(ctx, 'mcpManager')
+  if (manager === undefined || typeof manager.restart !== 'function') return { ok: false, error: '当前宿主未挂载 MCP 管理服务（ctx.mcpManager）。' }
+  try {
+    await manager.restart(clean)
+    return { ok: true, value: undefined, toast: `已重启 MCP 服务 ${clean}` }
+  } catch (error) {
+    return { ok: false, error: `重启 MCP 服务 ${clean} 失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Enable or disable a plugin bundle with core self-disable protection. */
+export async function setPluginBundleEnabledAction(
+  ctx: Context, name: string, enabled: boolean, knownBundles: readonly PluginBundleRow[],
+): Promise<FleetActionOutcome> {
+  const clean = name.trim()
+  if (clean.length === 0) return { ok: false, error: '插件包名称不能为空。' }
+  if (!enabled) {
+    const protectedReason = knownBundles.find(b => b.name === clean)?.protectedReason ?? resolveProtectedBundleReason(clean)
+    if (protectedReason !== undefined) return { ok: false, error: protectedReason }
+  }
+  const pluginManager = safeCtxGet<PluginManager>(ctx, 'pluginManager')
+  if (pluginManager === undefined || typeof pluginManager.setBundleEnabled !== 'function') {
+    return { ok: false, error: '当前运行配置未启用插件包管理器（ctx.pluginManager）。' }
+  }
+  try {
+    const res = await pluginManager.setBundleEnabled(clean, enabled)
+    if (res.application === 'failed' || res.error !== undefined) {
+      return { ok: false, error: `切换插件包 ${clean} 失败：${res.error?.diagnostic ?? res.error?.code ?? '未知错误'}` }
+    }
+    const suffix = res.application === 'restart-required' ? '（重启后生效）' : ''
+    return { ok: true, value: undefined, toast: `${enabled ? '已启用' : '已禁用'}插件包 ${clean}${suffix}` }
+  } catch (error) {
+    return { ok: false, error: `切换插件包 ${clean} 失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Install a new plugin bundle into the active profile via `ctx.pluginManager`. */
+export async function installPluginBundleAction(ctx: Context, spec: string): Promise<FleetActionOutcome> {
+  const clean = spec.trim()
+  if (clean.length === 0) return { ok: false, error: '请输入要安装的插件包规范（npm 包名、本地路径或 Git 地址）。' }
+  const pluginManager = safeCtxGet<PluginManager>(ctx, 'pluginManager')
+  if (pluginManager === undefined || typeof pluginManager.installBundle !== 'function') {
+    return { ok: false, error: '当前运行配置未启用插件包管理器（ctx.pluginManager）。' }
+  }
+  try {
+    const res = await pluginManager.installBundle(clean, { enabled: true })
+    if (res.application === 'failed' || res.error !== undefined) {
+      return { ok: false, error: `安装插件包 ${clean} 失败：${res.error?.diagnostic ?? res.error?.code ?? '安装未完成'}` }
+    }
+    return { ok: true, value: undefined, toast: `已安装插件包 ${res.bundle ?? clean}` }
+  } catch (error) {
+    return { ok: false, error: `安装插件包 ${clean} 失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Remove an installed plugin bundle with core self-remove protection. */
+export async function removePluginBundleAction(
+  ctx: Context, name: string, knownBundles: readonly PluginBundleRow[],
+): Promise<FleetActionOutcome> {
+  const clean = name.trim()
+  if (clean.length === 0) return { ok: false, error: '插件包名称不能为空。' }
+  const protectedReason = knownBundles.find(b => b.name === clean)?.protectedReason ?? resolveProtectedBundleReason(clean)
+  if (protectedReason !== undefined) return { ok: false, error: protectedReason }
+  const pluginManager = safeCtxGet<PluginManager>(ctx, 'pluginManager')
+  if (pluginManager === undefined || typeof pluginManager.removeBundle !== 'function') {
+    return { ok: false, error: '当前运行配置未启用插件包管理器（ctx.pluginManager）。' }
+  }
+  try {
+    const res = await pluginManager.removeBundle(clean)
+    if (res.application === 'failed' || res.error !== undefined) {
+      return { ok: false, error: `移除插件包 ${clean} 失败：${res.error?.diagnostic ?? res.error?.code ?? '操作被拒绝'}` }
+    }
+    return { ok: true, value: undefined, toast: `已移除插件包 ${clean}` }
+  } catch (error) {
+    return { ok: false, error: `移除插件包 ${clean} 失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Request termination of a running background job via `ctx.jobs`. */
+export function killBackgroundJobAction(ctx: Context, sessionId: SessionId | undefined, jobId: string): FleetActionOutcome {
+  const clean = jobId.trim()
+  if (clean.length === 0) return { ok: false, error: '任务 ID 不能为空。' }
+  const jobsSvc = safeCtxGet<JobRegistry>(ctx, 'jobs')
+  if (jobsSvc === undefined || typeof jobsSvc.kill !== 'function') return { ok: false, error: '当前宿主未挂载后台任务注册表（ctx.jobs）。' }
+  try {
+    const res = jobsSvc.kill(JobId(clean), sessionId, 'TUI 用户手动终止')
+    return { ok: true, value: undefined, toast: res === 'requested' ? `已请求终止后台任务 ${clean}` : `后台任务 ${clean} 已结束` }
+  } catch (error) {
+    return { ok: false, error: `终止后台任务失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Load unified diff hunks for one workspace changed file via `ctx.workspaceChanges`. */
+export async function loadWorkspaceFileDiffAction(
+  ctx: Context, sessionId: SessionId | undefined, file: WorkspaceChangedFileRow,
+): Promise<WorkspaceFileDiffView | null> {
+  if (sessionId === undefined) return null
+  const changesSvc = safeCtxGet<WorkspaceChanges>(ctx, 'workspaceChanges')
+  if (changesSvc === undefined || typeof changesSvc.diff !== 'function') return null
+  const rawDiff = await changesSvc.diff(sessionId, file.seq ?? 0, file.index ?? 0, new AbortController().signal).catch(() => undefined)
+  if (rawDiff === undefined) return null
+  if (rawDiff.kind === 'binary') return { kind: 'binary', path: rawDiff.path, display: rawDiff.display }
+  if (rawDiff.kind === 'oversized') return { kind: 'oversized', path: rawDiff.path, display: rawDiff.display }
+  return {
+    kind: 'text', path: rawDiff.path, display: rawDiff.display, before: rawDiff.before, after: rawDiff.after, coarse: rawDiff.coarse,
+    hunks: rawDiff.hunks.map(h => ({ oldStart: h.oldStart, oldLines: h.oldLines, newStart: h.newStart, newLines: h.newLines, lines: [...h.lines] })),
+  }
+}
+
+/** Import a local DeepSeek chat export ZIP archive into the active workspace. */
+export async function importDeepseekChatArchiveAction(ctx: Context, cwd: string, archivePath: string): Promise<FleetActionOutcome> {
+  const cleanPath = archivePath.trim()
+  if (cleanPath.length === 0) return { ok: false, error: '请输入要导入的 DeepSeek 聊天导出 ZIP 文件路径。' }
+  const absPath = path.resolve(cwd, cleanPath)
+
+  const importSvc = safeCtxGet<DeepseekChatImportService & { importArchive?: (filePath: string) => Promise<{ imported?: number } | void> }>(ctx, 'deepseekChatImport')
+  if (importSvc !== undefined && typeof importSvc.importArchive === 'function') {
+    try {
+      const res = await importSvc.importArchive(absPath)
+      const count = isPlainRecord(res) && typeof res.imported === 'number' ? res.imported : undefined
+      return { ok: true, value: undefined, toast: count !== undefined ? `已导入 ${String(count)} 个历史会话` : '已完成对话归档导入' }
+    } catch (error) {
+      return { ok: false, error: `导入对话归档失败：${errorMessageText(error)}` }
+    }
+  }
+  const fileStat = await stat(absPath).catch(() => undefined)
+  if (fileStat === undefined || !fileStat.isFile()) return { ok: false, error: `找不到归档文件：${cleanPath}` }
+
+  const workspaceRegistry = safeCtxGet<WorkspaceRegistry>(ctx, 'workspaceRegistry')
+  const connection = safeCtxGet<HostConnectionService>(ctx, 'connection')
+  if (
+    importSvc === undefined || workspaceRegistry === undefined || connection === undefined
+    || typeof workspaceRegistry.create !== 'function' || typeof connection.createSharedFetchHandler !== 'function'
+  ) return { ok: false, error: '当前宿主未挂载完整的会话归档导入服务（deepseekChatImport / workspaceRegistry）。' }
+
+  try {
+    const workspace = await workspaceRegistry.create(cwd)
+    const bytes = await readFile(absPath)
+    const handler = connection.createSharedFetchHandler('/api')
+    const url = `http://127.0.0.1/api/deepseek-chat-import/archive?workspaceId=${encodeURIComponent(workspace.id)}`
+    const response = await handler.fetch(
+      new Request(url, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: bytes }),
+      connection.browserPeer,
+    )
+    const bodyText = await response.text()
+    if (response.status >= 400) return { ok: false, error: `导入归档失败（HTTP ${String(response.status)}）：${bodyText.trim() || '请求被拒绝'}` }
+    const lines = bodyText.split('\n').map((l: string) => l.trim()).filter((l: string) => l.length > 0)
+    const lastJson = lines.length > 0 ? safeTry(() => JSON.parse(lines[lines.length - 1] ?? '') as unknown, undefined) : undefined
+    if (isPlainRecord(lastJson) && lastJson.ok === false) {
+      const msg = typeof lastJson.message === 'string' ? lastJson.message : String(lastJson.reason ?? '归档解析失败')
+      return { ok: false, error: `导入归档失败：${msg}` }
+    }
+    const count = isPlainRecord(lastJson) && isPlainRecord(lastJson.result) && typeof lastJson.result.imported === 'number' ? lastJson.result.imported : undefined
+    return { ok: true, value: undefined, toast: count !== undefined ? `已导入 ${String(count)} 个历史会话` : '已完成对话归档导入' }
+  } catch (error) {
+    return { ok: false, error: `导入对话归档失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Pause or resume the current session Goal via `ctx.goals`. */
+export function pauseResumeGoalAction(
+  ctx: Context, agent: Agent | undefined, projections: Readonly<Record<string, unknown>>, action: 'pause' | 'resume',
+): FleetActionOutcome {
+  if (agent === undefined) return { ok: false, error: '当前无活动会话。' }
+  const goalsSvc = safeCtxGet<GoalService>(ctx, 'goals')
+  if (goalsSvc === undefined) return { ok: false, error: '当前宿主未挂载目标服务（ctx.goals）。' }
+  const active = collectActiveGoal(ctx, agent, projections)
+  if (active === null) return { ok: false, error: '当前会话尚无活动目标。' }
+  const ref = { id: brandString<Parameters<GoalService['pause']>[1]['id']>(active.id), revision: active.revision }
+  try {
+    if (action === 'pause') { goalsSvc.pause(agent, ref); return { ok: true, value: undefined, toast: '已暂停当前目标' } }
+    goalsSvc.resume(agent, ref)
+    return { ok: true, value: undefined, toast: '已恢复当前目标' }
+  } catch (error) {
+    return { ok: false, error: `${action === 'pause' ? '暂停' : '恢复'}目标失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Pause, resume, or delete a scheduled task via `ctx.schedule`. */
+export async function manageScheduleTaskAction(
+  ctx: Context, actorSessionId: SessionId | undefined, action: 'pause' | 'resume' | 'delete', id: string,
+): Promise<FleetActionOutcome> {
+  const cleanId = id.trim()
+  if (cleanId.length === 0) return { ok: false, error: '定时任务 ID 不能为空。' }
+  const scheduleSvc = safeCtxGet<ScheduleService>(ctx, 'schedule')
+  if (scheduleSvc === undefined || typeof scheduleSvc.edit !== 'function') return { ok: false, error: '当前宿主未挂载定时任务服务（ctx.schedule）。' }
+  try {
+    const req = action === 'delete'
+      ? ({ id: ScheduleId(cleanId), action: 'delete' } as const)
+      : ({ id: ScheduleId(cleanId), action: 'update', patch: { active: action === 'resume' } } as const)
+    const res = await scheduleSvc.edit(req, actorSessionId)
+    if ('code' in res) return { ok: false, error: `操作定时任务失败：${res.code}` }
+    const verb = action === 'delete' ? '已删除' : (action === 'pause' ? '已暂停' : '已恢复')
+    return { ok: true, value: undefined, toast: `${verb}定时任务 ${cleanId}` }
+  } catch (error) {
+    return { ok: false, error: `操作定时任务失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Submit thumbs-up / thumbs-down feedback on the latest committed assistant message via `ctx.messageFeedback`. */
+export async function submitMessageFeedbackAction(
+  ctx: Context, session: Session | undefined, rating: 'up' | 'down', note?: string,
+): Promise<FleetActionOutcome<string>> {
+  if (session === undefined) return { ok: false, error: '当前无活动会话。' }
+  const feedbackSvc = safeCtxGet<MessageFeedbackService>(ctx, 'messageFeedback')
+  if (feedbackSvc === undefined || typeof feedbackSvc.put !== 'function') return { ok: false, error: '当前宿主未挂载消息反馈服务（ctx.messageFeedback）。' }
+  const events = await session.readEvents().catch(() => [])
+  let targetMessageId: MessageId | undefined
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]
+    if (ev?.type === 'assistant/message') { targetMessageId = ev.data.message.id; break }
+  }
+  if (targetMessageId === undefined) return { ok: false, error: '当前会话尚无已完成的助手回复可评价。' }
+  try {
+    const listed = typeof feedbackSvc.list === 'function' ? await feedbackSvc.list({ sessionId: session.id }).catch(() => undefined) : undefined
+    const existing = listed?.ok === true ? listed.value.items.find(it => it.messageId === targetMessageId) : undefined
+    const cleanNote = note !== undefined && note.trim().length > 0 ? note.trim() : undefined
+    const mappedRating: MessageFeedbackRating = rating === 'up' ? 'positive' : 'negative'
+    const res = await feedbackSvc.put({
+      sessionId: session.id, messageId: targetMessageId, rating: mappedRating,
+      ...(cleanNote !== undefined ? { note: cleanNote } : {}), ifVersion: existing?.version ?? null,
+    })
+    return res.ok ? { ok: true, value: String(targetMessageId), toast: '已提交消息反馈' } : { ok: false, error: `提交消息反馈失败：${res.error.code}` }
+  } catch (error) {
+    return { ok: false, error: `提交消息反馈失败：${errorMessageText(error)}` }
+  }
+}
+
+/** Read effective session collaboration mode from `ctx.planMode` or `projections.plan`. */
+export function resolveEffectiveCollaborationMode(
+  ctx: Context,
+  agent: Agent | undefined,
+  projections: Readonly<Record<string, unknown>>,
+  nonPlanMode: PromptDeliveryMode,
+  localFallbackMode?: CollaborationMode,
+): CollaborationMode {
+  if (agent !== undefined) {
+    const planSvc = safeCtxGet<PlanModeController>(ctx, 'planMode')
+    const planState = planSvc !== undefined && typeof planSvc.get === 'function' ? safeTry(() => planSvc.get(agent), undefined) : undefined
+    if (planState !== undefined) return (planState.pending ?? planState.active) ? 'plan' : nonPlanMode
+  }
+  if (isPlainRecord(projections.plan) && (typeof projections.plan.active === 'boolean' || typeof projections.plan.pending === 'boolean')) {
+    return (projections.plan.active === true || projections.plan.pending === true) ? 'plan' : nonPlanMode
+  }
+  return localFallbackMode ?? nonPlanMode
+}
+
+/** Synchronize `ctx.planMode` when switching `CollaborationMode` (`followup` | `steer` | `plan`). */
+export function applyCollaborationModeToHost(ctx: Context, agent: Agent | undefined, mode: CollaborationMode): void {
+  if (agent === undefined) return
+  const planSvc = safeCtxGet<PlanModeController>(ctx, 'planMode')
+  if (planSvc !== undefined && typeof planSvc.set === 'function') safeTry(() => planSvc.set(agent, mode === 'plan'), 'noop')
+}
+
+function filterVisibleReasoningEfforts(
+  providerId: string,
+  rawReasoning: unknown,
+): { readonly efforts: readonly string[]; readonly defaultEffort?: string; readonly hasDefaultEffort: boolean } {
+  if (!isPlainRecord(rawReasoning)) {
+    return { efforts: [], hasDefaultEffort: false }
+  }
+  const rawEffortsList = Array.isArray(rawReasoning.efforts)
+    ? rawReasoning.efforts
+    : (Array.isArray(rawReasoning.supportedEfforts) ? rawReasoning.supportedEfforts : undefined)
+  if (rawEffortsList === undefined) {
+    return { efforts: [], hasDefaultEffort: false }
+  }
+  const rawDefault = rawReasoning.defaultEffort !== undefined && rawReasoning.defaultEffort !== null
+    ? String(rawReasoning.defaultEffort)
+    : undefined
+  const hidesOff = OFF_HIDDEN_PROVIDERS.has(providerId)
+  const visible: string[] = []
+  for (const item of rawEffortsList) {
+    const effId = typeof item === 'string'
+      ? item.trim()
+      : (isPlainRecord(item) && item.id !== undefined ? String(item.id).trim() : '')
+    if (effId.length === 0) continue
+    if (hidesOff && effId === 'off' && rawDefault !== 'off') continue
+    if (!visible.includes(effId)) visible.push(effId)
+  }
+  const defaultEffort = rawDefault !== undefined && visible.includes(rawDefault) ? rawDefault : undefined
+  return {
+    efforts: visible,
+    ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+    hasDefaultEffort: defaultEffort !== undefined,
+  }
+}
+
+function normalizeModelBadge(rawBadge: unknown, locale: UiLocale): ModelBadgeView | undefined {
+  if (typeof rawBadge === 'string') {
+    const text = rawBadge.trim()
+    return text.length > 0 ? { text } : undefined
+  }
+  if (!isPlainRecord(rawBadge)) return undefined
+  const text = localizeManifestField(rawBadge.text ?? rawBadge.label, locale)
+  if (text === undefined || text.length === 0) return undefined
+  const tone = typeof rawBadge.tone === 'string' && rawBadge.tone.trim().length > 0
+    ? rawBadge.tone.trim()
+    : undefined
+  return { text, ...(tone !== undefined ? { tone } : {}) }
+}
+
+/** Inspect resolved model capabilities (`efforts`, `defaultEffort`, `hasDefaultEffort`, `contextWindow`, `supportsVision`). */
+export async function inspectModelCapabilities(
+  ctx: Context, provider: string, model: string,
+): Promise<{
+  readonly efforts: readonly string[]
+  readonly defaultEffort?: string
+  readonly hasDefaultEffort?: boolean
+  readonly contextWindow?: number
+  readonly supportsVision?: boolean
+}> {
+  if (provider.length === 0 || model.length === 0) return { efforts: [], hasDefaultEffort: false }
+  const llm = safeCtxGet<LlmRuntime>(ctx, 'llm')
+  if (llm === undefined || typeof llm.resolveModelInfo !== 'function') return { efforts: [], hasDefaultEffort: false }
+  let resolved: Awaited<ReturnType<LlmRuntime['resolveModelInfo']>> | undefined = undefined
+  try {
+    resolved = await llm.resolveModelInfo(provider, model)
+  } catch {
+    resolved = undefined
+  }
+  if (resolved === undefined) return { efforts: [], hasDefaultEffort: false }
+  const reasoningInfo = filterVisibleReasoningEfforts(provider, resolved.reasoning)
+  const contextWindow = resolved.context?.contextWindow
+  const supportsVision = Array.isArray(resolved.inputModalities) ? resolved.inputModalities.includes('image') : undefined
+  return {
+    efforts: reasoningInfo.efforts,
+    ...(reasoningInfo.defaultEffort !== undefined ? { defaultEffort: reasoningInfo.defaultEffort } : {}),
+    hasDefaultEffort: reasoningInfo.hasDefaultEffort,
+    ...(typeof contextWindow === 'number' && contextWindow > 0 ? { contextWindow } : {}),
+    ...(supportsVision !== undefined ? { supportsVision } : {}),
+  }
+}
+
+/**
+ * Discover currently routable models, provider catalog load failures, active routability, and badge
+ * directly from `ctx.modelController.catalog()` (falling back to `ctx.llm` only when unmounted),
+ * with zero pre-seeded or fabricated models on keyless cold boot.
+ */
+export async function collectModelCatalogResult(
+  ctx: Context,
+  activeSelection: ModelSelection | undefined,
+  fallbackProvider: string = '',
+  fallbackModel: string = '',
+  isAccountSignedIn: boolean = false,
+  locale: UiLocale = 'zh-CN',
+): Promise<CollectedModelCatalogResult> {
+  const defaultSel = safeCtxGet<AgentDefaultModelConfig>(ctx, 'agentDefaultModel')?.currentSelection()
+  const currentProvider = activeSelection?.provider || fallbackProvider || defaultSel?.provider || ''
+  const currentModel = activeSelection?.model || fallbackModel || defaultSel?.model || ''
+  const llm = safeCtxGet<LlmRuntime>(ctx, 'llm')
+  const modelController = safeCtxGet<ModelController>(ctx, 'modelController')
+
+  const ordered = new Map<string, ModelOption>()
+  const failures: ModelCatalogFailureView[] = []
+
+  const recordCatalogModel = async (
+    providerId: string,
+    rawProviderName: string | undefined,
+    entry: Record<string, unknown>,
+  ): Promise<void> => {
+    const modelId = typeof entry.id === 'string' ? entry.id.trim() : ''
+    if (providerId.length === 0 || modelId.length === 0) return
+
+    let resolved: Awaited<ReturnType<LlmRuntime['resolveModelInfo']>> | undefined = undefined
+    if (llm !== undefined && typeof llm.resolveModelInfo === 'function') {
+      try {
+        resolved = await llm.resolveModelInfo(providerId, modelId)
+      } catch {
+        resolved = undefined
+      }
+    }
+    const reasoningInfo = filterVisibleReasoningEfforts(providerId, resolved?.reasoning ?? entry.reasoning)
+    const contextWindow = typeof resolved?.context?.contextWindow === 'number' && resolved.context.contextWindow > 0
+      ? resolved.context.contextWindow
+      : undefined
+    const supportsVision = Array.isArray(resolved?.inputModalities)
+      ? resolved.inputModalities.includes('image')
+      : (Array.isArray(entry.inputModalities) ? entry.inputModalities.includes('image') : undefined)
+    const badge = normalizeModelBadge(entry.badge ?? (isPlainRecord(resolved) ? resolved.badge : undefined), locale)
+    const description = localizeManifestField(entry.description ?? (isPlainRecord(resolved) ? resolved.description : undefined), locale)
+    const rawModelName = typeof entry.name === 'string' && entry.name.trim().length > 0 ? entry.name.trim() : undefined
+    const providerLabel = resolveProviderLabel(providerId, rawProviderName, locale)
+    const displayName = buildModelDisplayName(modelId, rawModelName)
+    const variants = extractModelVariants(modelId, entry)
+    const id = `${providerId}/${modelId}`
+    const key = `${providerId}::${modelId}`
+
+    ordered.set(key, {
+      id,
+      provider: providerId,
+      providerId,
+      providerLabel,
+      model: modelId,
+      modelId,
+      displayName,
+      label: displayName,
+      variants,
+      effortLevels: reasoningInfo.efforts,
+      ...(reasoningInfo.efforts.length > 0 ? { reasoningEfforts: reasoningInfo.efforts } : {}),
+      ...(reasoningInfo.defaultEffort !== undefined ? { defaultEffort: reasoningInfo.defaultEffort } : {}),
+      hasDefaultEffort: reasoningInfo.hasDefaultEffort,
+      ...(supportsVision !== undefined ? { supportsVision } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(badge !== undefined ? { badge } : {}),
+      ...(description !== undefined ? { description } : {}),
+      ...(providerId === 'deepseek-account' && !isAccountSignedIn ? { requiresSignIn: true } : {}),
+      routable: true,
+      isCurrent: providerId === currentProvider && modelId === currentModel,
+    })
+  }
+
+  if (modelController !== undefined && typeof modelController.catalog === 'function') {
+    let catalog: Awaited<ReturnType<ModelController['catalog']>> | undefined
+    try {
+      catalog = await modelController.catalog()
+    } catch (error) {
+      failures.push({
+        providerId: 'catalog',
+        providerName: 'Model Catalog',
+        message: errorMessageText(error),
+      })
+    }
+    if (catalog !== undefined) {
+      for (const fail of Array.isArray(catalog.failures) ? catalog.failures : []) {
+        if (!isPlainRecord(fail)) continue
+        const pid = typeof fail.id === 'string' ? fail.id : (typeof fail.providerId === 'string' ? fail.providerId : '')
+        const rawPName = typeof fail.name === 'string' ? fail.name : (typeof fail.providerName === 'string' ? fail.providerName : undefined)
+        const msg = typeof fail.message === 'string'
+          ? fail.message
+          : (typeof fail.error === 'string' ? fail.error : 'Failed to load provider catalog')
+        if (pid.length > 0) {
+          failures.push({
+            providerId: pid,
+            providerName: resolveProviderLabel(pid, rawPName, locale),
+            message: msg,
+          })
+        }
+      }
+      const orderedGroups = orderModelProviders(Array.isArray(catalog.groups) ? catalog.groups : [])
+      for (const group of orderedGroups) {
+        if (!isPlainRecord(group) || typeof group.id !== 'string' || !Array.isArray(group.models) || group.models.length === 0) {
+          continue
+        }
+        const rawGroupName = typeof group.name === 'string' && group.name.trim().length > 0 ? group.name.trim() : undefined
+        for (const entry of group.models) {
+          if (isPlainRecord(entry)) {
+            await recordCatalogModel(group.id, rawGroupName, entry)
+          }
+        }
+      }
+    }
+  } else if (llm !== undefined && typeof llm.listProviders === 'function' && typeof llm.listModels === 'function') {
+    const orderedProviders = orderModelProviders(safeTry(() => llm.listProviders(), []))
+    for (const prov of orderedProviders) {
+      const rawProviderName = extractRawProviderLabel(prov)
+      let listed: readonly unknown[]
+      try {
+        listed = await llm.listModels(prov.id)
+      } catch (error) {
+        failures.push({
+          providerId: prov.id,
+          providerName: resolveProviderLabel(prov.id, rawProviderName, locale),
+          message: errorMessageText(error),
+        })
+        continue
+      }
+      if (!Array.isArray(listed) || listed.length === 0) continue
+      for (const entry of listed) {
+        if (!isPlainRecord(entry)) continue
+        const routeProvider = typeof entry.provider === 'string' && entry.provider.trim().length > 0
+          ? entry.provider.trim()
+          : prov.id
+        await recordCatalogModel(
+          routeProvider,
+          routeProvider === prov.id ? rawProviderName : undefined,
+          entry,
+        )
+      }
+    }
+  }
+
+  const models = [...ordered.values()].map(item => ({
+    ...item,
+    isCurrent: item.provider === currentProvider && item.model === currentModel,
+  }))
+  const activeMatch = currentProvider.length > 0 && currentModel.length > 0
+    ? models.find(item => item.provider === currentProvider && item.model === currentModel)
+    : undefined
+
+  return {
+    models,
+    failures,
+    currentModelRoutable: activeMatch !== undefined && activeMatch.routable !== false,
+    modelBadge: activeMatch?.badge ?? null,
+  }
+}
+
+/** Build the ordered selectable model catalog preserving structured hierarchy fields and unclipped variants. */
+export async function collectAvailableModelOptions(
+  ctx: Context,
+  activeSelection: ModelSelection | undefined,
+  fallbackProvider: string = '',
+  fallbackModel: string = '',
+  isAccountSignedIn: boolean = false,
+  locale: UiLocale = 'zh-CN',
+): Promise<ModelOption[]> {
+  const result = await collectModelCatalogResult(
+    ctx,
+    activeSelection,
+    fallbackProvider,
+    fallbackModel,
+    isAccountSignedIn,
+    locale,
+  )
+  return result.models
+}
+
+/** Validate and explicitly set reasoning effort for the active model, persisting via `ctx.agentDefaultModel.saveSelection`. */
+export async function setModelReasoningEffort(
+  ctx: Context,
+  agent: Agent | undefined,
+  provider: string,
+  model: string,
+  targetEffort: string | null,
+  locale: UiLocale = 'zh-CN',
+): Promise<
+  | { readonly ok: true; readonly efforts: readonly string[]; readonly nextEffort: string | null; readonly toast: string }
+  | { readonly ok: false; readonly efforts: readonly string[]; readonly error: string }
+> {
+  const cleanProvider = provider.trim()
+  const cleanModel = model.trim()
+  if (agent === undefined || cleanProvider.length === 0 || cleanModel.length === 0) {
+    return {
+      ok: false,
+      efforts: [],
+      error: locale === 'en-US' ? 'No active model is selected.' : '当前尚未选择可用模型。',
+    }
+  }
+  const caps = await inspectModelCapabilities(ctx, cleanProvider, cleanModel)
+  if (caps.efforts.length === 0) {
+    return {
+      ok: false,
+      efforts: [],
+      error: locale === 'en-US'
+        ? 'Current model does not provide reasoning effort levels.'
+        : '当前模型不支持设置推理强度。',
+    }
+  }
+
+  let nextEffort: string | null
+  if (targetEffort === null || targetEffort.trim().length === 0) {
+    nextEffort = caps.defaultEffort ?? null
+  } else {
+    const cleanTarget = targetEffort.trim()
+    const matched = caps.efforts.find(e => e.toLowerCase() === cleanTarget.toLowerCase())
+    if (matched !== undefined) {
+      nextEffort = matched
+    } else if (cleanTarget.toLowerCase() === 'default') {
+      nextEffort = caps.defaultEffort ?? null
+    } else {
+      return {
+        ok: false,
+        efforts: caps.efforts,
+        error: locale === 'en-US'
+          ? `Unsupported reasoning effort "${cleanTarget}" (available: ${caps.efforts.join(', ')}).`
+          : `不支持的推理强度 "${cleanTarget}"（当前模型可选：${caps.efforts.join(', ')}）。`,
+      }
+    }
+  }
+
+  const nextSelection: ModelSelection = {
+    provider: cleanProvider,
+    model: cleanModel,
+    ...(nextEffort !== null ? { reasoningEffort: brandString<ReasoningEffortId>(nextEffort) } : {}),
+  }
+  agent.model.select(nextSelection)
+  const defaultModelSvc = safeCtxGet<AgentDefaultModelConfig>(ctx, 'agentDefaultModel')
+  if (defaultModelSvc !== undefined && typeof defaultModelSvc.saveSelection === 'function') {
+    try { await defaultModelSvc.saveSelection(nextSelection) } catch { /* ignore */ }
+  }
+  const displayEffort = nextEffort ?? 'default'
+  const localizedEffort = localizeStatusEnum(displayEffort, locale)
+  return {
+    ok: true,
+    efforts: caps.efforts,
+    nextEffort,
+    toast: locale === 'en-US'
+      ? `Reasoning effort switched to ${displayEffort}`
+      : `推理强度已切换为${localizedEffort}`,
+  }
+}
+
+/** Cycle reasoning effort for the active model via `ctx.llm.resolveModelInfo` and `agent.model.select`. */
+export async function cycleModelReasoningEffort(
+  ctx: Context,
+  agent: Agent | undefined,
+  provider: string,
+  model: string,
+  currentEffort: string | null | undefined,
+  locale: UiLocale = 'zh-CN',
+): Promise<{ readonly efforts: readonly string[]; readonly nextEffort: string | null; readonly toast: string }> {
+  const cleanProvider = provider.trim()
+  const cleanModel = model.trim()
+  const caps = await inspectModelCapabilities(ctx, cleanProvider, cleanModel)
+  if (caps.efforts.length === 0 || agent === undefined || cleanProvider.length === 0 || cleanModel.length === 0) {
+    return {
+      efforts: [],
+      nextEffort: null,
+      toast: locale === 'en-US' ? 'Current model does not support reasoning effort switching' : '当前模型不支持切换推理强度',
+    }
+  }
+  const activeEffort = String(agent.model.current()?.reasoningEffort ?? currentEffort ?? caps.defaultEffort ?? '').toLowerCase()
+  const curIdx = caps.efforts.findIndex(item => item.toLowerCase() === activeEffort)
+  const nextEffort = caps.efforts[(curIdx + 1) % caps.efforts.length] ?? caps.efforts[0] ?? null
+  if (nextEffort === null) {
+    return {
+      efforts: caps.efforts,
+      nextEffort: null,
+      toast: locale === 'en-US' ? 'Current model does not support reasoning effort switching' : '当前模型不支持切换推理强度',
+    }
+  }
+
+  const nextSelection: ModelSelection = {
+    provider: cleanProvider,
+    model: cleanModel,
+    reasoningEffort: brandString<ReasoningEffortId>(nextEffort),
+  }
+  agent.model.select(nextSelection)
+  const defaultModelSvc = safeCtxGet<AgentDefaultModelConfig>(ctx, 'agentDefaultModel')
+  if (defaultModelSvc !== undefined && typeof defaultModelSvc.saveSelection === 'function') {
+    try { await defaultModelSvc.saveSelection(nextSelection) } catch { /* ignore */ }
+  }
+  const localizedEffort = localizeStatusEnum(nextEffort, locale)
+  return {
+    efforts: caps.efforts,
+    nextEffort,
+    toast: locale === 'en-US' ? `Reasoning effort switched to ${nextEffort}` : `推理强度已切换为${localizedEffort}`,
+  }
+}
+
+/** Discover registered Agent Presets with graceful `'default'` fallback when `0` definitions exist. */
+export async function discoverAgentPresets(
+  ctx: Context, agent: Agent | undefined,
+): Promise<{ readonly activePreset: string; readonly availablePresets: readonly string[] }> {
+  const presetsSvc = safeCtxGet<AgentPresetRegistry>(ctx, 'agentPresets')
+  if (presetsSvc === undefined || typeof presetsSvc.list !== 'function') return { activePreset: 'default', availablePresets: [] }
+  const usable = (await presetsSvc.list().catch(() => [])).filter(p => p.broken === undefined).map(p => p.id)
+  if (usable.length === 0) return { activePreset: 'default', availablePresets: [] }
+  const composed = agent !== undefined && typeof presetsSvc.composedPreset === 'function' ? safeTry(() => presetsSvc.composedPreset(agent.ctx), undefined) : undefined
+  const recorded = agent !== undefined && typeof presetsSvc.presetForSession === 'function' ? safeTry(() => presetsSvc.presetForSession(agent.session), null) : null
+  return { activePreset: composed ?? recorded ?? presetsSvc.defaultId ?? usable[0] ?? 'default', availablePresets: usable }
+}
+
+/** Select an Agent Preset on `ctx.agentPresets`, falling back cleanly when `0` definitions are registered. */
+export async function selectAgentPresetAction(ctx: Context, agent: Agent | undefined, presetName: string): Promise<FleetActionOutcome<string>> {
+  const clean = presetName.trim()
+  if (clean.length === 0) return { ok: false, error: '预设名称不能为空。' }
+  if (agent === undefined) return { ok: false, error: '当前无活动会话。' }
+  const presetsSvc = safeCtxGet<AgentPresetRegistry>(ctx, 'agentPresets')
+  if (presetsSvc === undefined || typeof presetsSvc.list !== 'function') {
+    return { ok: true, value: 'default', toast: `当前使用宿主${localizeStatusEnum('default', 'zh-CN')}预设` }
+  }
+  const declared = await presetsSvc.list().catch(() => [])
+  if (declared.length === 0) return { ok: true, value: 'default', toast: '当前未定义额外 Agent 预设，已保持宿主默认配置' }
+  if (typeof presetsSvc.select !== 'function') return { ok: false, error: '当前 Agent 预设注册表不支持动态切换。' }
+  try {
+    const selected = await presetsSvc.select(agent, clean)
+    return { ok: true, value: selected, toast: `已切换 Agent 预设为 ${localizeStatusEnum(selected, 'zh-CN')}` }
+  } catch (error) {
+    return { ok: false, error: `切换 Agent 预设失败：${errorMessageText(error)}` }
+  }
+}
