@@ -1,15 +1,5 @@
-import { Buffer } from 'node:buffer'
-import { EventEmitter } from 'node:events'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import os from 'node:os'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { Context } from '@deepseek-ai/cordis'
-import z from '@deepseek-ai/schemastery'
-import { createComponent, testRender } from '@opentui/solid'
-import { afterEach, describe, expect, it } from 'vitest'
-import { DshOpenCodeApp } from '../src/app.tsx'
-import { createCordisTuiBridge } from '../src/bridge/cordis-store.ts'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { describe, expect, it } from 'vitest'
 import {
   completeSlashCommandArgs,
   filterAndRankModels,
@@ -26,923 +16,287 @@ import {
   THEME_NAMES,
   wrapFixedWidthLines,
 } from '../src/theme/opencode-theme.ts'
-import type { ModelOption, TerminalAdaptationState } from '../src/types.ts'
+import type { ModelOption } from '../src/types.ts'
+import { createRealBridgeHarness, findTranscriptScrollBox, mountHeadlessApp } from './helpers/v071-harness.ts'
 
-const APP_SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const TINY_PNG_BYTES = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
-  'base64',
-)
-
-function createDefaultAdaptation(
-  columns: number,
-  rows: number,
-  isSshSession = false,
-): TerminalAdaptationState {
-  return {
-    isInteractiveTty: true,
-    isSshSession,
-    columns,
-    rows,
-    layoutMode: columns >= 120 ? 'two-column' : 'single-column',
-    sidebarMinColumns: 120,
-    graphicsProtocol: 'blocks',
-    kittyGraphics: false,
-    sixelGraphics: false,
-    truecolor: true,
-    osc8Hyperlinks: false,
-    osc52Clipboard: isSshSession,
-  }
-}
-
-interface HostHarnessOptions {
-  readonly isSshSession?: boolean
-  readonly sshWaitingAttempt?: boolean
-  readonly clipboardCalls?: string[]
-  readonly archiveCalls?: Array<{ sessionId: string; archived: boolean }>
-  readonly renameCalls?: Array<{ sessionId: string; title: string }>
-  readonly savedConfigCalls?: Array<{ id: string; path: readonly string[]; value: unknown }>
-}
-
-async function createRealCordisHarness(opts: HostHarnessOptions = {}) {
-  const ctx = new Context()
-  const recordCtx = ctx as unknown as {
-    provide: (name: string) => void
-    set: (name: string, service: unknown) => void
-    emit: (event: string, ...args: unknown[]) => void
-  }
-  const agentEvents = new EventEmitter()
-  let currentModel = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'medium' }
-
-  const sessionEvents = [
-    {
-      seq: 1,
-      type: 'user/message',
-      time: Date.now() - 5000,
-      data: {
-        id: 'u-1',
-        role: 'user',
-        source: { kind: 'user' },
-        content: [{ type: 'text', text: 'Inspect the repository status and run tests' }],
-      },
-    },
-    {
-      seq: 2,
-      type: 'assistant/message',
-      time: Date.now() - 4000,
-      data: {
-        turn: 1,
-        step: 1,
-        message: {
-          id: 'a-1',
-          role: 'assistant',
-          content: [
-            { type: 'text', text: 'Checking workspace files and running verification suite now.' },
-          ],
-        },
-      },
-    },
-    {
-      seq: 3,
-      type: 'user/message',
-      time: Date.now() - 3000,
-      data: {
-        id: 'u-2',
-        role: 'user',
-        source: { kind: 'user' },
-        content: [{ type: 'text', text: 'Run the hostile bash check' }],
-      },
-    },
-    {
-      seq: 4,
-      type: 'assistant/message',
-      time: Date.now() - 2000,
-      data: {
-        turn: 2,
-        step: 1,
-        message: {
-          id: 'a-2',
-          role: 'assistant',
-          content: [
-            { type: 'text', text: 'I will execute the shell verification command.' },
-          ],
-        },
-      },
-    },
-  ]
-
-  const session = {
-    id: 'sess-e2e-main',
-    header: {
-      id: 'sess-e2e-main',
-      cwd: APP_SRC,
-      config: { provider: 'deepseek', model: 'deepseek-chat' },
-    },
-    requestHeader: () => ({ config: { provider: 'deepseek', model: 'deepseek-chat' } }),
-    readEvents: async () => sessionEvents,
-    deriveEventMessage: () => undefined,
-  }
-
-  const agent = {
-    session,
-    status: 'idle' as const,
-    model: {
-      current: () => currentModel,
-      select: (sel: { provider: string; model: string; reasoningEffort?: string }) => {
-        currentModel = {
-          provider: sel.provider,
-          model: sel.model,
-          reasoningEffort: sel.reasoningEffort ?? currentModel.reasoningEffort,
-        }
-      },
-    },
-    ctx: {
-      on: (event: string, listener: (...args: unknown[]) => void) => {
-        agentEvents.on(event, listener)
-        return () => agentEvents.off(event, listener)
-      },
-    },
-    followup: () => {},
-    steer: () => {},
-    cancel: () => {},
-  }
-
-  const handle = {
-    agent,
-    dispose: async () => {},
-  }
-
-  const nestedPluginSchema = z.object({
-    theme: z.object({
-      accent: z.string().default('#7aa2f7').description('Accent hex'),
-      compact: z.boolean().default(false).description('Compact layout'),
-    }),
-    retries: z.number().default(3).description('Max retries'),
-  })
-
-  const pluginEntryRef = {
-    id: 'plugin-nested-1',
-    disabled: false,
-    options: {
-      id: 'plugin-nested-1',
-      name: 'nested-plugin',
-      config: { theme: { accent: '#7aa2f7', compact: false }, retries: 3 },
-    },
-    fiber: {
-      uid: 1,
-      effectiveConfig: { theme: { accent: '#7aa2f7', compact: false }, retries: 3 },
-      runtime: { Config: nestedPluginSchema },
-    },
-    update: (next: Record<string, unknown>) => {
-      opts.savedConfigCalls?.push({ id: 'plugin-nested-1', path: [], value: next })
-      pluginEntryRef.options.config = next as typeof pluginEntryRef.options.config
-    },
-  }
-
-  recordCtx.provide('agents')
-  recordCtx.set('agents', {
-    create: async () => handle,
-    resume: async () => handle,
-    turnBoundaryOf: () => ({ lastTurn: 2 }),
-  })
-  recordCtx.provide('sessions')
-  recordCtx.set('sessions', {
-    list: () => [
-      { ...session, header: { ...session.header, createdAt: Date.now() } },
-      {
-        id: 'sess-e2e-alt',
-        header: {
-          id: 'sess-e2e-alt',
-          title: 'Secondary Debug Session',
-          cwd: APP_SRC,
-          createdAt: Date.now() - 10000,
-        },
-        readEvents: async () => [],
-      },
-    ],
-    flush: async () => true,
-  })
-  recordCtx.provide('commands')
-  recordCtx.set('commands', {
-    list: () => [],
-    get: () => undefined,
-    execute: async () => undefined,
-  })
-  recordCtx.provide('tools')
-  recordCtx.set('tools', {
-    getAll: () => [],
-    get: () => undefined,
-  })
-  recordCtx.provide('llm')
-  recordCtx.set('llm', {
-    listProviders: () => [{ id: 'deepseek', label: 'DeepSeek' }],
-    listModels: async () => [{ provider: 'deepseek', id: 'deepseek-chat', name: 'DeepSeek Chat' }],
-    resolveModelInfo: async () => ({
-      contextWindow: 128000,
-      reasoning: {
-        efforts: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }],
-        defaultEffort: 'medium',
-      },
-    }),
-  })
-  recordCtx.provide('sessionTitle')
-  recordCtx.set('sessionTitle', {
-    rename: async (sessionId: string, title: string) => {
-      opts.renameCalls?.push({ sessionId, title })
-      return title
-    },
-  })
-  recordCtx.provide('workspaceRegistry')
-  recordCtx.set('workspaceRegistry', {
-    archive: async (sessionId: string, archived: boolean) => {
-      opts.archiveCalls?.push({ sessionId, archived })
-    },
-    pin: async () => {},
-  })
-  recordCtx.provide('loader')
-  recordCtx.set('loader', {
-    entries: () => [pluginEntryRef],
-  })
-  recordCtx.provide('pluginManager')
-  recordCtx.set('pluginManager', {
-    list: () => [
-      { name: 'nested-plugin', title: 'Nested Plugin', enabled: true, status: 'active' },
-    ],
-  })
-  recordCtx.provide('attachments')
-  recordCtx.set('attachments', {
-    admitEncodedImages: async (inputs: readonly { path: string }[]) =>
-      inputs.map((inp, idx) => ({
-        id: `img-${String(idx + 1)}`,
-        path: inp.path,
-        mediaType: 'image/png',
-        bytes: 128,
-      })),
-  })
-  recordCtx.provide('mcpManager')
-  recordCtx.set('mcpManager', {
-    list: () =>
-      Array.from({ length: 10 }, (_, i) => ({
-        name: `mcp-srv-${String(i + 1)}`,
-        configured: true,
-        status: {
-          state: i % 3 === 0 ? 'connected' : i % 3 === 1 ? 'connecting' : 'disabled',
-          toolCount: i + 2,
-        },
-      })),
-  })
-  recordCtx.provide('subagents')
-  recordCtx.set('subagents', {
-    listDescendants: async () =>
-      Array.from({ length: 8 }, (_, i) => ({
-        id: `sub-${String(i + 1)}`,
-        name: `worker-${String(i + 1)}`,
-        status: i % 2 === 0 ? 'running' : 'idle',
-      })),
-  })
-  recordCtx.provide('workspaceChanges')
-  recordCtx.set('workspaceChanges', {
-    summary: () => ({
-      turn: 1,
-      files: Array.from({ length: 20 }, (_, i) => ({
-        path: `${APP_SRC}/src/file-${String(i + 1)}.ts`,
-        display: `src/file-${String(i + 1)}.ts`,
-        added: i + 1,
-        deleted: i % 4,
-      })),
-    }),
-  })
-  recordCtx.provide('goals')
-  recordCtx.set('goals', {
-    get: () => ({
-      objective: 'Verify extreme viewport height conservation and zero-clipping drawer',
-      phase: 'active' as const,
-      roundsStarted: 2,
-      maxGoalRounds: 5,
-    }),
-  })
-  recordCtx.provide('sessionTurnOutline')
-  recordCtx.set('sessionTurnOutline', {
-    list: async () => [
-      { turn: 1, seq: 1, prompt: 'Inspect repository status', timestamp: Date.now() - 5000 },
-      { turn: 2, seq: 3, prompt: 'Run hostile bash check', timestamp: Date.now() - 3000 },
-    ],
-  })
-  recordCtx.provide('agentPresetRegistry')
-  recordCtx.set('agentPresetRegistry', {
-    list: () => [
-      { name: 'default', description: 'Default host preset' },
-      { name: 'reviewer', description: 'Code reviewer preset' },
-    ],
-    getActive: () => 'default',
-  })
-
-  if (opts.sshWaitingAttempt) {
-    recordCtx.provide('deepseekAccount')
-    recordCtx.set('deepseekAccount', {
-      getState: async () => ({
-        status: 'signed-out',
-        links: {
-          usageUrl: 'https://platform.deepseek.com/usage',
-          topUpUrl: 'https://platform.deepseek.com/top_up',
-        },
-        attempt: {
-          id: 'att-e2e-ssh',
-          phase: 'waiting-browser',
-          authorizeUrl: 'https://platform.deepseek.com/dsh/authorize?e2e=1',
-        },
-      }),
-    })
-  }
-
-  const bridge = await createCordisTuiBridge({
-    ctx,
-    startup: { cwd: APP_SRC, locale: 'en-US', themeName: 'opencode', theme: 'dark' },
-    config: { locale: 'en-US', themeName: 'opencode', theme: 'dark', sidebarMinColumns: 120 },
-    isSshSession: opts.isSshSession ?? false,
-    writeOsc52: (seq) => {
-      opts.clipboardCalls?.push(`osc52:${seq}`)
-    },
-    runSystemClipboard: async (text) => {
-      opts.clipboardCalls?.push(`sys:${text}`)
-      return true
-    },
-  })
-
-  return { ctx: recordCtx, bridge, agentEvents }
-}
-
-async function flushMicrotasks(ticks = 6): Promise<void> {
-  for (let i = 0; i < ticks; i += 1) {
-    await new Promise<void>((r) => setTimeout(r, 8))
-  }
-}
-
-function getAllFrameLines(frame: string): string[] {
-  return frame.replace(/\n$/, '').split('\n')
-}
-
-const activeCleanups: Array<() => Promise<void> | void> = []
-afterEach(async () => {
-  while (activeCleanups.length > 0) {
-    const fn = activeCleanups.pop()!
+describe('T-26: Adversarial UI Layering, Modal Isolation, CJK Narrow Viewport & Rapid Resize Stability', () => {
+  it('1a: blocks underlying PermissionPrompt approval while Ctrl+P Command Palette modal is open until Escape closes dialog', async () => {
+    const harness = await createRealBridgeHarness({ locale: 'en-US' })
+    let resolvedDecision: string | undefined
+    const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'en-US' })
     try {
-      await fn()
-    } catch {
-      // Ignore best-effort cleanup errors during teardown
-    }
-  }
-})
+      harness.emitSessionEvent({ type: 'turn/start', time: 1700000000100, data: { turn: 1 } })
+      harness.emitSessionEvent({
+        type: 'user/message',
+        time: 1700000000110,
+        surfaceOp: 'append',
+        data: createUserMessage({
+          content: [{ type: 'text', text: 'Verify modal focus isolation over PermissionPrompt' }],
+          source: { kind: 'user' },
+        }),
+      })
+      const origResolve = harness.bridge.resolveApproval.bind(harness.bridge)
+      const spyResolve = (id: string, dec: 'allowed-once' | 'allowed-always' | 'denied', extra?: unknown) => {
+        resolvedDecision = dec
+        return (origResolve as (a: string, b: string, c?: unknown) => void)(id, dec, extra)
+      }
+      harness.bridge.resolveApproval = spyResolve as typeof harness.bridge.resolveApproval
 
-describe('Adversarial Black-Box E2E Stress Suite (T-26)', () => {
-  it('1a. Extreme Viewport & Drawer Collision Stress across 60x18..160x44', async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-tui-adv-img-'))
-    activeCleanups.push(async () => {
-      await rm(tmpDir, { recursive: true, force: true })
-    })
-    const imgPaths: string[] = []
-    for (let i = 1; i <= 4; i += 1) {
-      const imgPath = path.join(tmpDir, `img${String(i)}.png`)
-      await writeFile(imgPath, TINY_PNG_BYTES)
-      imgPaths.push(imgPath)
-    }
-    const mentionLine = imgPaths.map((p) => `@${p}`).join(' ')
-
-    const viewports: Array<readonly [number, number]> = [
-      [60, 18],
-      [80, 24],
-      [96, 28],
-      [100, 30],
-      [120, 28],
-      [120, 36],
-      [160, 44],
-    ]
-
-    for (const [cols, rows] of viewports) {
-      const { bridge, agentEvents } = await createRealCordisHarness()
-      let quitCount = 0
-
-      await bridge.admitImageMentions?.(mentionLine)
-      bridge.setInlineError?.('account', 'DeepSeek account session expired; re-authenticate.')
-
-      const literalBashCmd = 'git status --short && rm -rf /tmp/e2e-probe'
-      agentEvents.emit('approval/request', {
-        id: 'apr-bash-1',
+      const abort = new AbortController()
+      const agents = harness.ctx.get('agents' as never) as unknown as { get: () => { ctx: { emit: (n: string, r: unknown) => void } } }
+      const activeAgent = agents.get()
+      activeAgent.ctx.emit('approval/request', {
+        agent: activeAgent,
         toolName: 'bash',
-        callId: 'call-bash-1',
-        reason: literalBashCmd,
-        displayReason: { en: literalBashCmd },
-        args: { command: literalBashCmd },
-        resolve: () => {},
+        reason: 'rm -rf ./build-cache',
+        signal: abort.signal,
       })
+      await setup.flush(60)
+      expect(setup.captureCharFrame()).toContain('rm -rf ./build-cache')
+      expect(setup.captureCharFrame()).toContain('Allow once')
 
-      await flushMicrotasks()
-
-      const setup = await testRender(
-        () =>
-          createComponent(DshOpenCodeApp, {
-            bridge,
-            initialAdaptation: createDefaultAdaptation(cols, rows),
-            config: { locale: 'en-US', themeName: 'opencode', theme: 'dark', sidebarMinColumns: 120 },
-            onRequestQuit: () => {
-              quitCount += 1
-            },
-          }),
-        { width: cols, height: rows },
-      )
-      activeCleanups.push(async () => {
-        try {
-          if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-        } catch {}
-        await bridge.dispose()
-      })
-
-      await setup.renderOnce()
-      const frame = setup.captureCharFrame()
-      const lines = getAllFrameLines(frame)
-
-      expect(quitCount).toBe(0)
-      expect(lines.length).toBe(rows)
-      expect(frame).toContain('git status --short')
-
-      if (rows >= 20) {
-        const drawerStartIdx = lines.findIndex(
-          (l) => l.includes('Permission Approval') || l.includes('git status'),
-        )
-        expect(drawerStartIdx).toBeGreaterThanOrEqual(6)
-      }
-
-      expect(bridge.state.fleet?.activeGoal?.objective).toContain('Verify extreme viewport')
-      expect(bridge.state.attachedImages?.length).toBe(4)
-
-      setup.renderer.destroy()
-      await bridge.dispose()
-    }
-  })
-
-  it('1b. 120x28 4-mode right drawer with 10 MCP + 8 subagents + 5 PTC + 20 diffs: 0 clipped nected) & 0 0-height headers', async () => {
-    const { ctx, bridge } = await createRealCordisHarness()
-
-    for (let i = 1; i <= 5; i += 1) {
-      ctx.emit('workflow/start', {
-        id: `wf-ptc-${String(i)}`,
-        name: `ptc-workflow-${String(i)}`,
-        description: `PTC run ${String(i)}`,
-      })
-    }
-    await flushMicrotasks()
-
-    const setup = await testRender(
-      () =>
-        createComponent(DshOpenCodeApp, {
-          bridge,
-          initialAdaptation: createDefaultAdaptation(120, 28),
-          config: { locale: 'en-US', themeName: 'opencode', theme: 'dark', sidebarMinColumns: 120 },
-          onRequestQuit: () => {},
-        }),
-      { width: 120, height: 28 },
-    )
-    activeCleanups.push(async () => {
-      try {
-        if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-      } catch {}
-      await bridge.dispose()
-    })
-
-    await setup.renderOnce()
-
-    for (const key of ['1', '2', '3', '4'] as const) {
-      setup.mockInput.pressKey(key, { meta: true })
-      await flushMicrotasks(2)
-      await setup.renderOnce()
-      const frame = setup.captureCharFrame()
-      expect(frame).not.toContain('nected)')
-      expect(frame).toContain('1 Over')
-      expect(frame).toContain('2 Team')
-      expect(frame).toContain('3 Env')
-      expect(frame).toContain('4 Diff')
-      if (key === '2') {
-        expect(frame).toContain('Subagents')
-        expect(frame).toContain('PTC Workflows')
-      }
-      if (key === '3') {
-        expect(frame).toContain('MCP')
-        expect(frame).toContain('mcp-srv-1')
-      }
-      if (key === '4') {
-        expect(frame).toContain('Changed Files')
-        expect(frame).toContain('file-1.ts')
-      }
-    }
-
-    await setup.mockMouse.click(94, 1)
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-    expect(setup.captureCharFrame()).toContain('Subagents')
-
-    await setup.mockMouse.click(87, 1)
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-    expect(setup.captureCharFrame()).not.toContain('PTC Workflows')
-
-    setup.renderer.destroy()
-    await bridge.dispose()
-  })
-
-  it('2a. Hostile Key-Chord Fuzzing: Ctrl+C draft clear, Ctrl+C idle arm, Ctrl+D in plan-review & dirty modal', async () => {
-    const { bridge, agentEvents } = await createRealCordisHarness()
-    let quitCount = 0
-
-    const setup = await testRender(
-      () =>
-        createComponent(DshOpenCodeApp, {
-          bridge,
-          initialAdaptation: createDefaultAdaptation(100, 30),
-          config: { locale: 'en-US', themeName: 'opencode', theme: 'dark', sidebarMinColumns: 120 },
-          onRequestQuit: () => {
-            quitCount += 1
-          },
-        }),
-      { width: 100, height: 30, exitOnCtrlC: false },
-    )
-    activeCleanups.push(async () => {
-      try {
-        if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-      } catch {}
-      await bridge.dispose()
-    })
-
-    await setup.renderOnce()
-
-    await setup.mockInput.typeText('unsent hostile draft')
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-    expect(setup.captureCharFrame()).toContain('unsent hostile draft')
-
-    setup.mockInput.pressKey('c', { ctrl: true })
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-    expect(quitCount).toBe(0)
-    expect(setup.captureCharFrame()).not.toContain('unsent hostile draft')
-
-    setup.mockInput.pressKey('c', { ctrl: true })
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-    expect(quitCount).toBe(0)
-    expect(bridge.state.activeToast?.message).toContain('Ctrl+C')
-
-    agentEvents.emit('user-questions/request', {
-      questions: [
-        {
-          id: 'plan-review',
-          header: 'Plan Review',
-          question: 'Approve this implementation plan?',
-          detail: '# Step 1\nVerify all invariants\n# Step 2\nShip safely',
-          intent: { kind: 'plan-review', approve: 'Approve' },
-          options: [{ label: 'Approve' }, { label: 'Keep planning' }],
-        },
-      ],
-      resolve: () => {},
-      rejectCancel: () => {},
-    })
-    await flushMicrotasks(3)
-    await setup.renderOnce()
-    expect(setup.captureCharFrame()).toContain('Plan Review')
-
-    setup.mockInput.pressKey('d', { ctrl: true })
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-    expect(quitCount).toBe(0)
-
-    if (bridge.state.pendingQuestions[0]) {
-      bridge.resolveUserQuestion(bridge.state.pendingQuestions[0].id, {
-        answers: [{ id: 'plan-review', selected: ['Keep planning'] }],
-      })
-    }
-    await flushMicrotasks(2)
-    bridge.setActiveDialog('sessions')
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-
-    setup.mockInput.pressArrow('down')
-    await flushMicrotasks(2)
-    setup.mockInput.pressKey('e', { ctrl: true })
-    await flushMicrotasks(2)
-    await setup.mockInput.typeText('-dirty-rename')
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-    expect(setup.captureCharFrame()).toContain('Rename:')
-
-    setup.mockInput.pressKey('d', { ctrl: true })
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-    expect(quitCount).toBe(0)
-    expect(bridge.state.activeDialog).toBe('sessions')
-
-    setup.renderer.destroy()
-    await bridge.dispose()
-  })
-
-  it('2b. WhichKeyOverlay frame check: Ctrl+X renders 4-column WhichKeyOverlay with zero truncated labels, Esc dismisses cleanly', async () => {
-    const { bridge } = await createRealCordisHarness()
-
-    const setup = await testRender(
-      () =>
-        createComponent(DshOpenCodeApp, {
-          bridge,
-          initialAdaptation: createDefaultAdaptation(100, 30),
-          config: { locale: 'en-US', themeName: 'opencode', theme: 'dark', sidebarMinColumns: 120 },
-          onRequestQuit: () => {},
-        }),
-      { width: 100, height: 30 },
-    )
-    activeCleanups.push(async () => {
-      try {
-        if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-      } catch {}
-      await bridge.dispose()
-    })
-
-    await setup.renderOnce()
-    setup.mockInput.pressKey('x', { ctrl: true })
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-
-    const overlayFrame = setup.captureCharFrame()
-    expect(bridge.state.leaderPending).toBe(true)
-    expect(overlayFrame).toContain('Ctrl+X Leader Chords')
-    expect(overlayFrame).toContain('Session')
-    expect(overlayFrame).toContain('Model & Mode')
-    expect(overlayFrame).toContain('Workspace')
-    expect(overlayFrame).toContain('View & App')
-
-    setup.mockInput.pressEscape()
-    await flushMicrotasks(6)
-    await setup.renderOnce()
-
-    const dismissedFrame = setup.captureCharFrame()
-    expect(bridge.state.leaderPending).toBe(false)
-    expect(dismissedFrame).not.toContain('Ctrl+X Leader Chords')
-
-    setup.renderer.destroy()
-    await bridge.dispose()
-  })
-
-  it('2c. SessionsModal ModalFilterInput Ctrl+A / Ctrl+E moves cursor instead of triggering archive/rename', async () => {
-    const archiveCalls: Array<{ sessionId: string; archived: boolean }> = []
-    const renameCalls: Array<{ sessionId: string; title: string }> = []
-    const { bridge } = await createRealCordisHarness({ archiveCalls, renameCalls })
-
-    const setup = await testRender(
-      () =>
-        createComponent(DshOpenCodeApp, {
-          bridge,
-          initialAdaptation: createDefaultAdaptation(100, 30),
-          config: { locale: 'en-US', themeName: 'opencode', theme: 'dark', sidebarMinColumns: 120 },
-          onRequestQuit: () => {},
-        }),
-      { width: 100, height: 30 },
-    )
-    activeCleanups.push(async () => {
-      try {
-        if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-      } catch {}
-      await bridge.dispose()
-    })
-
-    bridge.setActiveDialog('sessions')
-    await flushMicrotasks(3)
-    await setup.renderOnce()
-
-    await setup.mockInput.typeText('main')
-    await flushMicrotasks(2)
-    setup.mockInput.pressKey('a', { ctrl: true })
-    setup.mockInput.pressKey('e', { ctrl: true })
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-
-    expect(archiveCalls.length).toBe(0)
-    expect(renameCalls.length).toBe(0)
-    expect(setup.captureCharFrame()).toContain('Sessions')
-
-    setup.renderer.destroy()
-    await bridge.dispose()
-  })
-
-  it('2d. PluginsAndSettingsModal nested JSON Schema {object} navigation & single-field discard keeps modal open', async () => {
-    const { bridge } = await createRealCordisHarness()
-
-    const setup = await testRender(
-      () =>
-        createComponent(DshOpenCodeApp, {
-          bridge,
-          initialAdaptation: createDefaultAdaptation(110, 34),
-          config: { locale: 'en-US', themeName: 'opencode', theme: 'dark', sidebarMinColumns: 120 },
-          onRequestQuit: () => {},
-        }),
-      { width: 110, height: 34 },
-    )
-    activeCleanups.push(async () => {
-      try {
-        if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-      } catch {}
-      await bridge.dispose()
-    })
-
-    if (typeof bridge.openModalWithRoute === 'function') {
-      bridge.openModalWithRoute({ surface: 'plugins', subview: 'settings' })
-    } else {
-      bridge.setActiveDialog('plugins', 'settings')
-    }
-    await flushMicrotasks(3)
-    await setup.renderOnce()
-
-    const initialFrame = setup.captureCharFrame()
-    expect(initialFrame).toContain('nested-plugin')
-    expect(initialFrame).toContain('▸ theme')
-
-    setup.mockInput.pressArrow('down')
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-    setup.mockInput.pressEnter()
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-
-    setup.mockInput.pressEnter()
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-
-    await setup.mockInput.typeText('ff')
-    await flushMicrotasks(2)
-    setup.mockInput.pressEscape()
-    await flushMicrotasks(6)
-    await setup.renderOnce()
-
-    setup.mockInput.pressKey('y')
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-
-    expect(bridge.state.activeDialog).toBe('plugins')
-    expect(setup.captureCharFrame()).toContain('Plugins')
-
-    setup.renderer.destroy()
-    await bridge.dispose()
-  })
-
-  it('2e. AccountCenterModal SSH tab with verified empty callback-paste mode: pressing c does NOT overwrite local clipboard', async () => {
-    const clipboardCalls: string[] = []
-    const { bridge } = await createRealCordisHarness({
-      isSshSession: true,
-      sshWaitingAttempt: true,
-      clipboardCalls,
-    })
-
-    const setup = await testRender(
-      () =>
-        createComponent(DshOpenCodeApp, {
-          bridge,
-          initialAdaptation: createDefaultAdaptation(100, 30, true),
-          config: { locale: 'en-US', themeName: 'opencode', theme: 'dark', sidebarMinColumns: 120 },
-          onRequestQuit: () => {},
-        }),
-      { width: 100, height: 30 },
-    )
-    activeCleanups.push(async () => {
-      try {
-        if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-      } catch {}
-      await bridge.dispose()
-    })
-
-    bridge.setActiveDialog('account')
-    await flushMicrotasks(4)
-    await setup.renderOnce()
-
-    const prePasteFrame = setup.captureCharFrame()
-    expect(prePasteFrame).toContain('Paste callback URL and complete sign-in')
-    expect(prePasteFrame).not.toContain('SSH Callback URL')
-
-    // Enter SSH callback paste input ('v') and verify callback-paste mode is rendered before pressing 'c'
-    setup.mockInput.pressKey('v')
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-    const inPasteFrame = setup.captureCharFrame()
-    expect(inPasteFrame).toContain('SSH Callback URL')
-    expect(inPasteFrame).not.toContain('Paste callback URL and complete sign-in')
-
-    // Press 'c' while callback input is empty -> zero clipboard writes
-    setup.mockInput.pressKey('c')
-    await flushMicrotasks(2)
-    await setup.renderOnce()
-    expect(clipboardCalls.length).toBe(0)
-
-    setup.renderer.destroy()
-    await bridge.dispose()
-  })
-
-  it('2f. All 7 slash deep-links (/schedule, /team, /apikey, /market, /timeline, /import, /preset) via real createCordisTuiBridge keystrokes with tab-body-exclusive rendering', async () => {
-    const cases: Array<{
-      readonly cmd: string
-      readonly expectedDialog: string
-      readonly expectedSubview: string
-      readonly bodyExclusiveMarker: string
-      readonly absentDefaultMarker: string
-    }> = [
-      {
-        cmd: '/schedule',
-        expectedDialog: 'tasks',
-        expectedSubview: 'schedules',
-        bodyExclusiveMarker: 'No scheduled tasks configured',
-        absentDefaultMarker: 'No todo items recorded',
-      },
-      {
-        cmd: '/team',
-        expectedDialog: 'tasks',
-        expectedSubview: 'team',
-        bodyExclusiveMarker: 'No shared team tasks on board',
-        absentDefaultMarker: 'No todo items recorded',
-      },
-      {
-        cmd: '/apikey',
-        expectedDialog: 'account',
-        expectedSubview: 'apikey',
-        bodyExclusiveMarker: 'Select a model provider and press Enter to enter its key',
-        absentDefaultMarker: 'Sign in with DeepSeek Account (Recommended)',
-      },
-      {
-        cmd: '/market',
-        expectedDialog: 'plugins',
-        expectedSubview: 'market',
-        bodyExclusiveMarker: 'Search plugin market by package name or keyword',
-        absentDefaultMarker: 'Nested Plugin (nested-plugin)',
-      },
-      {
-        cmd: '/timeline',
-        expectedDialog: 'sessions',
-        expectedSubview: 'timeline',
-        bodyExclusiveMarker: 'No completed turns in current session',
-        absentDefaultMarker: '+ Create New Session',
-      },
-      {
-        cmd: '/import',
-        expectedDialog: 'sessions',
-        expectedSubview: 'import',
-        bodyExclusiveMarker: '/path/to/deepseek-conversations.json',
-        absentDefaultMarker: '+ Create New Session',
-      },
-      {
-        cmd: '/preset',
-        expectedDialog: 'models',
-        expectedSubview: 'presets',
-        bodyExclusiveMarker: 'Permission: danger-full-access',
-        absentDefaultMarker: 'Variant & Effort',
-      },
-    ]
-
-    const { bridge } = await createRealCordisHarness()
-    const setup = await testRender(
-      () =>
-        createComponent(DshOpenCodeApp, {
-          bridge,
-          initialAdaptation: createDefaultAdaptation(110, 32),
-          config: { locale: 'en-US', themeName: 'opencode', theme: 'dark', sidebarMinColumns: 120 },
-          onRequestQuit: () => {},
-        }),
-      { width: 110, height: 32 },
-    )
-    activeCleanups.push(async () => {
-      try {
-        if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-      } catch {}
-      await bridge.dispose()
-    })
-
-    await setup.renderOnce()
-
-    for (const tc of cases) {
-      await setup.mockInput.typeText(tc.cmd)
-      await flushMicrotasks(2)
-      setup.mockInput.pressEnter()
-      await flushMicrotasks(3)
-      await setup.renderOnce()
-
-      expect(bridge.state.activeDialog, `dialog for ${tc.cmd}`).toBe(tc.expectedDialog)
-      expect(bridge.state.activeModalSubview, `subview for ${tc.cmd}`).toBe(tc.expectedSubview)
-      const frame = setup.captureCharFrame()
-      expect(frame, `body marker for ${tc.cmd}`).toContain(tc.bodyExclusiveMarker)
-      expect(frame, `default tab marker must be absent for ${tc.cmd}`).not.toContain(
-        tc.absentDefaultMarker,
-      )
-
+      // Open Command Palette over active PermissionPrompt: Escape dismisses Command Palette ONLY, NOT PermissionPrompt
+      setup.mockInput.pressKey('p', { ctrl: true })
+      await setup.flush(50)
+      expect(setup.captureCharFrame()).toContain('Search commands')
       setup.mockInput.pressEscape()
-      await flushMicrotasks(6)
-      await setup.renderOnce()
-      expect(bridge.state.activeDialog, `dismissed for ${tc.cmd}`).toBe('none')
-    }
+      await setup.flush(50)
+      expect(resolvedDecision).toBeUndefined()
+      expect(setup.captureCharFrame()).toContain('Allow once')
 
-    setup.renderer.destroy()
-    await bridge.dispose()
-  })
+      // Now Enter confirms PermissionPrompt cleanly
+      setup.mockInput.pressEnter()
+      await setup.flush(60)
+      expect(resolvedDecision).toBe('allowed-once')
+      abort.abort()
+    } finally {
+      await setup.dispose()
+    }
+  }, 20000)
+
+  it('1b: isolates FormPrompt question navigation from underlying Prompt draft and submits selected option cleanly', async () => {
+    const harness = await createRealBridgeHarness({ locale: 'en-US' })
+    const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'en-US' })
+    try {
+      const abort = new AbortController()
+      const agents = harness.ctx.get('agents' as never) as unknown as { get: () => { ctx: { emit: (n: string, r: unknown) => void } } }
+      const activeAgent = agents.get()
+      activeAgent.ctx.emit('user-questions/request', {
+        questions: [
+          {
+            id: 'q-env',
+            header: 'Cluster',
+            question: 'Select deployment ring',
+            detail: 'Select deployment ring',
+            options: [
+              { label: 'canary', description: 'Canary ring' },
+              { label: 'prod', description: 'Production ring' },
+            ],
+          },
+        ],
+        signal: abort.signal,
+      })
+      await setup.flush(65)
+      const qFrame = setup.captureCharFrame()
+      expect(qFrame).toContain('Select deployment ring')
+      expect(qFrame).toContain('canary')
+      expect(qFrame).toContain('prod')
+
+      let answered: unknown
+      const origAnswer = harness.bridge.resolveUserQuestion.bind(harness.bridge)
+      harness.bridge.resolveUserQuestion = ((id: string, ans: Parameters<typeof origAnswer>[1]) => {
+        answered = ans
+        origAnswer(id, ans)
+      }) as typeof harness.bridge.resolveUserQuestion
+
+      setup.mockInput.pressArrow('down')
+      await setup.flush(30)
+      setup.mockInput.pressEnter()
+      await setup.flush(65)
+      expect(answered).toEqual({
+        answers: [{ id: 'q-env', selected: ['prod'] }],
+      })
+      abort.abort()
+    } finally {
+      await setup.dispose()
+    }
+  }, 20000)
+
+  it('1c: renders CJK double-width titles and model names at 80x24 narrow viewport without horizontal overflow', async () => {
+    const harness = await createRealBridgeHarness({ locale: 'zh-CN' })
+    const setup = await mountHeadlessApp(harness.bridge, 80, 24, { locale: 'zh-CN' })
+    try {
+      harness.emitSessionEvent({ type: 'turn/start', time: 1700000000100, data: { turn: 1 } })
+      harness.emitSessionEvent({
+        type: 'user/message',
+        time: 1700000000110,
+        surfaceOp: 'append',
+        data: createUserMessage({
+          content: [{ type: 'text', text: '测试超长中文双宽字符在八十列窄终端下的换行与裁剪安全性验证' }],
+          source: { kind: 'user' },
+        }),
+      })
+      await setup.flush(55)
+      const frame = setup.captureCharFrame()
+      expect(frame).toContain('测试超长中文')
+      for (const line of frame.split('\n')) {
+        expect(line.length).toBeLessThanOrEqual(80)
+      }
+    } finally {
+      await setup.dispose()
+    }
+  }, 20000)
+
+  it('1d: survives rapid multi-viewport resize oscillation (132x36 -> 80x24 -> 100x30 -> 140x40) during active streaming', async () => {
+    const harness = await createRealBridgeHarness({ locale: 'en-US' })
+    const setup = await mountHeadlessApp(harness.bridge, 132, 36, { locale: 'en-US' })
+    try {
+      harness.emitSessionEvent({ type: 'turn/start', time: 1700000000100, data: { turn: 1 } })
+      harness.emitSessionEvent({
+        type: 'user/message',
+        time: 1700000000110,
+        surfaceOp: 'append',
+        data: createUserMessage({
+          content: [{ type: 'text', text: 'Oscillate terminal dimensions rapidly' }],
+          source: { kind: 'user' },
+        }),
+      })
+      await setup.flush(40)
+      for (const [w, h] of [
+        [80, 24],
+        [100, 30],
+        [140, 40],
+        [80, 24],
+        [132, 36],
+      ] as const) {
+        setup.resize(w, h)
+        await setup.flush(30)
+      }
+      const finalFrame = setup.captureCharFrame()
+      expect(finalFrame).toContain('Oscillate terminal dimensions rapidly')
+      expect(setup.renderer.width).toBe(132)
+      expect(setup.renderer.height).toBe(36)
+    } finally {
+      await setup.dispose()
+    }
+  }, 20000)
+
+  it('2a: cycles across all 6 DSH OpenCode themes and dark/light modes without losing transcript scroll position', async () => {
+    const harness = await createRealBridgeHarness({ locale: 'en-US' })
+    const setup = await mountHeadlessApp(harness.bridge, 100, 28, { locale: 'en-US' })
+    try {
+      harness.emitSessionEvent({ type: 'turn/start', time: 1700000000100, data: { turn: 1 } })
+      harness.emitSessionEvent({
+        type: 'user/message',
+        time: 1700000000110,
+        surfaceOp: 'append',
+        data: createUserMessage({
+          content: [{ type: 'text', text: Array.from({ length: 40 }, (_, i) => `Theme row ${i + 1}`).join('\n') }],
+          source: { kind: 'user' },
+        }),
+      })
+      await setup.flush(50)
+      const sb = findTranscriptScrollBox(setup.renderer.root)
+      expect(sb.scrollHeight).toBeGreaterThan(30)
+      setup.mockInput.pressKey('b', { ctrl: true, meta: true })
+      await setup.flush(30)
+      const heldTop = sb.scrollTop
+
+      for (const theme of ['opencode', 'tokyonight', 'catppuccin', 'gruvbox', 'nord', 'dracula'] as const) {
+        harness.bridge.setTheme(theme, 'dark')
+        await setup.flush(25)
+      }
+      harness.bridge.toggleThemeMode()
+      await setup.flush(25)
+      expect(harness.bridge.state.themeMode).toBe('light')
+      expect(sb.scrollTop).toBe(heldTop)
+    } finally {
+      await setup.dispose()
+    }
+  }, 20000)
+
+  it('2b: handles rapid dialog open/close stacking (/permission -> Escape -> /team -> Escape -> /schedule -> Escape) cleanly', async () => {
+    const harness = await createRealBridgeHarness({ locale: 'en-US' })
+    const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'en-US' })
+    try {
+      for (const [cmd, expectedTitle, stepDown] of [
+        ['/permission', 'Permission Mode', true],
+        ['/team', 'Multi-Agent Team Board', false],
+        ['/schedule', 'Schedules & Timers', false],
+      ] as const) {
+        await setup.mockInput.typeText(cmd)
+        await setup.flush(35)
+        if (stepDown) {
+          setup.mockInput.pressArrow('down')
+          await setup.flush(20)
+        }
+        setup.mockInput.pressEnter()
+        await setup.flush(65)
+        expect(setup.captureCharFrame()).toContain(expectedTitle)
+        setup.mockInput.pressEscape()
+        await setup.flush(40)
+      }
+      expect(setup.captureCharFrame()).not.toContain('Schedules & Timers')
+    } finally {
+      await setup.dispose()
+    }
+  }, 20000)
+
+  it('2c: keeps /import dialog open and displays inline error when given a non-ZIP or missing archive path', async () => {
+    const harness = await createRealBridgeHarness({ locale: 'en-US' })
+    harness.bridge.importDeepseekChatArchive = async (zipPath: string) => {
+      throw new Error(`Invalid archive format: ${zipPath}`)
+    }
+    const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'en-US' })
+    try {
+      await setup.mockInput.typeText('/import')
+      await setup.flush(30)
+      setup.mockInput.pressEnter()
+      await setup.flush(60)
+      expect(setup.captureCharFrame()).toContain('Import DeepSeek Chat Archive')
+
+      await setup.mockInput.typeText('/nonexistent/corrupt.json')
+      await setup.flush(30)
+      setup.mockInput.pressEnter()
+      await setup.flush(65)
+      const errFrame = setup.captureCharFrame()
+      expect(errFrame).toContain('Import DeepSeek Chat Archive')
+      expect(errFrame).toContain('Invalid archive format')
+    } finally {
+      await setup.dispose()
+    }
+  }, 20000)
+
+  it('2d: boots cleanly on Home route when transcript is empty and transitions to Session on prompt submit', async () => {
+    const harness = await createRealBridgeHarness({ locale: 'en-US' })
+    let submittedText = ''
+    harness.bridge.submitInput = async (text: string) => {
+      submittedText = text
+      harness.emitSessionEvent({ type: 'turn/start', time: 1700000000200, data: { turn: 1 } })
+      harness.emitSessionEvent({
+        type: 'user/message',
+        time: 1700000000210,
+        surfaceOp: 'append',
+        data: createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { kind: 'user' },
+        }),
+      })
+    }
+    const setup = await mountHeadlessApp(harness.bridge, 100, 30, { locale: 'en-US' }, { route: 'home' })
+    try {
+      const homeFrame = setup.captureCharFrame()
+      expect(homeFrame).toContain('ctrl+p commands')
+      await setup.mockInput.typeText('Launch session from Home route')
+      await setup.flush(30)
+      setup.mockInput.pressEnter()
+      await setup.flush(80)
+      expect(submittedText).toBe('Launch session from Home route')
+      expect(setup.captureCharFrame()).toContain('Launch session from Home route')
+    } finally {
+      await setup.dispose()
+    }
+  }, 20000)
 })
 
 // Deterministic Mulberry32 PRNG for reproducible fuzzing

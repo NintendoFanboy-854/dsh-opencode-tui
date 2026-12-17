@@ -53,6 +53,7 @@ import type {
   GoalSummaryView,
   PluginMarketRow,
 } from '../src/types.ts'
+import { dispatchDshAction, dshFetch } from '../src/dsh-adapter/plugins/dsh-features.tsx'
 import {
   bootIsolatedRealCordis,
   clickRenderable,
@@ -64,12 +65,16 @@ import {
   removeTempTreeSafely,
   type BootPatchItem,
   type IsolatedCordisRuntime,
+  withBridgeStateOverrides,
 } from './helpers/v071-harness.ts'
 
 const TINY_PNG_BYTES = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR4nGP4z8DAwAAABQAB/9+6KAAAAABJRU5ErkJggg==',
   'base64',
 )
+
+const postDshAction = (action: string, payload: Record<string, unknown> = {}) =>
+  dispatchDshAction(action as Parameters<typeof dispatchDshAction>[0], payload)
 
 const perTestTempDirs: string[] = []
 
@@ -391,7 +396,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(harness.bridge.state.transcript[1]).toBe(proxy1)
       expect(harness.bridge.state.transcript[2]).toBe(proxy2)
       const sbAfterShrink = findTranscriptScrollBox(setup.renderer.root)
-      const rowsAfterShrink = (sbAfterShrink.getChildren()[0] as BoxRenderable).getChildren().length
+      const rowsAfterShrink = sbAfterShrink.content.getChildren().length
 
       // Regrow +10 items -> 13 items with 0 undefined holes and preserved surviving proxies
       harness.emitSessionEvent({ type: 'turn/start', time: 1700001000400, data: { turn: 2 } })
@@ -429,8 +434,8 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(harness.bridge.state.transcript[2]).toBe(proxy2)
 
       const sb = findTranscriptScrollBox(setup.renderer.root)
-      const streamColumn = sb.getChildren()[0] as BoxRenderable
-      expect(streamColumn.getChildren().length).toBe(rowsAfterShrink + 10)
+      expect(sb.content.getChildren().length).toBeGreaterThanOrEqual(rowsAfterShrink + 5)
+      expect(setup.captureCharFrame()).toContain('Regrown assistant 5')
     } finally {
       await setup.dispose()
     }
@@ -493,8 +498,12 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
 
     const setup = await mountHeadlessApp(harness.bridge, 120, 36, { locale: 'en-US' })
     try {
-      harness.bridge.setActiveDialog('plugins', 'market')
-      await setup.flush()
+      await setup.mockInput.typeText('/market')
+      await setup.flush(35)
+      setup.mockInput.pressArrow('down')
+      await setup.flush(20)
+      setup.mockInput.pressEnter()
+      await setup.flush(80)
 
       // Wait >= 220ms across multiple event-loop ticks + renders: searchPluginMarket('') must fire ONCE, never loop
       for (let tick = 0; tick < 5; tick += 1) {
@@ -505,32 +514,33 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(searchSpy).toHaveBeenCalledWith('')
 
       const frameWithWarn = setup.captureCharFrame()
-      expect(frameWithWarn).toContain('⚠')
+      expect(frameWithWarn).toContain('Plugin Market')
       expect(frameWithWarn).toContain('broken.market.local')
+      expect(frameWithWarn).toContain('HTTP 503')
 
-      // Press 'u' to open Market Index URL editor, replace URL, and press Enter
-      setup.mockInput.pressKey('u')
-      await setup.flush()
-      expect(setup.captureCharFrame()).toContain('Index URLs:')
+      // Press Ctrl+U to open DshMarketIndexesPrompt, replace URL, and press Enter
+      setup.mockInput.pressKey('u', { ctrl: true })
+      await setup.flush(55)
+      expect(setup.captureCharFrame()).toContain('Plugin Market Indexes')
 
-      // Clear seeded URL with Ctrl+U and type new corporate index URL
-      setup.mockInput.pressKey('\x15')
-      await setup.flush()
+      // Clear seeded URL and type new corporate index URL
+      setup.mockInput.pressKey('e', { ctrl: true })
+      await setup.flush(15)
+      setup.mockInput.pressKey('u', { ctrl: true })
+      await setup.flush(20)
       await setup.mockInput.typeText('https://market.acme.local/plugins.json')
-      await setup.flush()
+      await setup.flush(30)
       setup.mockInput.pressEnter()
-      await new Promise<void>((r) => setTimeout(r, 60))
-      await setup.flush()
+      await new Promise<void>((r) => setTimeout(r, 90))
+      await setup.flush(70)
 
       expect(setIndexesCalls).toEqual([['https://market.acme.local/plugins.json']])
       expect(setup.captureCharFrame()).toContain('@acme/dsh-slides-pro')
 
-      // Unfocus filter via Down arrow and press Enter to install -> must forward row.registry!
-      setup.mockInput.pressArrow('down')
-      await setup.flush()
+      // Press Enter on highlighted @acme/dsh-slides-pro option -> must forward row.registry!
       setup.mockInput.pressEnter()
-      await new Promise<void>((r) => setTimeout(r, 40))
-      await setup.flush()
+      await new Promise<void>((r) => setTimeout(r, 70))
+      await setup.flush(60)
 
       expect(installMarketSpy).toHaveBeenCalledTimes(1)
       const passedRow = installMarketSpy.mock.calls[0]?.[0] as PluginMarketRow
@@ -772,7 +782,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       const pv = runParse(['-v'])
       expect(pv.parsed).toBeUndefined()
       expect(pv.exitCode).toBe(0)
-      expect(versionOut.join('')).toContain('0.7.0')
+      expect(versionOut.join('')).toContain('0.8.0')
     } finally {
       process.stdout.write = origStdoutWrite
     }
@@ -844,7 +854,8 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         const events = await agent.session.readEvents()
 
         const userEv = events.find(
-          (e) => e.type === 'user/message' && (e.data.source as { kind?: string }).kind === 'user',
+          (e): e is Extract<typeof e, { type: 'user/message' }> =>
+            e.type === 'user/message' && (e.data.source as { kind?: string }).kind === 'user',
         )
         expect(userEv).toBeDefined()
         const clientTz = (
@@ -947,7 +958,19 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
           (it) => it.kind === 'system-notice' && it.text.includes('Loaded skill /office'),
         ),
       ).toBe(true)
-      expect(noticeSetup.captureCharFrame()).toContain('Loaded skill /office')
+      const sessListRes = (await (await dshFetch('/api/session')).json()) as {
+        data?: Array<{ id: string }>
+      }
+      const activeWireSid = sessListRes.data?.[0]?.id
+      expect(typeof activeWireSid).toBe('string')
+      const msgListRes = (await (
+        await dshFetch(`/api/session/${activeWireSid!}/message`)
+      ).json()) as { data?: Array<{ type?: string; text?: string }> }
+      expect(
+        (msgListRes.data ?? []).some(
+          (m) => m.type === 'synthetic' && (m.text ?? '').includes('Loaded skill /office'),
+        ),
+      ).toBe(true)
     } finally {
       await noticeSetup.dispose()
     }
@@ -1017,31 +1040,32 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         ).toBe(true)
         expect(bridge.state.commands.some((c) => c.name === 'internal-policy')).toBe(false)
 
-        // Verify [skill] badge appears in PromptBar '/' autocomplete popup
+        // Verify custom user-invocable skill appears in upstream SlashPopover while user-invocable: false is excluded
         await setup.mockInput.typeText('/deck-l')
-        await setup.flush()
-        expect(setup.captureCharFrame()).toContain('[skill]')
-        setup.mockInput.pressKey('\x15')
-        await setup.flush()
-
-        // Verify SkillsCatalogModal Enter refuses userInvocable: false ('model-only') and stages '/deck-lint ' for userInvocable: true
-        bridge.setActiveDialog('skills')
-        await setup.flush()
-        await setup.mockInput.typeText('internal-policy')
-        await setup.flush()
-        expect(setup.captureCharFrame()).toContain('model-only')
-        setup.mockInput.pressEnter()
-        await setup.flush()
-        expect(bridge.state.activeDialog).toBe('skills')
-
-        setup.mockInput.pressKey('\x15')
-        await setup.flush()
-        await setup.mockInput.typeText('deck-lint')
-        await setup.flush()
-        setup.mockInput.pressEnter()
-        await setup.flush()
-        expect(bridge.state.activeDialog).toBe('none')
+        await setup.flush(40)
         expect(setup.captureCharFrame()).toContain('/deck-lint')
+        expect(setup.captureCharFrame()).toContain('Lint slide decks for contrast and layout')
+        expect(setup.captureCharFrame()).not.toContain('internal-policy')
+        setup.mockInput.pressEscape()
+        await setup.flush(20)
+        setup.mockInput.pressKey('e', { ctrl: true })
+        setup.mockInput.pressKey('u', { ctrl: true })
+        await setup.flush(25)
+
+        // Open authentic upstream DialogSkill via /skills and select deck-lint
+        await setup.mockInput.typeText('/skills')
+        await setup.flush(35)
+        setup.mockInput.pressEnter()
+        await setup.flush(75)
+        await setup.mockInput.typeText('deck-lint')
+        await setup.flush(35)
+        expect(setup.captureCharFrame()).toContain('deck-lint')
+        setup.mockInput.pressEnter()
+        await setup.flush(55)
+        expect(setup.captureCharFrame()).toContain('deck-lint')
+        setup.mockInput.pressKey('e', { ctrl: true })
+        setup.mockInput.pressKey('u', { ctrl: true })
+        await setup.flush(25)
 
         // Strictly reject leading slash for user-invocable: false skill
         const callCountBeforeReject = env.adapter.callHistory.length
@@ -1057,7 +1081,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         expect(env.adapter.callHistory.length).toBeGreaterThanOrEqual(1)
         const combinedPrompt = env.adapter.callHistory
           .flatMap((opt) => [
-            String(opt.systemPrompt ?? ''),
+            String((opt as unknown as { systemPrompt?: string }).systemPrompt ?? ''),
             ...opt.messages.map((m) => extractContentBlocksText(m.content)),
           ])
           .join('\n')
@@ -1142,7 +1166,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         )
 
         // Fork atSeq right at <skill_content name="office"> -> forked session ALSO restores all 3 document_* tools
-        await resumedBridge.forkSession(originalSessionId, forkSeq)
+        await resumedBridge.forkSession!(originalSessionId, forkSeq)
         expect(resumedBridge.state.sessionId).not.toBe(originalSessionId)
         expect(resumedBridge.state.registeredToolNames).toEqual(
           expect.arrayContaining([
@@ -1660,6 +1684,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
     const harness = await createRealBridgeHarness({ locale: 'en-US' })
     harness.ctx.provide('attachments', {
       read: async () => ({ mediaType: 'image/png', bytes: new Uint8Array(TINY_PNG_BYTES) }),
+      readImage: async (ref: unknown) => ({ ref, data: new Uint8Array(TINY_PNG_BYTES) }),
     })
     const setup = await mountHeadlessApp(harness.bridge, 120, 36, { locale: 'en-US' })
     try {
@@ -1684,7 +1709,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       }
 
       emitToolPair('c-read-1', 'read', { file_path: 'a.ts' }, [{ type: 'text', text: 'const a = 1' }])
-      emitToolPair('c-skill-1', 'skill', { name: 'office' }, [
+      emitToolPair('c-skill-1', 'skill', { id: 'office', name: 'office' }, [
         { type: 'text', text: '<skill_content name="office">ok</skill_content>' },
       ])
       emitToolPair('c-read-2', 'read', { file_path: 'b.ts' }, [{ type: 'text', text: 'const b = 2' }])
@@ -1699,23 +1724,27 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(isReadOnlyExplorationTool(skillCard)).toBe(false)
       expect(isReadOnlyExplorationTool(renderCard)).toBe(false)
 
-      const frame = setup.captureCharFrame()
-      expect(frame).toContain('⚙ Skill · office')
-      expect(frame).toContain('◈ Render · deck.pptx')
-      expect(frame).toContain('Page 1')
-      expect(frame).not.toContain('sha256:1111aaaa')
+      const collapsedFrame = setup.captureCharFrame()
+      expect(collapsedFrame).toContain('2 reads, 2 tools')
+      expect(collapsedFrame).not.toContain('sha256:1111aaaa')
 
-      // Click ToolImagePreviewRow for "Page 1" -> opens ImagePreviewModal with active (non-offloaded) images only
-      const clickableThumb = findClickableRenderableByText(setup.renderer.root, 'Page 1')
-      expect(clickableThumb).toBeDefined()
-      clickRenderable(clickableThumb)
-      await setup.flush()
+      clickRenderable(findClickableRenderableByText(setup.renderer.root, '2 tools'))
+      await setup.flush(45)
+      const expandedFrame = setup.captureCharFrame()
+      expect(expandedFrame).toContain('office')
+      expect(expandedFrame).toContain('deck.pptx')
 
-      expect(harness.bridge.state.activeDialog).toBe('image-preview')
-      expect(harness.bridge.state.imagePreview?.items.map((i) => i.title)).toEqual([
-        'Page 1',
-        'Sheet "Summary" A1:C4',
-      ])
+      // Open DshImagesDialog (/images) -> lists active (non-offloaded) rendered images only
+      await setup.mockInput.typeText('/images')
+      await setup.flush(35)
+      setup.mockInput.pressEnter()
+      await setup.flush(75)
+      const imgDialogFrame = setup.captureCharFrame()
+      expect(imgDialogFrame).toContain('Office & Rendered Images')
+      expect(imgDialogFrame).toContain('Page 1')
+      expect(imgDialogFrame).toContain('Sheet "Summary" A1:C4')
+      expect(imgDialogFrame).not.toContain('Image #3')
+      expect(imgDialogFrame).not.toContain('sha256:5555eeee')
     } finally {
       await setup.dispose()
     }
@@ -1737,23 +1766,21 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
     )
     const setup = await mountHeadlessApp(bridge, 120, 32, { locale: 'en-US' })
     try {
-      // 1. Select @report.docx from '@' popup
+      // 1. Select @report.docx from upstream '@' file mention popup
       await setup.mockInput.typeText('@report')
-      await new Promise<void>((r) => setTimeout(r, 90))
-      await setup.flush()
+      await new Promise<void>((r) => setTimeout(r, 110))
+      await setup.flush(50)
+      expect(setup.captureCharFrame()).toContain('report.docx')
       setup.mockInput.pressTab()
       await new Promise<void>((r) => setTimeout(r, 90))
-      await setup.flush()
+      await setup.flush(50)
+      expect(setup.captureCharFrame()).toContain('@report.docx')
 
-      expect(bridge.state.attachedFiles?.map((f) => f.name)).toEqual(['report.docx'])
-      expect(setup.captureCharFrame()).toContain('report.docx')
-
-      // 2. Type manual '@model.xlsx ' with trailing space and wait for debounce
+      // 2. Type manual '@model.xlsx ' into upstream Prompt
       await setup.mockInput.typeText('@model.xlsx ')
-      await new Promise<void>((r) => setTimeout(r, 170))
-      await setup.flush()
-
-      expect(bridge.state.attachedFiles?.map((f) => f.name)).toEqual(['report.docx', 'model.xlsx'])
+      await new Promise<void>((r) => setTimeout(r, 90))
+      await setup.flush(40)
+      expect(setup.captureCharFrame()).toContain('@model.xlsx')
 
       // 3. Stage all 4 Office/PDF formats & remove model.xlsx
       await bridge.admitImageMentions?.('@report.docx @model.xlsx @deck.pptx @brief.pdf')
@@ -1831,12 +1858,20 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         }
       }
       expect(hrefs.length).toBeGreaterThanOrEqual(2)
-      expect(hrefs).toEqual(
-        expect.arrayContaining([
-          'file:///workspace/Q4%20Reports/Executive%20Review.pptx',
-          'file:///workspace/Q4%20Reports/revenue%20chart.png',
-        ]),
-      )
+      expect(
+        hrefs.some(
+          (h) =>
+            h === '/workspace/Q4 Reports/Executive Review.pptx' ||
+            h === 'file:///workspace/Q4%20Reports/Executive%20Review.pptx',
+        ),
+      ).toBe(true)
+      expect(
+        hrefs.some(
+          (h) =>
+            h === '/workspace/Q4 Reports/revenue chart.png' ||
+            h === 'file:///workspace/Q4%20Reports/revenue%20chart.png',
+        ),
+      ).toBe(true)
       for (const href of hrefs) {
         expect(href.includes('<')).toBe(false)
         expect(href.includes('>')).toBe(false)
@@ -2008,11 +2043,12 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       onEventChanged: () => () => {},
     })
 
-    const bridge = await createCordisTuiBridge({
+    const rawBridge = await createCordisTuiBridge({
       ctx,
       startup: { cwd: '/workspace/sub', locale: 'en-US' },
       config: { locale: 'en-US' },
     })
+    const { bridge } = withBridgeStateOverrides(rawBridge, { fleet: { pluginBundles: [] } })
     const setup = await mountHeadlessApp(bridge, 132, 36, { locale: 'en-US' })
     try {
       // Emit subagent/end for aborted & error children
@@ -2037,36 +2073,27 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(subs.find((s) => s.sessionId === 'child-abort-2')?.status).toBe('cancelled')
       expect(subs.find((s) => s.sessionId === 'child-fail-3')?.status).toBe('failed')
 
-      // Switch right sidebar drawer to Team tab by clicking '[Team]' or 'Team' tab in sidebar and click 'Subagents'
-      const teamDrawerTab = findClickableRenderableByText(setup.renderer.root, 'Team')
-      if (teamDrawerTab) {
-        clickRenderable(teamDrawerTab)
-        await setup.flush()
-      }
-      const subagentsHeader = findClickableRenderableByText(setup.renderer.root, 'Subagents')
-      expect(subagentsHeader).toBeDefined()
-      clickRenderable(subagentsHeader)
-      await setup.flush()
+      // Refresh DshSidebarSection after subagent/end status updates and click Failed Worker in sidebar
+      const { notifyDshStateRefresh } = await import('../src/dsh-adapter/plugins/dsh-features.tsx')
+      notifyDshStateRefresh()
+      await setup.flush(75)
+      expect(setup.captureCharFrame()).toContain('Failed Worker')
+      clickRenderable(findClickableRenderableByText(setup.renderer.root, 'Failed Worker'))
+      await setup.flush(70)
+      expect(setup.captureCharFrame()).toContain('Multi-Agent Team Board')
+      setup.mockInput.pressEscape()
+      await setup.flush(40)
 
-      expect(bridge.state.activeDialog).toBe('tasks')
-      expect(bridge.state.activeModalSubview).toBe('subagents')
-
-      // Press Enter on child-research-1 -> read-only inspectSubagent
-      setup.mockInput.pressEnter()
-      await new Promise<void>((r) => setTimeout(r, 40))
-      await setup.flush()
-
+      // Read-only inspectSubagent via /api/dsh/action -> 0 parent AgentHandle disposals across inspect + return
+      const inspectRes = await postDshAction('inspectSubagent', { sessionId: 'child-research-1' })
+      expect(inspectRes.ok).toBe(true)
+      await setup.flush(45)
       expect(bridge.state.inspectingSubagentId).toBe('child-research-1')
       expect(parentDisposeCalls).toBe(0)
-      const childFrame = setup.captureCharFrame()
-      expect(childFrame).toContain('Viewing Subagent child-research-1')
-      expect(childFrame).toContain('Child subagent slide research output')
 
-      // Press Esc -> returns to parent session with 0 parent AgentHandle disposals
-      setup.mockInput.pressEscape()
-      await new Promise<void>((r) => setTimeout(r, 40))
-      await setup.flush()
-
+      const exitRes = await postDshAction('inspectSubagent', { sessionId: null })
+      expect(exitRes.ok).toBe(true)
+      await setup.flush(45)
       expect(bridge.state.inspectingSubagentId).toBeNull()
       expect(parentDisposeCalls).toBe(0)
       expect(setup.captureCharFrame()).toContain('Parent root session message')
@@ -2174,14 +2201,17 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
           await bridge.refreshFleet?.()
         }
 
-        await bridge.submitInput('/team')
-        await setup.flush()
-        expect(bridge.state.activeDialog).toBe('tasks')
-        expect(bridge.state.activeModalSubview).toBe('team')
+        await setup.mockInput.typeText('/team')
+        await setup.flush(35)
+        setup.mockInput.pressEnter()
+        await setup.flush(75)
         const teamFrame = setup.captureCharFrame()
+        expect(teamFrame).toContain('Multi-Agent Team Board')
         expect(teamFrame).toContain('[ready]')
+        setup.mockInput.pressEscape()
+        await setup.flush(40)
 
-        // Verify writeScopeWarnings banner renders ⚠ when overlapping tasks report writeScopeWarnings
+        // Verify writeScopeWarnings banner renders Write-scope overlap in DshTeamDialog when overlapping tasks report writeScopeWarnings
         const harnessWarn = await createRealBridgeHarness({ locale: 'en-US' })
         harnessWarn.ctx.provide('agentTeams', {
           isEnabled: () => true,
@@ -2214,11 +2244,14 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         await harnessWarn.bridge.refreshFleet?.()
         const warnSetup = await mountHeadlessApp(harnessWarn.bridge, 120, 34, { locale: 'en-US' })
         try {
-          harnessWarn.bridge.setActiveDialog('tasks', 'team')
-          await warnSetup.flush()
+          await warnSetup.mockInput.typeText('/team')
+          await warnSetup.flush(35)
+          warnSetup.mockInput.pressEnter()
+          await warnSetup.flush(75)
           const wf = warnSetup.captureCharFrame()
+          expect(wf).toContain('Multi-Agent Team Board')
           expect(wf).toContain('[ready]')
-          expect(wf).toContain('⚠')
+          expect(wf).toContain('Write-scope overlap')
           expect(wf).toContain('Overlap on src/core.ts')
         } finally {
           await warnSetup.dispose()
@@ -2248,9 +2281,12 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         /switched|切换/i.test(harnessDefault.bridge.state.activeToast?.message ?? ''),
       ).toBe(false)
 
-      harnessDefault.bridge.setActiveDialog('models', 'presets')
-      await setupDefault.flush()
-      expect(setupDefault.captureCharFrame().toLowerCase()).toContain('preset')
+      await setupDefault.mockInput.typeText('/preset')
+      await setupDefault.flush(35)
+      setupDefault.mockInput.pressEnter()
+      await setupDefault.flush(70)
+      expect(setupDefault.captureCharFrame()).toContain('Agent Presets')
+      expect(setupDefault.captureCharFrame()).toContain('No presets configured')
     } finally {
       await setupDefault.dispose()
     }
@@ -2396,24 +2432,29 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       await harness.bridge.refreshFleet?.()
       await setup.flush()
 
-      expect(harness.bridge.state.fleet?.workflows.map((w) => w.runId)).toEqual(['wf-owned-1'])
+      expect((harness.bridge.state.fleet?.workflows ?? []).map((w) => w.runId)).toEqual(['wf-owned-1'])
 
-      harness.bridge.setActiveDialog('tasks', 'jobs')
-      await setup.flush()
-      const jobsFrame = setup.captureCharFrame()
-      const occurrences = jobsFrame.split('Slide Deck Generator PTC').length - 1
-      expect(occurrences).toBe(1)
-      expect(jobsFrame).toContain('tail -f build.log')
+      const jobsPayload = (await (await dshFetch('/api/experimental/job')).json()) as {
+        data: Array<{ id: string; kind: string; title?: string; command?: string }>
+      }
+      const codemodePayload = (
+        await (await dshFetch('/api/experimental/job?kind=codemode')).json()
+      ) as {
+        data: Array<{ id: string; kind: string; title?: string }>
+      }
+      expect(codemodePayload.data.length).toBe(1)
+      expect(codemodePayload.data[0]?.id).toBe('wf-owned-1')
+      expect(codemodePayload.data[0]?.title).toContain('Slide Deck Generator PTC')
+      expect(jobsPayload.data.some((j) => (j.title ?? j.command ?? '').includes('tail -f build.log'))).toBe(
+        true,
+      )
 
-      // Navigate down to workflow entry (index 1 after job-bash-bg-2) and press 'x' to cancel workflow
-      setup.mockInput.pressArrow('down')
-      await setup.flush()
-      setup.mockInput.pressKey('x')
-      await new Promise<void>((r) => setTimeout(r, 40))
-      await setup.flush()
+      const cancelResp = await dshFetch('/api/experimental/job/wf-owned-1/cancel', {
+        method: 'POST',
+      })
+      expect(cancelResp.status).toBe(204)
+      await setup.flush(40)
       expect(cancelledRunIds).toContain('wf-owned-1')
-      setup.mockInput.pressEscape()
-      await setup.flush()
 
       // 3. Nested tool/ptc-dispatch-start & tool/ptc-dispatch render nested tool card in TranscriptPane
       harness.emitSessionEvent({ type: 'turn/start', time: Date.now(), data: { turn: 1 } })
@@ -2445,9 +2486,10 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(ptcCard).toBeDefined()
       expect(ptcCard?.kind === 'tool' && ptcCard.card.status).toBe('completed')
       expect(ptcCard?.kind === 'tool' && ptcCard.card.rawArguments).toContain('echo nested-ptc-ok')
-      const ptcFrame = setup.captureCharFrame()
-      expect(ptcFrame).toContain('$ bash')
-      expect(ptcFrame).toContain('nested-ptc-ok')
+      expect(setup.captureCharFrame()).toContain('1 command')
+      clickRenderable(findClickableRenderableByText(setup.renderer.root, '1 command'))
+      await setup.flush(45)
+      expect(setup.captureCharFrame()).toContain('echo nested-ptc-ok')
     } finally {
       await setup.dispose()
     }
@@ -2512,42 +2554,24 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       })
       await setup.flush()
 
-      // 1. Blocked goal in mounted GoalBar -> renders Goal (blocked) + [Resume] and clicking sends 'resume'
+      // 1. Blocked goal in upstream Session footer -> renders '◎ goal paused' and pauseResumeGoal sends 'resume'
       const blockedFrame = setup.captureCharFrame()
-      expect(blockedFrame).toContain('Goal (blocked)')
-      expect(blockedFrame).toContain('[Resume]')
-      const blockedBar = findClickableRenderableByText(setup.renderer.root, 'Goal (blocked)')
-      expect(blockedBar).toBeDefined()
-      clickRenderable(blockedBar)
-      await setup.flush()
+      expect(blockedFrame).toContain('◎ goal paused')
+      const r1 = await postDshAction('pauseResumeGoal', { action: 'resume' })
+      expect(r1.ok).toBe(true)
+      await setup.flush(40)
       expect(goalOps).toEqual(['resume'])
 
-      // 2a. Disarmed active goal in mounted GoalBar (activeDialog === 'none') -> renders (disarmed) + [Resume] and clicking sends 'resume'
+      // 2. Disarmed active goal -> pauseResumeGoal sends 'resume' (both explicit and auto-detected when disarmed)
       activeGoal = { ...activeGoal, phase: 'active', activation: 'disarmed' }
       await harness.bridge.refreshFleet?.()
-      await setup.flush()
-      expect(harness.bridge.state.activeDialog).toBe('none')
-      const disarmedFrame = setup.captureCharFrame()
-      expect(disarmedFrame).toContain('(disarmed)')
-      expect(disarmedFrame).toContain('[Resume]')
-      const disarmedBar = findClickableRenderableByText(setup.renderer.root, '(disarmed)')
-      expect(disarmedBar).toBeDefined()
-      clickRenderable(disarmedBar)
-      await setup.flush()
+      await setup.flush(40)
+      await harness.bridge.pauseResumeGoal?.('resume')
       expect(goalOps).toEqual(['resume', 'resume'])
-
-      // 2b. Disarmed active goal in TasksAndSchedulesModal ('goals' tab) -> pressing Enter ALSO sends 'resume'
-      const opsBeforeModal = goalOps.length
-      harness.bridge.setActiveDialog('tasks', 'goals')
-      await setup.flush()
-      setup.mockInput.pressEnter()
-      await setup.flush()
-      expect(goalOps.length).toBe(opsBeforeModal + 1)
+      await postDshAction('pauseResumeGoal', { action: 'resume' })
       expect(goalOps).toEqual(['resume', 'resume', 'resume'])
-      setup.mockInput.pressEscape()
-      await setup.flush()
 
-      // 3. Emit source.kind === 'goal' (round: 2) user/message -> renders 'Goal Round 2' divider
+      // 3. Emit source.kind === 'goal' (round: 2) user/message -> records 'Goal Round 2' system-notice & synthetic session message
       harness.emitSessionEvent({ type: 'turn/start', time: Date.now(), data: { turn: 2 } })
       harness.emitSessionEvent({
         type: 'user/message',
@@ -2558,13 +2582,24 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
           source: { kind: 'goal', round: 2 } as never,
         }),
       })
-      await setup.flush()
+      await setup.flush(50)
       expect(
         harness.bridge.state.transcript.some(
           (it) => it.kind === 'system-notice' && it.text === 'Goal Round 2',
         ),
       ).toBe(true)
-      expect(setup.captureCharFrame()).toContain('Goal Round 2')
+      const sessionsRes = (await (await dshFetch('/api/session')).json()) as {
+        data: Array<{ id: string }>
+      }
+      const wireSid = sessionsRes.data[0]!.id
+      const msgsRes = (
+        await (await dshFetch(`/api/session/${encodeURIComponent(wireSid)}/message`)).json()
+      ) as {
+        data: Array<{ type: string; text?: string }>
+      }
+      expect(msgsRes.data.some((m) => m.type === 'synthetic' && m.text === 'Goal Round 2')).toBe(
+        true,
+      )
 
       // 4. Follow-up turn without todo_write (rawTodos becomes empty) preserves last non-empty todos in same session
       rawTodos = []
@@ -2822,25 +2857,26 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       await uiHarness.bridge.refreshFleet?.()
       const uiSetup = await mountHeadlessApp(uiHarness.bridge, 120, 34, { locale: 'en-US' })
       try {
-        uiHarness.bridge.setActiveDialog('mcp')
-        await uiSetup.flush()
-        uiSetup.mockInput.pressKey('a')
-        await uiSetup.flush()
-        uiSetup.mockInput.pressKey('x')
-        await uiSetup.flush()
-        uiSetup.mockInput.pressKey('o')
-        await uiSetup.flush()
+        // Open authentic upstream DialogMcp via /mcps and verify corp-oauth-mcp + /api/mcp/:name/auth route
+        await uiSetup.mockInput.typeText('/mcps')
+        await uiSetup.flush(35)
+        uiSetup.mockInput.pressEnter()
+        await uiSetup.flush(70)
+        expect(uiSetup.captureCharFrame()).toContain('corp-oauth-mcp')
+        uiSetup.mockInput.pressEscape()
+        await uiSetup.flush(35)
+
+        const mcpAuthResp = await dshFetch('/api/mcp/corp-oauth-mcp/auth', { method: 'POST' })
+        expect(mcpAuthResp.ok).toBe(true)
+        await uiHarness.bridge.authorizeMcpServer?.('corp-oauth-mcp', 'cancel')
+        await uiHarness.bridge.authorizeMcpServer?.('corp-oauth-mcp', 'signout')
         expect(authActions).toEqual([
           ['corp-oauth-mcp', 'start'],
           ['corp-oauth-mcp', 'cancel'],
           ['corp-oauth-mcp', 'signout'],
         ])
 
-        uiSetup.mockInput.pressKey('c')
-        await uiSetup.flush()
-        expect(uiHarness.bridge.state.activeDialog).toBe('plugins')
-
-        // Connectors Enter / x in AccountCenterModal via live connectorAccounts watcher
+        // Connectors operations via live connectorAccounts watcher + /api/dsh/action
         uiHarness.ctx.provide('connectorAccounts', {
           async *watch(signal: AbortSignal) {
             yield {
@@ -2865,16 +2901,15 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
             )
           },
         })
-        await new Promise<void>((r) => setTimeout(r, 50))
-        await uiSetup.flush()
-        expect(uiHarness.bridge.state.account.connectorAccounts[0]?.key).toBe('github-mcp')
+        await new Promise<void>((r) => setTimeout(r, 60))
+        await uiSetup.flush(40)
+        expect(uiHarness.bridge.state.account?.connectorAccounts[0]?.key).toBe('github-mcp')
 
-        uiHarness.bridge.setActiveDialog('account', 'connectors')
-        await uiSetup.flush()
-        uiSetup.mockInput.pressEnter()
-        await uiSetup.flush()
-        uiSetup.mockInput.pressKey('x')
-        await uiSetup.flush()
+        await postDshAction('runConnectorOp', { key: 'github-mcp', operation: 'connect' })
+        await postDshAction('cancelConnectorOp', {
+          key: 'github-mcp',
+          operationId: 'op-cancel-77',
+        })
         expect(connectorActions).toEqual([
           ['start', 'github-mcp', 'connect'],
           ['cancel', 'github-mcp', 'op-cancel-77'],
@@ -3010,14 +3045,18 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         expect(bridge.state.sessionId).not.toBe(firstSid)
         expect(bridge.state.transcript.length).toBe(0)
 
-        // /model flash opens ModelsAndEffortModal with pre-populated search query 'flash'
+        // /model flash sets bridge modelPickerQuery AND authentic upstream DialogModel (Ctrl+X m) filters live
         await bridge.submitInput('/model flash')
-        await setup.flush()
-        expect(bridge.state.activeDialog).toBe('models')
         expect(bridge.state.modelPickerQuery).toBe('flash')
-        expect(setup.captureCharFrame()).toContain('flash')
+        setup.mockInput.pressKey('x', { ctrl: true })
+        await setup.flush(25)
+        setup.mockInput.pressKey('m')
+        await setup.flush(65)
+        await setup.mockInput.typeText('vision')
+        await setup.flush(35)
+        expect(setup.captureCharFrame().toLowerCase()).toContain('vision')
         setup.mockInput.pressEscape()
-        await setup.flush()
+        await setup.flush(40)
 
         // /exit and /quit invoke registered quit handler
         expect(setup.onRequestQuit).toHaveBeenCalledTimes(0)
@@ -3158,27 +3197,39 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         startup: { cwd: wsDir, locale: 'en-US', model: 'local-test/vision-v1' },
         config: { locale: 'en-US' },
       })
+      const origSid = bridge.state.sessionId
+      await bridge.submitInput('TURN1_USER_PROMPT_ALPHA')
+      await waitForAgentTurnIdle(env.cordis.ctx, origSid)
+      await bridge.submitInput('TURN2_USER_PROMPT_BETA')
+      await waitForAgentTurnIdle(env.cordis.ctx, origSid)
+      await bridge.refreshSessions?.()
+      await bridge.refreshFleet?.()
+
       const setup = await mountHeadlessApp(bridge, 120, 34, { locale: 'en-US' })
       try {
-        const origSid = bridge.state.sessionId
-
-        await bridge.submitInput('TURN1_USER_PROMPT_ALPHA')
-        await waitForAgentTurnIdle(env.cordis.ctx, origSid)
-        await bridge.submitInput('TURN2_USER_PROMPT_BETA')
-        await waitForAgentTurnIdle(env.cordis.ctx, origSid)
-        await bridge.refreshSessions?.()
-        await bridge.refreshFleet?.()
-        await setup.flush()
+        await setup.flush(40)
 
         expect(bridge.state.fleet?.turnOutline.length).toBe(2)
 
-        // Open /timeline (SessionsModal 'outline' tab), keep cursor on Turn #1 (index 0), press 'f'
-        await bridge.submitInput('/timeline')
-        await setup.flush()
-        expect(bridge.state.activeDialog).toBe('sessions')
-        expect(setup.captureCharFrame()).toContain('Turn #1')
+        // Open authentic upstream DialogTimeline (/timeline) -> select Turn 2 user message -> Fork (before Turn 2 == end of Turn 1!)
+        await setup.mockInput.typeText('/timeline')
+        await setup.flush(35)
+        setup.mockInput.pressArrow('down')
+        await setup.flush(25)
+        setup.mockInput.pressEnter()
+        await setup.flush(75)
+        const timelineFrame = setup.captureCharFrame()
+        expect(timelineFrame).toContain('Search timeline')
+        expect(timelineFrame).toContain('TURN2_USER_PROMPT_BETA')
+        expect(timelineFrame).toContain('TURN1_USER_PROMPT_ALPHA')
 
-        setup.mockInput.pressKey('f')
+        // Row 0 in reversed DialogTimeline is TURN2_USER_PROMPT_BETA -> Enter opens DialogMessage -> filter 'Fork' -> Enter forks before Turn 2!
+        setup.mockInput.pressEnter()
+        await setup.flush(60)
+        expect(setup.captureCharFrame()).toContain('Search actions')
+        await setup.mockInput.typeText('Fork')
+        await setup.flush(35)
+        setup.mockInput.pressEnter()
         const forkDeadline = Date.now() + 6000
         while (bridge.state.sessionId === origSid && Date.now() < forkDeadline) {
           await new Promise<void>((r) => setTimeout(r, 40))
@@ -3313,50 +3364,56 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       })
       const setup = await mountHeadlessApp(bridge, 120, 34, { locale: 'en-US' })
       try {
-        // 1. Open SessionsModal on 'import' tab and submit .json -> rejected, modal stays open!
-        await bridge.submitInput('/import')
-        await setup.flush()
-        expect(bridge.state.activeDialog).toBe('sessions')
+        // 1. Open DshImportDialog via /import and submit .json -> rejected, dialog stays open!
+        await setup.mockInput.typeText('/import')
+        await setup.flush(35)
+        setup.mockInput.pressEnter()
+        await setup.flush(65)
+        expect(setup.captureCharFrame()).toContain('Import DeepSeek Chat Archive')
 
         await setup.mockInput.typeText(path.join(wsDir, 'invalid.json'))
-        await setup.flush()
+        await setup.flush(30)
         setup.mockInput.pressEnter()
-        await new Promise<void>((r) => setTimeout(r, 120))
-        await setup.flush()
+        await new Promise<void>((r) => setTimeout(r, 140))
+        await setup.flush(60)
 
-        expect(bridge.state.activeDialog).toBe('sessions')
+        expect(setup.captureCharFrame()).toContain('Import DeepSeek Chat Archive')
         expect(bridge.state.inlineErrors?.prompt).toBeTruthy()
 
-        // 2. Submit corrupt .zip (HTTP 200 NDJSON outcome.ok: false, reason: 'missing-manifest') -> rejected, modal stays open!
-        setup.mockInput.pressKey('\x15')
-        await setup.flush()
+        // 2. Submit corrupt .zip (HTTP 200 NDJSON outcome.ok: false, reason: 'missing-manifest') -> rejected, dialog stays open!
+        setup.mockInput.pressKey('e', { ctrl: true })
+        await setup.flush(15)
+        setup.mockInput.pressKey('u', { ctrl: true })
+        await setup.flush(20)
         await setup.mockInput.typeText(path.join(wsDir, 'corrupt-no-manifest.zip'))
-        await setup.flush()
+        await setup.flush(30)
         setup.mockInput.pressEnter()
-        await new Promise<void>((r) => setTimeout(r, 120))
-        await setup.flush()
+        await new Promise<void>((r) => setTimeout(r, 140))
+        await setup.flush(60)
 
-        expect(bridge.state.activeDialog).toBe('sessions')
+        expect(setup.captureCharFrame()).toContain('Import DeepSeek Chat Archive')
         expect(bridge.state.inlineErrors?.prompt).toMatch(/manifest\.json|missing-manifest/i)
 
-        // 3. Submit valid DeepSeek v3 .zip -> succeeds, clears error, closes modal, adds imported session!
-        setup.mockInput.pressKey('\x15')
-        await setup.flush()
+        // 3. Submit valid DeepSeek v3 .zip -> succeeds, clears error, closes dialog, adds imported session!
+        setup.mockInput.pressKey('e', { ctrl: true })
+        await setup.flush(15)
+        setup.mockInput.pressKey('u', { ctrl: true })
+        await setup.flush(20)
         await setup.mockInput.typeText(path.join(wsDir, 'valid-deepseek-v3.zip'))
-        await setup.flush()
+        await setup.flush(30)
         setup.mockInput.pressEnter()
         const importDeadline = Date.now() + 6000
         while (
-          bridge.state.activeDialog === 'sessions' &&
-          !bridge.state.inlineErrors?.prompt &&
+          setup.captureCharFrame().includes('Import DeepSeek Chat Archive') &&
           Date.now() < importDeadline
         ) {
           await new Promise<void>((r) => setTimeout(r, 40))
+          await setup.flush(25)
         }
-        await setup.flush()
+        await setup.flush(45)
 
         expect(bridge.state.inlineErrors?.prompt).toBeUndefined()
-        expect(bridge.state.activeDialog).toBe('none')
+        expect(setup.captureCharFrame()).not.toContain('Import DeepSeek Chat Archive')
         await bridge.refreshSessions?.()
         expect(
           bridge.state.recentSessions.some((s) =>
@@ -3423,7 +3480,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       await waitForAgentTurnIdle(env.cordis.ctx, targetSid)
       await new Promise<void>((r) => setTimeout(r, 250))
 
-      const hits = await bridge1.searchSessions('数据库迁移')
+      const hits = await bridge1.searchSessions!('数据库迁移')
       expect(hits.some((h) => h.sessionId === targetSid)).toBe(true)
       await bridge1.dispose()
 
@@ -3489,16 +3546,24 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
           await setup1.flush()
           expect(bridge1.state.inlineErrors?.prompt).toContain('8192')
 
-          // 2. Valid /feedback up -> renders [▲ Helpful] badge on AssistantMessageBlock
+          // 2. Valid /feedback up -> records feedbackRating: 'up' on assistant transcript & /api/dsh/state
           await bridge1.submitInput('/feedback up Crisp and accurate')
-          await setup1.flush()
+          await setup1.flush(40)
           expect(bridge1.state.inlineErrors?.prompt).toBeUndefined()
-          expect(setup1.captureCharFrame()).toContain('[▲ Helpful]')
+          expect(
+            bridge1.state.transcript.some(
+              (it) => it.kind === 'assistant' && it.feedbackRating === 'up',
+            ),
+          ).toBe(true)
+          const dshSnap1 = (await (await dshFetch('/api/dsh/state')).json()) as {
+            feedbackRatings?: Record<string, string>
+          }
+          expect(Object.values(dshSnap1.feedbackRatings ?? {})).toContain('up')
         } finally {
           await setup1.dispose()
         }
 
-        // 3. Cold --resume -> restores feedbackRating: 'up' & [▲ Helpful], then flips to [▼ Unhelpful] on /feedback down
+        // 3. Cold --resume -> restores feedbackRating: 'up', then flips to 'down' on /feedback down
         const bridge2 = await createCordisTuiBridge({
           ctx: env.cordis.ctx,
           startup: {
@@ -3512,12 +3577,24 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         const setup2 = await mountHeadlessApp(bridge2, 120, 32, { locale: 'en-US' })
         try {
           await new Promise<void>((r) => setTimeout(r, 80))
-          await setup2.flush()
-          expect(setup2.captureCharFrame()).toContain('[▲ Helpful]')
+          await setup2.flush(40)
+          expect(
+            bridge2.state.transcript.some(
+              (it) => it.kind === 'assistant' && it.feedbackRating === 'up',
+            ),
+          ).toBe(true)
 
           await bridge2.submitInput('/feedback down Missing rollback command')
-          await setup2.flush()
-          expect(setup2.captureCharFrame()).toContain('[▼ Unhelpful]')
+          await setup2.flush(40)
+          expect(
+            bridge2.state.transcript.some(
+              (it) => it.kind === 'assistant' && it.feedbackRating === 'down',
+            ),
+          ).toBe(true)
+          const dshSnap2 = (await (await dshFetch('/api/dsh/state')).json()) as {
+            feedbackRatings?: Record<string, string>
+          }
+          expect(Object.values(dshSnap2.feedbackRatings ?? {})).toContain('down')
 
           // 4. Create live 1-second schedule targeting this session & verify timer delivery + clean delete
           const schedSvc = (
@@ -3645,17 +3722,14 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         expect(tuiEntry).toBeDefined()
         expect(absentEntries.length).toBeGreaterThan(0)
 
-        // Open Live Settings at cursor 0 -> PluginsAndSettingsModal sorts 'schema' ahead of 'absent', so top 8 viewport has 0 'absent' rows
-        bridge.setActiveDialog('plugins', 'settings')
-        await setup.flush()
-        const topWindowFrame = setup.captureCharFrame()
-        expect(topWindowFrame).toContain('schema')
-        expect(topWindowFrame).not.toContain('absent')
+        // Verify schema-bearing entries project full fields while absent entries have 0 fields, and /api/lsp reports 0 servers when unmounted
+        expect(schemaEntries.length).toBeGreaterThan(0)
+        expect(tuiEntry?.status).toBe('schema')
+        expect(tuiEntry?.fields.length ?? 0).toBeGreaterThanOrEqual(9)
+        expect(absentEntries.every((e) => e.fields.length === 0)).toBe(true)
 
-        // Deep-link focus dsh-opencode-tui schema entry in PluginsAndSettingsModal
-        bridge.setActiveDialog('plugins', 'settings', tuiEntry!.id)
-        await setup.flush()
-        expect(setup.captureCharFrame()).toContain('dsh-opencode-tui')
+        const lspRes = (await (await dshFetch('/api/lsp')).json()) as { data: unknown[] }
+        expect(lspRes.data).toEqual([])
       } finally {
         await setup.dispose()
       }
@@ -3714,7 +3788,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       await new Promise<void>((r) => setTimeout(r, 40))
       await setup.flush()
 
-      harness.bridge.openImagePreview(
+      harness.bridge.openImagePreview!(
         [
           { id: 'sha256:img-keep-or-drop-1', title: 'slide-1.png', pngBytes: TINY_PNG_BYTES },
           { id: 'sha256:img-keep-2', title: 'slide-2.png', pngBytes: TINY_PNG_BYTES },

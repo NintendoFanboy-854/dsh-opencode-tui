@@ -15,6 +15,15 @@
     "./src/*": "./src/*",
     "./package.json": "./package.json"
   },
+  "imports": {
+    "#attention-sounds": "./src/upstream/tui/attention-sounds.node.ts",
+    "#string-width": "./src/upstream/tui/util/string-width.node.ts",
+    "#zed-sqlite": "./src/upstream/tui/editor-zed-sqlite.node.ts",
+    "#runtime-plugin-support": "./src/upstream/tui/plugin/runtime-plugin-support.node.ts",
+    "#plugin-source": "./src/upstream/plugin/source.node.ts",
+    "#global-roots": "./src/upstream/util/global-roots.ts",
+    "#runtime-import": "./src/upstream/util/runtime/import.node.ts"
+  },
   "files": [
     "dist",
     "src",
@@ -38,9 +47,21 @@
   "dependencies": {
     "@deepseek-ai/dsh-file-reference": "0.3.0-rc.2",
     "@opentui/core": "0.9.13",
+    "@opentui/keymap": "0.9.13",
     "@opentui/solid": "0.9.13",
+    "@solid-primitives/event-bus": "1.1.2",
+    "@standard-schema/spec": "1.1.0",
     "commander": "^15.0.0",
-    "solid-js": "1.9.17"
+    "effect": "4.1.0",
+    "entities": "7.0.1",
+    "fuzzysort": "3.1.0",
+    "get-east-asian-width": "1.7.0",
+    "mime-types": "3.0.2",
+    "open": "11.0.4",
+    "remeda": "2.26.0",
+    "solid-js": "1.9.17",
+    "string-width": "7.2.0",
+    "strip-ansi": "7.1.2"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.2.0",
@@ -187,6 +208,7 @@
     "@deepseek-ai/dsh-workspace": "0.3.0-rc.2",
     "@deepseek-ai/dsh-workspace-changes": "0.3.0-rc.2",
     "@deepseek-ai/schemastery": "3.20.0",
+    "@types/mime-types": "^3.0.1",
     "@types/node": "^24.12.2",
     "typescript": "^5.8.2",
     "vite": "7.3.7",

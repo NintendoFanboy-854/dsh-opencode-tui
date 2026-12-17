@@ -3,18 +3,189 @@
     "target": "ES2024",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2024"],
-    "types": ["node"],
+    "lib": [
+      "ESNext"
+    ],
+    "types": [
+      "node"
+    ],
     "jsx": "preserve",
     "jsxImportSource": "@opentui/solid",
     "allowImportingTsExtensions": true,
-    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": false,
     "strict": true,
+    "noUncheckedIndexedAccess": false,
     "noImplicitOverride": true,
-    "noUnusedLocals": true,
-    "noUnusedParameters": true,
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
     "skipLibCheck": true,
-    "noEmit": true
+    "noEmit": true,
+    "paths": {
+      "#attention-sounds": [
+        "./src/upstream/tui/attention-sounds.node.ts",
+        "./src/upstream/tui/src/attention-sounds.node.ts"
+      ],
+      "#string-width": [
+        "./src/upstream/tui/util/string-width.node.ts",
+        "./src/upstream/tui/src/util/string-width.node.ts"
+      ],
+      "#zed-sqlite": [
+        "./src/upstream/tui/editor-zed-sqlite.node.ts",
+        "./src/upstream/tui/src/editor-zed-sqlite.node.ts"
+      ],
+      "#runtime-plugin-support": [
+        "./src/upstream/tui/plugin/runtime-plugin-support.node.ts",
+        "./src/upstream/tui/src/plugin/runtime-plugin-support.node.ts"
+      ],
+      "#plugin-source": [
+        "./src/upstream/plugin/source.node.ts",
+        "./src/upstream/plugin/src/source.node.ts"
+      ],
+      "#global-roots": [
+        "./src/upstream/util/global-roots.ts",
+        "./src/upstream/util/src/global-roots.ts"
+      ],
+      "#runtime-import": [
+        "./src/upstream/util/runtime/import.node.ts",
+        "./src/upstream/util/src/runtime/import.node.ts"
+      ],
+      "@opencode/client": [
+        "./src/upstream/client/promise/index.ts",
+        "./src/upstream/client/index.ts",
+        "./src/upstream/client/src/promise/index.ts"
+      ],
+      "@opencode/client/service": [
+        "./src/upstream/client/promise/service.ts",
+        "./src/upstream/client/service.ts",
+        "./src/upstream/client/src/promise/service.ts"
+      ],
+      "@opencode/client/*": [
+        "./src/upstream/client/*",
+        "./src/upstream/client/*.ts",
+        "./src/upstream/client/*/index.ts",
+        "./src/upstream/client/src/*",
+        "./src/upstream/client/src/*.ts",
+        "./src/upstream/client/src/*/index.ts"
+      ],
+      "@opencode/theme/*": [
+        "./src/upstream/theme/*",
+        "./src/upstream/theme/*.ts",
+        "./src/upstream/theme/*/index.ts",
+        "./src/upstream/theme/src/*",
+        "./src/upstream/theme/src/*.ts",
+        "./src/upstream/theme/src/*/index.ts"
+      ],
+      "@opencode/schema": [
+        "./src/upstream/schema/index.ts",
+        "./src/upstream/schema/src/index.ts"
+      ],
+      "@opencode/schema/*": [
+        "./src/upstream/schema/*",
+        "./src/upstream/schema/*.ts",
+        "./src/upstream/schema/*/index.ts",
+        "./src/upstream/schema/src/*",
+        "./src/upstream/schema/src/*.ts",
+        "./src/upstream/schema/src/*/index.ts"
+      ],
+      "@opencode/protocol": [
+        "./src/upstream/protocol/index.ts",
+        "./src/upstream/protocol/src/index.ts"
+      ],
+      "@opencode/protocol/*": [
+        "./src/upstream/protocol/*",
+        "./src/upstream/protocol/*.ts",
+        "./src/upstream/protocol/*/index.ts",
+        "./src/upstream/protocol/src/*",
+        "./src/upstream/protocol/src/*.ts",
+        "./src/upstream/protocol/src/*/index.ts"
+      ],
+      "@opencode/plugin": [
+        "./src/upstream/plugin/promise/index.ts",
+        "./src/upstream/plugin/index.ts",
+        "./src/upstream/plugin/src/promise/index.ts"
+      ],
+      "@opencode/plugin/*": [
+        "./src/upstream/plugin/*",
+        "./src/upstream/plugin/*.ts",
+        "./src/upstream/plugin/*/index.ts",
+        "./src/upstream/plugin/src/*",
+        "./src/upstream/plugin/src/*.ts",
+        "./src/upstream/plugin/src/*/index.ts"
+      ],
+      "@opencode/util/*": [
+        "./src/upstream/util/*",
+        "./src/upstream/util/*.ts",
+        "./src/upstream/util/*/index.ts",
+        "./src/upstream/util/src/*",
+        "./src/upstream/util/src/*.ts",
+        "./src/upstream/util/src/*/index.ts"
+      ],
+      "@opencode/core/*": [
+        "./src/upstream/core/*",
+        "./src/upstream/core/*.ts",
+        "./src/upstream/core/*/index.ts",
+        "./src/upstream/core/src/*",
+        "./src/upstream/core/src/*.ts",
+        "./src/upstream/core/src/*/index.ts"
+      ],
+      "@opencode/merman/*": [
+        "./src/upstream/merman/*",
+        "./src/upstream/merman/*.ts",
+        "./src/upstream/merman/*/index.ts",
+        "./src/upstream/merman/src/*",
+        "./src/upstream/merman/src/*.ts",
+        "./src/upstream/merman/src/*/index.ts"
+      ],
+      "@opencode/latex/*": [
+        "./src/upstream/latex/*",
+        "./src/upstream/latex/*.ts",
+        "./src/upstream/latex/*/index.ts",
+        "./src/upstream/latex/src/*",
+        "./src/upstream/latex/src/*.ts",
+        "./src/upstream/latex/src/*/index.ts"
+      ],
+      "@opencode/simulation/frontend": [
+        "./src/upstream/simulation/frontend/simulation.ts",
+        "./src/upstream/simulation/frontend/index.ts",
+        "./src/upstream/simulation/src/frontend/simulation.ts"
+      ],
+      "@opencode/simulation/*": [
+        "./src/upstream/simulation/*",
+        "./src/upstream/simulation/*.ts",
+        "./src/upstream/simulation/*/index.ts",
+        "./src/upstream/simulation/src/*",
+        "./src/upstream/simulation/src/*.ts",
+        "./src/upstream/simulation/src/*/index.ts"
+      ],
+      "@opencode/ui/audio/*": [
+        "./src/upstream/ui/audio/*",
+        "./src/upstream/ui/assets/audio/*",
+        "./src/upstream/audio/*"
+      ],
+      "@opencode/tui": [
+        "./src/upstream/tui/index.tsx",
+        "./src/upstream/tui/src/index.tsx"
+      ],
+      "@opencode/tui/*": [
+        "./src/upstream/tui/*",
+        "./src/upstream/tui/*.ts",
+        "./src/upstream/tui/*.tsx",
+        "./src/upstream/tui/*/index.ts",
+        "./src/upstream/tui/*/index.tsx",
+        "./src/upstream/tui/src/*",
+        "./src/upstream/tui/src/*.ts",
+        "./src/upstream/tui/src/*.tsx",
+        "./src/upstream/tui/src/*/index.ts",
+        "./src/upstream/tui/src/*/index.tsx"
+      ]
+    }
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "tests/**/*.ts", "vite.config.ts"]
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "tests/**/*.ts",
+    "tests/**/*.tsx",
+    "vite.config.ts"
+  ]
 }

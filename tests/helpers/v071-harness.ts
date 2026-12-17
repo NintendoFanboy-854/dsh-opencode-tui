@@ -39,13 +39,14 @@ import {
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { ScrollBoxRenderable, type Renderable } from '@opentui/core'
+import { ScrollBoxRenderable, TextareaRenderable, type Renderable } from '@opentui/core'
 import { createTestRenderer } from '@opentui/core/testing'
 import { render } from '@opentui/solid'
+import { createStore } from 'solid-js/store'
 import { build as viteBuild } from 'vite'
-import solid from 'vite-plugin-solid'
 import { expect, vi } from 'vitest'
 import { DshOpenCodeApp } from '../../src/app.tsx'
+import type { MountedUpstreamOpenCodeTui } from '../../src/dsh-adapter/index.ts'
 import {
   DEFAULT_SIDEBAR_MIN_COLUMNS,
   extractContentBlocksText,
@@ -56,6 +57,7 @@ import type {
   CordisTuiBridge,
   DshTuiPluginConfig,
   TerminalAdaptationState,
+  TuiStartupOptions,
 } from '../../src/types.ts'
 
 export const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
@@ -330,41 +332,93 @@ export async function createRealBridgeHarness(config?: DshTuiPluginConfig) {
   }
 }
 
+export interface MountHeadlessAppOptions {
+  readonly ctx?: Context
+  readonly startup?: TuiStartupOptions
+  readonly route?: 'session' | 'home'
+}
+
 export async function mountHeadlessApp(
   bridge: CordisTuiBridge,
   width = 100,
   height = 28,
   config?: DshTuiPluginConfig,
+  options?: MountHeadlessAppOptions,
 ) {
   const onRequestQuit = vi.fn()
   const testSetup = await createTestRenderer({
     width,
     height,
+    kittyKeyboard: true,
     useMouse: true,
     exitOnCtrlC: false,
-    autoFocus: false,
   })
+  const startup: TuiStartupOptions =
+    options?.startup ??
+    (options?.route === 'home'
+      ? { cwd: bridge.state.cwd || '/workspace' }
+      : {
+          cwd: bridge.state.cwd || '/workspace',
+          resumeSessionId: bridge.state.sessionId || 'default',
+        })
+
+  let mountedUpstream: MountedUpstreamOpenCodeTui | undefined
+  let resolveReady!: (mounted: MountedUpstreamOpenCodeTui) => void
+  const readyPromise = new Promise<MountedUpstreamOpenCodeTui>((resolve) => {
+    resolveReady = resolve
+  })
+
   await render(
     () =>
       DshOpenCodeApp({
         bridge,
+        ctx: options?.ctx,
+        startup,
         initialAdaptation: makeAdaptation(width, height),
         config,
         onRequestQuit,
+        onReady: (mounted) => {
+          mountedUpstream = mounted
+          resolveReady(mounted)
+        },
       }),
     testSetup.renderer,
   )
-  const flush = async () => {
+  await readyPromise
+
+  const flush = async (waitMs = 20) => {
     await Promise.resolve()
+    await new Promise<void>((r) => setTimeout(r, waitMs))
+    await Promise.resolve()
+    await testSetup.renderOnce()
     await new Promise<void>((r) => setImmediate(r))
     await testSetup.renderOnce()
   }
-  await flush()
+  await flush(35)
+  const readyDeadline = Date.now() + 8000
+  while (Date.now() < readyDeadline) {
+    const hasExpectedSurface =
+      options?.route === 'home'
+        ? findAllRenderables(
+            testSetup.renderer.root,
+            (n): n is TextareaRenderable => n instanceof TextareaRenderable,
+          ).length > 0
+        : findAllRenderables(
+            testSetup.renderer.root,
+            (n): n is ScrollBoxRenderable => n instanceof ScrollBoxRenderable && n.screenX < 16,
+          ).length > 0
+    if (hasExpectedSurface) break
+    await flush(20)
+  }
   return {
     ...testSetup,
+    mountedUpstream: mountedUpstream!,
     onRequestQuit,
     flush,
     dispose: async () => {
+      if (mountedUpstream) {
+        await mountedUpstream.dispose()
+      }
       if (!testSetup.renderer.isDestroyed) {
         testSetup.renderer.destroy()
       }
@@ -392,7 +446,7 @@ export function findTranscriptScrollBox(root: Renderable): ScrollBoxRenderable {
     (n): n is ScrollBoxRenderable => n instanceof ScrollBoxRenderable,
   )
   expect(boxes.length).toBeGreaterThanOrEqual(1)
-  return boxes[0]!
+  return boxes.find((b) => b.screenX < 16) ?? boxes[0]!
 }
 
 export function findClickableRenderableByText(
@@ -425,6 +479,41 @@ export function findClickableRenderableByText(
   }
   visit(root)
   return match
+}
+
+export function findAllClickableRenderablesByText(
+  root: Renderable,
+  needle: string,
+): Renderable[] {
+  const results: Renderable[] = []
+  const seen = new Set<Renderable>()
+  const visit = (node: Renderable) => {
+    const anyNode = node as unknown as {
+      plainText?: string
+      _mouseListeners?: Record<string, unknown>
+    }
+    if (typeof anyNode.plainText === 'string' && anyNode.plainText.includes(needle)) {
+      let clickable: Renderable | null = node
+      while (clickable) {
+        const listeners = (
+          clickable as unknown as { _mouseListeners?: Record<string, unknown> }
+        )._mouseListeners
+        if (listeners && typeof listeners.up === 'function') {
+          if (!seen.has(clickable)) {
+            seen.add(clickable)
+            results.push(clickable)
+          }
+          break
+        }
+        clickable = clickable.parent
+      }
+    }
+    for (const child of node.getChildren()) {
+      visit(child)
+    }
+  }
+  visit(root)
+  return results
 }
 
 export function clickRenderable(node: Renderable | undefined): void {
@@ -706,33 +795,20 @@ if __name__ == "__main__":
     sys.exit(main())
 `
 
+const ssrBundleCache = new Map<string, Buffer>()
+
 async function buildSsrEntry(entryFile: string, outDir: string, entryFileName: string): Promise<void> {
-  const nmDir = path.join(PACKAGE_ROOT, 'node_modules')
+  const cacheKey = `${path.resolve(entryFile)}::${entryFileName}`
+  const cached = ssrBundleCache.get(cacheKey)
+  if (cached) {
+    fs.mkdirSync(outDir, { recursive: true })
+    fs.writeFileSync(path.join(outDir, entryFileName), cached)
+    return
+  }
   await viteBuild({
-    configFile: false,
+    configFile: path.join(PACKAGE_ROOT, 'vite.config.ts'),
     root: PACKAGE_ROOT,
     logLevel: 'silent',
-    plugins: [
-      solid({
-        solid: {
-          generate: 'universal',
-          moduleName: '@opentui/solid',
-        },
-      }),
-    ],
-    resolve: {
-      alias: [
-        { find: /^solid-js\/store$/, replacement: path.join(nmDir, 'solid-js/store/dist/store.js') },
-        { find: /^solid-js$/, replacement: path.join(nmDir, 'solid-js/dist/solid.js') },
-      ],
-      conditions: ['node'],
-    },
-    esbuild: {
-      jsx: 'automatic',
-    },
-    ssr: {
-      noExternal: ['@opentui/solid', 'solid-js', 'commander'],
-    },
     build: {
       ssr: entryFile,
       target: 'node26',
@@ -741,7 +817,6 @@ async function buildSsrEntry(entryFile: string, outDir: string, entryFileName: s
       minify: false,
       sourcemap: false,
       rollupOptions: {
-        external: [/^@deepseek-ai\//, /^@opentui\/core(\/|$)/, /^node:/],
         output: {
           format: 'esm',
           entryFileNames: entryFileName,
@@ -750,6 +825,10 @@ async function buildSsrEntry(entryFile: string, outDir: string, entryFileName: s
       },
     },
   })
+  const outPath = path.join(outDir, entryFileName)
+  if (fs.existsSync(outPath)) {
+    ssrBundleCache.set(cacheKey, fs.readFileSync(outPath))
+  }
 }
 
 export async function startRealPtySession(): Promise<RealPtySession> {
@@ -1270,4 +1349,94 @@ export const bootIsolatedRealCordis = bootIsolatedCordisRuntime
 export function toDirectoryFileUrl(dirPath: string): string {
   const normalized = dirPath.endsWith(path.sep) ? dirPath : `${dirPath}${path.sep}`
   return pathToFileURL(normalized).href
+}
+
+export interface BridgeStateOverrideInput {
+  readonly fleet?: Record<string, unknown>
+  readonly [key: string]: unknown
+}
+
+export function withBridgeStateOverrides(
+  baseBridge: CordisTuiBridge,
+  initialOverrides: BridgeStateOverrideInput = {},
+): {
+  readonly bridge: CordisTuiBridge
+  readonly setOverrides: (next: BridgeStateOverrideInput) => void
+} {
+  const { fleet: initFleet, ...initTop } = initialOverrides
+  const [topOverlay, setTopOverlay] = createStore<Record<string, unknown>>({ ...initTop })
+  const [fleetOverlay, setFleetOverlay] = createStore<Record<string, unknown>>({ pluginBundles: [], ...(initFleet ?? {}) })
+
+  const mergedFleetProxy: NonNullable<CordisTuiBridge['state']['fleet']> = new Proxy({} as NonNullable<CordisTuiBridge['state']['fleet']>, {
+    get(_t, prop, receiver) {
+      if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(fleetOverlay, prop)) {
+        return fleetOverlay[prop]
+      }
+      const baseFleet = baseBridge.state.fleet
+      return baseFleet ? Reflect.get(baseFleet as object, prop, receiver) : undefined
+    },
+    has(_t, prop) {
+      if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(fleetOverlay, prop)) return true
+      return baseBridge.state.fleet ? prop in (baseBridge.state.fleet as object) : false
+    },
+    ownKeys() {
+      const baseKeys = baseBridge.state.fleet ? Reflect.ownKeys(baseBridge.state.fleet as object) : []
+      return Array.from(new Set([...baseKeys, ...Reflect.ownKeys(fleetOverlay)]))
+    },
+    getOwnPropertyDescriptor(_t, prop): PropertyDescriptor | undefined {
+      return { configurable: true, enumerable: true, value: (mergedFleetProxy as unknown as Record<PropertyKey, unknown>)[prop] }
+    },
+  })
+
+  const mergedStateProxy: CordisTuiBridge['state'] = new Proxy({} as CordisTuiBridge['state'], {
+    get(_t, prop, receiver) {
+      if (prop === 'fleet') return mergedFleetProxy
+      if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(topOverlay, prop)) {
+        return topOverlay[prop]
+      }
+      return Reflect.get(baseBridge.state as object, prop, receiver)
+    },
+    has(_t, prop) {
+      if (prop === 'fleet') return true
+      if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(topOverlay, prop)) return true
+      return prop in (baseBridge.state as object)
+    },
+    ownKeys() {
+      return Array.from(new Set([...Reflect.ownKeys(baseBridge.state as object), ...Reflect.ownKeys(topOverlay)]))
+    },
+    getOwnPropertyDescriptor(_t, prop): PropertyDescriptor | undefined {
+      return { configurable: true, enumerable: true, value: (mergedStateProxy as unknown as Record<PropertyKey, unknown>)[prop] }
+    },
+  })
+
+  const methodOverrides: Record<PropertyKey, unknown> = {}
+  const wrappedBridge = new Proxy(baseBridge, {
+    get(target, prop, receiver) {
+      if (prop === 'state') return mergedStateProxy
+      if (Object.prototype.hasOwnProperty.call(methodOverrides, prop)) {
+        return methodOverrides[prop]
+      }
+      const val = Reflect.get(target as object, prop, receiver)
+      return typeof val === 'function' ? val.bind(target) : val
+    },
+    set(_target, prop, value) {
+      methodOverrides[prop] = value
+      return true
+    },
+  })
+
+  return {
+    bridge: wrappedBridge,
+    setOverrides(next: BridgeStateOverrideInput) {
+      const { fleet, ...rest } = next
+      for (const [k, v] of Object.entries(rest)) {
+        setTopOverlay(k, v)
+      }
+      if (fleet) {
+        for (const [k, v] of Object.entries(fleet)) {
+          setFleetOverlay(k, v)
+        }
+      }
+    },
+  }
 }

@@ -1,9 +1,11 @@
 /**
- * Layer 5 (`index`): Cordis plugin entry point for `@local/dsh-opencode-tui`.
+ * Cordis plugin entry point for `@local/dsh-opencode-tui`.
  * Keeps `apply(ctx, config)` synchronous, awaits `ctx.get('loader')?.await?.()`
- * inside managed async startup before creating or resuming an Agent, supports
- * keyless cold launch into `Home` view, `--locale`, `--port`, single-line non-TTY exit `1`,
- * live `.volatile()` settings updates without fiber teardown, and bounded idempotent `800 ms` teardown.
+ * inside managed async startup before creating or resuming an Agent, mounts
+ * authentic upstream OpenCode TUI via `mountUpstreamOpenCodeTui(...)`, supports
+ * keyless cold launch into upstream `<Home />`, `--locale`, `--port`, single-line
+ * non-TTY exit `1`, live `.volatile()` settings updates without fiber teardown,
+ * and bounded idempotent `800 ms` teardown.
  */
 
 import path from 'node:path'
@@ -11,9 +13,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { parseCmdline } from '@deepseek-ai/dsh-cmdline'
 import z from '@deepseek-ai/schemastery'
 import { createCliRenderer, type CliRenderer } from '@opentui/core'
-import { render } from '@opentui/solid'
 import { Command } from 'commander'
-import { DshOpenCodeApp } from './app.tsx'
 import {
   DEFAULT_SIDEBAR_MIN_COLUMNS,
   detectTerminalAdaptation,
@@ -24,6 +24,10 @@ import {
 } from './bridge/adaptive-schema.ts'
 import { createCordisTuiBridge } from './bridge/cordis-store.ts'
 import { sanitizeChildShellEnvironment } from './bridge/host-services.ts'
+import {
+  mountUpstreamOpenCodeTui,
+  type MountedUpstreamOpenCodeTui,
+} from './dsh-adapter/index.ts'
 import type {
   CollaborationMode,
   CordisTuiBridge,
@@ -35,8 +39,16 @@ import type {
 } from './types.ts'
 
 export { isVolatile, resolvePlainTuiConfig, sanitizeChildShellEnvironment }
+export {
+  createDshOpenCodeAdapter,
+  mountUpstreamOpenCodeTui,
+  type CreateDshOpenCodeAdapterOptions,
+  type DshOpenCodeAdapter,
+  type MountUpstreamOpenCodeTuiOptions,
+  type MountedUpstreamOpenCodeTui,
+} from './dsh-adapter/index.ts'
 
-const CLI_VERSION = '0.7.0'
+const CLI_VERSION = '0.8.0'
 
 const VALID_THEMES: readonly ThemeName[] = [
   'opencode',
@@ -155,7 +167,7 @@ export async function destroyCliRendererSafely(
     await Promise.race([
       closed.catch(() => undefined),
       new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, Math.max(50, timeoutMs))
+        timer = setTimeout(resolve, Math.max(10, timeoutMs))
         timer.unref?.()
       }),
     ])
@@ -519,6 +531,7 @@ export function apply(ctx: Context, config?: DshTuiPluginConfig): void {
   let disposed = false
   let renderer: CliRenderer | undefined
   let bridge: CordisTuiBridge | undefined
+  let mountedUpstream: MountedUpstreamOpenCodeTui | undefined
   let teardownTask: Promise<void> | undefined
 
   const unbindLiveVolatile = bindLiveVolatileTuiSettings(
@@ -536,14 +549,37 @@ export function apply(ctx: Context, config?: DshTuiPluginConfig): void {
 
   const teardown = (): Promise<void> => {
     if (teardownTask) return teardownTask
+    const teardownStartedAt = performance.now()
     disposed = true
     process.off('SIGHUP', onSighup)
     unbindLiveVolatile()
     teardownTask = (async () => {
-      await Promise.allSettled([
-        destroyCliRendererSafely(renderer, 800),
-        bridge ? bridge.dispose() : Promise.resolve(),
-      ])
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const disposalWork = Promise.allSettled([
+          mountedUpstream ? mountedUpstream.dispose() : Promise.resolve(),
+          destroyCliRendererSafely(
+            renderer,
+            Math.max(10, Math.floor(550 - (performance.now() - teardownStartedAt))),
+          ),
+          bridge ? bridge.dispose() : Promise.resolve(),
+        ])
+        const remainingMs = Math.max(
+          10,
+          Math.floor(620 - (performance.now() - teardownStartedAt)),
+        )
+        await Promise.race([
+          disposalWork,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, remainingMs)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+        }
+      }
     })()
     return teardownTask
   }
@@ -588,23 +624,26 @@ export function apply(ctx: Context, config?: DshTuiPluginConfig): void {
           })
           renderer = createdRenderer
           if (disposed) {
-            await destroyCliRendererSafely(createdRenderer, 800)
+            await destroyCliRendererSafely(createdRenderer, 600)
             return undefined
           }
 
           createdRenderer.setMaxListeners(20)
 
-          await render(
-            () => (
-              <DshOpenCodeApp
-                bridge={createdBridge}
-                initialAdaptation={adaptation}
-                config={effectiveConfig}
-                onRequestQuit={requestQuit}
-              />
-            ),
-            createdRenderer,
-          )
+          mountedUpstream = await mountUpstreamOpenCodeTui({
+            renderer: createdRenderer,
+            bridge: createdBridge,
+            ctx,
+            startup: startupOptions,
+            config,
+            onRequestQuit: requestQuit,
+          })
+
+          if (disposed) {
+            await mountedUpstream.dispose()
+            return undefined
+          }
+
           return createdRenderer
         },
       })

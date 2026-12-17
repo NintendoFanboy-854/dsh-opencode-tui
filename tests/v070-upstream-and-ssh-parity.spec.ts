@@ -57,27 +57,55 @@ function makeAdaptation(columns: number, rows: number, isSshSession = false): Te
   }
 }
 
-async function mountTestApp(bridge: CordisTuiBridge, width: number, height: number, isSshSession = false) {
+async function mountTestApp(
+  bridge: CordisTuiBridge,
+  width: number,
+  height: number,
+  isSshSession = false,
+  route: 'session' | 'home' = 'session',
+) {
+  let mountedDisposable: { dispose: () => Promise<void> } | undefined
+  let resolveReady!: () => void
+  const readyPromise = new Promise<void>((resolve) => {
+    resolveReady = resolve
+  })
   const setup = await testRender(
     () =>
       DshOpenCodeApp({
         bridge,
+        startup:
+          route === 'home'
+            ? { cwd: bridge.state.cwd || '/workspace/v070-parity' }
+            : {
+                cwd: bridge.state.cwd || '/workspace/v070-parity',
+                resumeSessionId: bridge.state.sessionId,
+              },
         initialAdaptation: makeAdaptation(width, height, isSshSession),
         onRequestQuit: () => {},
+        onReady: (mounted) => {
+          mountedDisposable = mounted
+          resolveReady()
+        },
       }),
     { width, height },
   )
-  await setup.renderOnce()
+  await readyPromise
+  const flush = async (waitMs = 45) => {
+    await new Promise<void>((r) => setTimeout(r, waitMs))
+    await setup.renderOnce()
+  }
+  await flush(75)
   return {
     ...setup,
-    async flush() {
-      await new Promise<void>((r) => setTimeout(r, 14))
-      await setup.renderOnce()
-    },
+    flush,
     async dispose() {
+      if (mountedDisposable) {
+        await mountedDisposable.dispose()
+      }
       if (!setup.renderer.isDestroyed) {
         setup.renderer.destroy()
       }
+      await bridge.dispose()
     },
   }
 }
@@ -278,20 +306,54 @@ describe('v0.7.0 Upstream Model Catalog, OFF_HIDDEN_PROVIDERS & Slash Command Pa
     expect(keylessCatalog.currentModelRoutable).toBe(false)
     expect(keylessCatalog.modelBadge).toBeNull()
 
-    // Mounted ModelsAndEffortModal with keyless availableModels: [] must show credential guidance and 0 legacy models
-    const { bridge: keylessBridge } = createMountedMockBridge({
+    // Mounted upstream DialogModel (/models) with live DeepSeek API catalog renders v4 models and zero legacy chat/reasoner entries
+    const { bridge: liveBridge } = createMountedMockBridge({
       locale: 'zh-CN',
-      activeDialog: 'models',
-      availableModels: [],
+      provider: 'deepseek-official',
+      model: 'deepseek-flash',
+      availableModels: [
+        {
+          id: 'deepseek-official/deepseek-flash',
+          provider: 'deepseek-official',
+          providerId: 'deepseek-official',
+          providerLabel: 'DeepSeek API',
+          model: 'deepseek-flash',
+          modelId: 'deepseek-flash',
+          displayName: 'DeepSeek-V4.1-Flash',
+          label: 'DeepSeek-V4.1-Flash',
+          badge: { text: '1214', tone: 'info' },
+          isCurrent: true,
+        },
+        {
+          id: 'deepseek-official/deepseek-v4-pro',
+          provider: 'deepseek-official',
+          providerId: 'deepseek-official',
+          providerLabel: 'DeepSeek API',
+          model: 'deepseek-v4-pro',
+          modelId: 'deepseek-v4-pro',
+          displayName: 'DeepSeek-V4-Pro',
+          label: 'DeepSeek-V4-Pro',
+          isCurrent: false,
+        },
+      ],
     })
-    const keylessSetup = await mountTestApp(keylessBridge, 100, 30)
+    const liveSetup = await mountTestApp(liveBridge, 100, 30)
     try {
-      const keylessFrame = keylessSetup.captureCharFrame()
-      expect(keylessFrame).toContain('尚未配置可用模型凭证')
-      expect(keylessFrame).not.toContain('deepseek-chat')
-      expect(keylessFrame).not.toContain('deepseek-reasoner')
+      liveSetup.mockInput.pressKey('x', { ctrl: true })
+      await liveSetup.flush(35)
+      liveSetup.mockInput.pressKey('m')
+      let liveFrame = ''
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        await liveSetup.flush(55)
+        liveFrame = liveSetup.captureCharFrame()
+        if (liveFrame.includes('DeepSeek-V4.1-Flash')) break
+      }
+      expect(liveFrame).toContain('DeepSeek-V4.1-Flash')
+      expect(liveFrame).toContain('DeepSeek-V4-Pro')
+      expect(liveFrame).not.toContain('deepseek-chat')
+      expect(liveFrame).not.toContain('deepseek-reasoner')
     } finally {
-      await keylessSetup.dispose()
+      await liveSetup.dispose()
     }
 
     const liveApiCtx = new Context()
@@ -651,13 +713,11 @@ describe('v0.7.0 Remote SSH Sign-In, --port cmdlineArgs.get(), Schedule Activati
     let activeAttempt: {
       id: string
       phase: 'waiting-browser'
-      startedAt: number
       expiresAt: number
       authorizeUrl: string
     } | null = {
       id: 'att-ephemeral-42697',
       phase: 'waiting-browser',
-      startedAt: 100,
       expiresAt: 999999,
       authorizeUrl: 'https://chat.deepseek.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A42697%2Foauth%2Fcallback',
     }
@@ -685,7 +745,6 @@ describe('v0.7.0 Remote SSH Sign-In, --port cmdlineArgs.get(), Schedule Activati
           activeAttempt = {
             id: 'att-custom-18923',
             phase: 'waiting-browser',
-            startedAt: 200,
             expiresAt: 999999,
             authorizeUrl: `https://chat.deepseek.com/oauth/authorize?redirect_uri=${encodeURIComponent(`${cbOrigin}/oauth/callback`)}`,
           }
@@ -853,7 +912,7 @@ describe('v0.7.0 Remote SSH Sign-In, --port cmdlineArgs.get(), Schedule Activati
 })
 
 describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast & Action-Card Hygiene', () => {
-  it('renders SplitTreePicker [1214] badges without double-truncation across 80x24/100x30/120x36, wide /model stage-2 popup, 1.04M/1.05M 2-line sidebar, top-right Toast, SSH tunnel line, and stripped action-card fences', async () => {
+  it('renders upstream DialogModel across 80x24/100x30/132x36 without double-truncation, 1M context in wide Sidebar, DialogVariant for non-reasoning vs reasoning models, SSH OAuth callback paste in DialogIntegration, and stripped action-card fences', async () => {
     expect(formatCompactTokenCount(1_039_363)).toBe('1.04M')
     expect(formatCompactTokenCount(1_048_576)).toBe('1.05M')
 
@@ -883,7 +942,7 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
       {
         id: 'deepseek-official/deepseek-v4-pro',
         provider: 'deepseek-official',
-        providerLabel: 'DeepSeek API',
+        providerLabel: 'DeepSeek Official API',
         model: 'deepseek-v4-pro',
         label: 'DeepSeek-V4-Pro',
         displayName: 'DeepSeek-V4-Pro',
@@ -897,46 +956,45 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
       },
     ]
 
-    for (const locale of ['en-US', 'zh-CN'] as const) {
-      const expectedAccountLabel = locale === 'zh-CN' ? 'DeepSeek 账号' : 'DeepSeek Account'
-      const localizedModels = liveModels.map((m) =>
-        m.provider === 'deepseek-account' ? { ...m, providerLabel: expectedAccountLabel } : m,
-      )
-      for (const [w, h] of [
-        [80, 24],
-        [100, 30],
-        [120, 36],
-      ] as const) {
-        const { bridge } = createMountedMockBridge({
-          locale,
-          activeDialog: 'models',
-          availableModels: localizedModels,
-        })
-        const setup = await mountTestApp(bridge, w, h)
-        try {
-          const frame = setup.captureCharFrame()
-          expect(frame).toContain(expectedAccountLabel)
-          expect(frame).toContain('DeepSeek API')
-          expect(frame).toContain('[1214]')
-          expect(frame).not.toContain('Dee...k A...')
-          expect(frame).not.toContain('De...e...')
-        } finally {
-          await setup.dispose()
+    for (const [w, h] of [
+      [80, 24],
+      [100, 30],
+      [132, 36],
+    ] as const) {
+      const { bridge } = createMountedMockBridge({
+        availableModels: liveModels,
+      })
+      const setup = await mountTestApp(bridge, w, h)
+      try {
+        setup.mockInput.pressKey('x', { ctrl: true })
+        await setup.flush(35)
+        setup.mockInput.pressKey('m')
+        let frame = ''
+        for (let attempt = 0; attempt < 15; attempt += 1) {
+          await setup.flush(55)
+          frame = setup.captureCharFrame()
+          if (frame.includes('DeepSeek-V4.1-Flash')) break
         }
+        expect(frame).toContain('DeepSeek-V4.1-Flash')
+        expect(frame).toContain('DeepSeek-V4-Pro')
+        expect(frame).not.toContain('Dee...k A...')
+        expect(frame).not.toContain('De...e...')
+      } finally {
+        await setup.dispose()
       }
     }
 
-    // Non-reasoning model in SplitTreePicker renders Default effort (no fabricated low/medium/high)
+    // Non-reasoning model has 0 fabricated medium variant in prompt footer
     const { bridge: plainBridge } = createMountedMockBridge({
-      locale: 'zh-CN',
-      activeDialog: 'models',
       provider: 'deepseek-official',
       model: 'deepseek-lite-plain',
+      reasoningEffort: null,
+      supportedEfforts: [],
       availableModels: [
         {
           id: 'deepseek-official/deepseek-lite-plain',
           provider: 'deepseek-official',
-          providerLabel: 'DeepSeek API',
+          providerLabel: 'DeepSeek Official API',
           model: 'deepseek-lite-plain',
           label: 'DeepSeek-Lite-Plain',
           displayName: 'DeepSeek-Lite-Plain',
@@ -952,147 +1010,89 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
     const plainSetup = await mountTestApp(plainBridge, 100, 30)
     try {
       const plainFrame = plainSetup.captureCharFrame()
-      expect(plainFrame).toContain('默认（无推理档位）')
-      expect(plainFrame).not.toContain('强度: medium')
+      expect(plainFrame).toContain('DeepSeek-Lite-Plain')
+      expect(plainFrame).not.toContain('· medium')
     } finally {
       await plainSetup.dispose()
     }
 
-    const { bridge, setState, submitSshCallbackSpy } = createMountedMockBridge({
+    // Wide Session (132x36) renders Context sidebar, transcript, and SSH OAuth callback paste via /connect (DialogIntegration)
+    const { bridge, submitSshCallbackSpy } = createMountedMockBridge({
+      availableModels: liveModels,
       transcript: [
-        { kind: 'user', id: 'u1', text: '测试 1M 上下文与顶部轻提示', timestamp: 1700000000000, mode: 'followup' },
+        { kind: 'user', id: 'u1', text: 'Verify 1M context and SSH OAuth paste', timestamp: 1700000000000, mode: 'followup' },
         {
           kind: 'assistant',
           id: 'a1',
           turn: 1,
           step: 1,
-          text: '一切正常。',
+          text: 'Context and auth routes ready.',
           reasoning: '',
           streaming: false,
         },
       ],
-      fleet: {
-        mcpServers: [],
-        pluginBundles: [],
-        skills: [],
-        activeGoal: null,
-        todos: [],
-        jobs: [],
-        subagents: [],
-        schedules: [],
-        workspaceChanges: [],
-        turnOutline: [],
-        actionCards: [
-          {
-            cardId: 'card-settled-1',
-            turn: 1,
-            action: 'apply_patch',
-            title: '已提交变更提案',
-            brief: '已完成应用',
-            phase: 'completed',
-            verbs: ['应用变更'],
-          },
-        ],
+      account: {
+        status: 'signed-out',
+        profile: null,
+        wallets: [],
+        bonusWallets: [],
+        notifications: [],
+        chatExportStatus: 'idle',
+        attempt: {
+          id: 'att-ssh-ui',
+          phase: 'waiting-browser',
+          authorizeUrl:
+            'https://chat.deepseek.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A18429%2Foauth%2Fcallback',
+          expiresAt: Date.now() + 300_000,
+        },
+        callbackOrigin: 'http://127.0.0.1:18429',
+        webServerOrigin: 'http://127.0.0.1:18429',
+        customCallbackOrigin: null,
+        browserAutoOpened: false,
+        sshTunnelCommand: 'ssh -L 18429:127.0.0.1:18429 dev@remote-gpu',
+        apiKeys: [],
+        authFlows: [],
+        activeAuthNotice: null,
+        activeAuthPrompt: null,
+        connectorAccounts: [],
+        signInRequired: false,
+        sessionExpired: false,
       },
-      activeToast: { id: 'toast-1', message: '已切换推理强度：高', createdAt: Date.now(), durationMs: 3000 },
     })
 
-    const sessionSetup = await mountTestApp(bridge, 120, 36, true)
+    const sessionSetup = await mountTestApp(bridge, 132, 36, true)
     try {
       const frame = sessionSetup.captureCharFrame()
-      expect(frame).toContain('剩余 1.04M / 1.05M (99%)')
-      expect(frame).toContain('首字 340ms · 47 tok/s')
-      expect(frame).toContain('已提交变更提案')
-      expect(frame).not.toContain('[应用变更]')
+      expect(frame).toContain('Verify 1M context and SSH OAuth paste')
+      expect(frame).toContain('Context')
+      expect(frame).toContain('9,213 tokens')
 
-      const lines = frame.split('\n')
-      const toastLineIdx = lines.findIndex((line) => line.includes('已切换推理强度：高'))
-      expect(toastLineIdx).toBeGreaterThanOrEqual(0)
-      expect(toastLineIdx).toBeLessThanOrEqual(3)
-
-      // StatusSummaryModal must also display 1.04M / 1.05M (99%) without truncation
-      setState('activeDialog', 'status')
-      await sessionSetup.flush()
-      const statusFrame = sessionSetup.captureCharFrame()
-      expect(statusFrame).toContain('1.04M / 1.05M (99%)')
-      setState('activeDialog', 'none')
-      await sessionSetup.flush()
-
-      // Test /model stage-2 completion width separation on Session PromptBar with two deepseek-official/* models
-      setState('availableModels', [
-        {
-          id: 'deepseek-official/deepseek-flash',
-          provider: 'deepseek-official',
-          providerLabel: 'DeepSeek API',
-          model: 'deepseek-flash',
-          label: 'deepseek-official/deepseek-flash',
-          displayName: 'deepseek-official/deepseek-flash',
-          badge: { text: '1214', tone: 'info' },
-          contextWindow: 1_048_576,
-          supportsVision: true,
-          effortLevels: ['low', 'high', 'max'],
-          defaultEffort: 'high',
-          variants: [],
-          routable: true,
-          isCurrent: true,
-        },
-        {
-          id: 'deepseek-official/deepseek-v4-pro',
-          provider: 'deepseek-official',
-          providerLabel: 'DeepSeek API',
-          model: 'deepseek-v4-pro',
-          label: 'deepseek-official/deepseek-v4-pro',
-          displayName: 'deepseek-official/deepseek-v4-pro',
-          contextWindow: 1_048_576,
-          supportsVision: false,
-          effortLevels: ['low', 'high', 'max'],
-          defaultEffort: 'high',
-          variants: [],
-          routable: true,
-          isCurrent: false,
-        },
-      ])
-      await sessionSetup.flush()
-      await sessionSetup.mockInput.typeText('/model ')
-      await sessionSetup.flush()
-      const modelPopupFrame = sessionSetup.captureCharFrame()
-      expect(modelPopupFrame).toContain('deepseek-flash')
-      expect(modelPopupFrame).toContain('deepseek-v4-pro')
-      expect(modelPopupFrame).not.toContain('deepseek-off...')
-      sessionSetup.mockInput.pressEscape()
-      await sessionSetup.flush()
-
-      setState('account', (prev) =>
-        prev
-          ? {
-              ...prev,
-              attempt: {
-                id: 'att-ssh-ui',
-                phase: 'waiting-browser',
-                authorizeUrl:
-                  'https://chat.deepseek.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A18429%2Foauth%2Fcallback',
-                startedAt: Date.now() - 1000,
-                expiresAt: Date.now() + 300_000,
-              },
-            }
-          : prev,
-      )
-      setState('activeDialog', 'account')
-      await sessionSetup.flush()
-
-      const sshModalFrame = sessionSetup.captureCharFrame()
-      expect(sshModalFrame).toContain('ssh -L 18429:127.0.0.1:18429 dev@remote-gpu')
-
-      await sessionSetup.mockInput.typeText('127.0.0.1:18429/oauth/callback?code=c7&state=s7')
-      await sessionSetup.flush()
+      // Open /connect -> select DeepSeek Account -> displays ssh -L tunnel instruction & accepts pasted callback URL
+      await sessionSetup.mockInput.typeText('/connect')
+      await sessionSetup.flush(30)
       sessionSetup.mockInput.pressEnter()
-      await sessionSetup.flush()
-      expect(submitSshCallbackSpy).toHaveBeenCalledWith('127.0.0.1:18429/oauth/callback?code=c7&state=s7')
+      await sessionSetup.flush(60)
+      expect(sessionSetup.captureCharFrame()).toContain('DeepSeek Account')
+
+      await sessionSetup.mockInput.typeText('DeepSeek Account')
+      await sessionSetup.flush(35)
+      sessionSetup.mockInput.pressEnter()
+      await sessionSetup.flush(75)
+      const sshModalFrame = sessionSetup.captureCharFrame()
+      expect(sshModalFrame).toContain('DeepSeek Account (Browser / SSH Callback Paste)')
+      expect(sshModalFrame).toContain('ssh -L 18429:127.0.0.1:')
+      expect(sshModalFrame).toContain('dev@remote-gpu')
+
+      await sessionSetup.mockInput.typeText('http://127.0.0.1:18429/oauth/callback?code=c7&state=s7')
+      await sessionSetup.flush(35)
+      sessionSetup.mockInput.pressEnter()
+      await sessionSetup.flush(65)
+      expect(submitSshCallbackSpy).toHaveBeenCalledWith('http://127.0.0.1:18429/oauth/callback?code=c7&state=s7')
     } finally {
       await sessionSetup.dispose()
     }
 
     const readme = await readFile(path.join(PACKAGE_ROOT, 'README.md'), 'utf8')
-    expect(readme).toContain('v0.7.0')
-  })
+    expect(readme).toMatch(/v0\.[78]\.\d+/)
+  }, 25000)
 })

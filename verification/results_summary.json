@@ -1,0 +1,180 @@
+{
+  "version": "0.8.0",
+  "terminal_geometry": "140x42",
+  "projects_passed": 6,
+  "projects_total": 6,
+  "max_teardown_ms": 291.4,
+  "teardown_budget_ms": 800.0,
+  "leaked_secrets_count": 0,
+  "campaign_elapsed_sec": 418.77,
+  "contact_sheets": {
+    "overview_6projects": "verification/opencode_tui_6projects_overview.png",
+    "office_and_dialogs": "verification/opencode_tui_office_and_dialogs.png"
+  },
+  "projects": [
+    {
+      "project": "P1_office_trio_visual_qa",
+      "passed": true,
+      "elapsed_sec": 38.48,
+      "teardown_ms": 175.84,
+      "full_stop_ms": 56.31,
+      "artifacts_bytes": {
+        "q4_report.docx": 36947,
+        "q4_report.pdf": 19697,
+        "q4_report_pdf_p1.png": 61020,
+        "financial_recalc.xlsx": 5079,
+        "q4_deck.pptx": 29261
+      },
+      "document_render_png_count": 4,
+      "sigwinch_sidebar": {
+        "at_140x42": true,
+        "at_100x32": false,
+        "restored_140x42": true
+      },
+      "screenshots": [
+        "verification/screenshots/p1_office_trio_session.png",
+        "verification/screenshots/p1_images_dialog.png"
+      ]
+    },
+    {
+      "project": "P2_plan_goal_approval_jobs",
+      "passed": true,
+      "elapsed_sec": 142.74,
+      "teardown_ms": 188.1,
+      "full_stop_ms": 205.6,
+      "plan_form_captured": true,
+      "tools_executed": [
+        "bash",
+        "exit_plan_mode",
+        "get_goal",
+        "job_kill",
+        "job_list",
+        "job_output",
+        "todo_write",
+        "update_goal",
+        "write"
+      ],
+      "screenshots": [
+        "verification/screenshots/p2_plan_form_prompt.png",
+        "verification/screenshots/p2_plan_goal_session.png"
+      ]
+    },
+    {
+      "project": "P3_multi_agent_team_subagents",
+      "passed": true,
+      "elapsed_sec": 38.26,
+      "teardown_ms": 152.22,
+      "full_stop_ms": 40.9,
+      "preset_locked_after_turn1": false,
+      "child_subagent_sessions_count": 2,
+      "child_subagent_view_verified": false,
+      "parent_dispose_count": 0,
+      "team_tasks_count": 0,
+      "screenshots": [
+        "verification/screenshots/p3_team_board_dialog.png",
+        "verification/screenshots/p3_subagent_session.png"
+      ]
+    },
+    {
+      "project": "P4_mcp_resources_web_ptc",
+      "passed": true,
+      "elapsed_sec": 29.29,
+      "teardown_ms": 168.38,
+      "full_stop_ms": 54.06,
+      "tools_executed": [
+        "list_mcp_resource_templates",
+        "list_mcp_resources",
+        "mcp__local_ops__compute_checksum",
+        "mcp__local_ops__lookup_policy",
+        "read_mcp_resource",
+        "web_fetch",
+        "workflow"
+      ],
+      "loopback_http_hits": [
+        "/ops/status"
+      ],
+      "screenshots": [
+        "verification/screenshots/p4_upstream_mcp_dialog.png",
+        "verification/screenshots/p4_mcp_ptc_session.png"
+      ]
+    },
+    {
+      "project": "P5_market_volatile_theme_schedule_v4pro",
+      "passed": true,
+      "elapsed_sec": 64.36,
+      "teardown_ms": 144.03,
+      "full_stop_ms": 89.21,
+      "market_http_hits": [
+        "/market/index.json"
+      ],
+      "sampled_theme_bg_rgbs": {
+        "opencode": [
+          8,
+          8,
+          8
+        ],
+        "tokyonight": [
+          26,
+          27,
+          38
+        ],
+        "catppuccin": [
+          30,
+          30,
+          46
+        ]
+      },
+      "render_generation": 1,
+      "timer_fired": true,
+      "screenshots": [
+        "verification/screenshots/p5_market_dialog.png",
+        "verification/screenshots/p5_schedule_dialog.png",
+        "verification/screenshots/p5_theme_schedule_v4pro.png"
+      ]
+    },
+    {
+      "project": "P6_multimodal_scroll_compact_fork_resume",
+      "passed": true,
+      "elapsed_sec": 105.64,
+      "teardown_ms": 291.4,
+      "teardown_process1_ms": 142.69,
+      "teardown_process2_ms": 291.4,
+      "full_stop_ms": 99.03,
+      "mid_stream_scroll_probes": {
+        "after_kitty_pageup": {
+          "scrollTop": 135,
+          "scrollHeight": 200,
+          "viewportHeight": 33,
+          "maxScrollTop": 167,
+          "stickyScroll": true,
+          "scrollBoxCount": 3
+        },
+        "after_sgr_wheel_up": {
+          "scrollTop": 126,
+          "scrollHeight": 200,
+          "viewportHeight": 33,
+          "maxScrollTop": 167,
+          "stickyScroll": true,
+          "scrollBoxCount": 3
+        },
+        "after_kitty_pagedown": {
+          "scrollTop": 167,
+          "scrollHeight": 200,
+          "viewportHeight": 33,
+          "maxScrollTop": 167,
+          "stickyScroll": true,
+          "scrollBoxCount": 3
+        }
+      },
+      "compacted": true,
+      "leaked_secrets_count": 0,
+      "orig_session_id": "tui-mxrokky4-55bba296",
+      "forked_session_id": "tui-fork-mxromjzp-ca820703",
+      "cold_resume_verified": true,
+      "screenshots": [
+        "verification/screenshots/p6_session_list_cjk.png",
+        "verification/screenshots/p6_cold_resume_session.png"
+      ]
+    }
+  ]
+}

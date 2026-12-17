@@ -1,0 +1,1263 @@
+/**
+ * OpenCode v2 catalog, workspace, VCS, filesystem, config, model/provider, agent, command,
+ * skill, reference, and plugin routes (`src/dsh-adapter/catalog-routes.ts`).
+ */
+import { existsSync } from 'node:fs'
+import { readdir, readFile, stat } from 'node:fs/promises'
+import path from 'node:path'
+import { safeCtxGet } from '../bridge/adaptive-schema.ts'
+import {
+  buildMergedCommands,
+  discoverAgentPresets,
+  OFF_HIDDEN_PROVIDERS,
+  orderModelProviders,
+} from '../bridge/fleet-bridge.ts'
+import type {
+  ModelOptionItem,
+  PluginBundleRow,
+  SkillCatalogRow,
+  WorkspaceChangedFileRow,
+  WorkspaceFileDiffView,
+} from '../types.ts'
+import { inferMimeFromPath } from './media-store.ts'
+import {
+  empty204,
+  jsonResponse,
+  type DshAdapterSharedContext,
+  type DshLocationEnvelope,
+  type RouteHandler,
+} from './shared-types.ts'
+
+const BOOT_EPOCH_MS = Date.now()
+
+const DEFAULT_AGENT_PERMISSIONS = [
+  { action: '*', resource: '*', effect: 'allow' as const },
+  { action: 'read', resource: '*.env', effect: 'ask' as const },
+  { action: 'read', resource: '*.env.*', effect: 'ask' as const },
+  { action: 'read', resource: '*.env.example', effect: 'allow' as const },
+]
+
+const IGNORED_FS_WALK_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.pnpm-store',
+  '.turbo',
+  '.next',
+  '.cache',
+])
+
+const CHINESE_COMMAND_ALIASES: ReadonlyArray<{ readonly name: string; readonly description: string }> = [
+  { name: '权限', description: '切换工具审批权限预设 (/permission)' },
+  { name: '计划', description: '切换只读架构规划模式 (/plan)' },
+  { name: '目标', description: '查看或设置自主目标监控 (/goal)' },
+  { name: '压缩', description: '手动压缩当前会话上下文 (/compact)' },
+  { name: '反馈', description: '提交当前回复评价反馈 (/feedback)' },
+  { name: '导出', description: '导出当前脱敏会话记录 (/export)' },
+]
+
+const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  'deepseek-account': 'DeepSeek Account',
+  'deepseek-official': 'DeepSeek Official API',
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  gemini: 'Google Gemini',
+  google: 'Google Gemini',
+  openrouter: 'OpenRouter',
+}
+
+interface GitInfoSnapshot {
+  readonly isGit: boolean
+  readonly gitDir?: string
+  readonly currentBranch?: string
+  readonly defaultBranch?: string
+  readonly branches: readonly string[]
+}
+
+async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+  try {
+    const raw = await request.text()
+    if (!raw.trim()) return {}
+    const parsed: unknown = JSON.parse(raw)
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+function resolveSafeTmpDir(cwd: string): string {
+  const envTmp = process.env.TMPDIR || process.env.TMP || process.env.TEMP
+  if (envTmp && envTmp.trim().length > 0) {
+    return path.resolve(envTmp.trim())
+  }
+  return path.resolve(cwd, '.dsh-tmp')
+}
+
+async function resolveGitSnapshot(directory: string): Promise<GitInfoSnapshot> {
+  let cursor = path.resolve(directory)
+  let gitPath: string | undefined
+  for (let depth = 0; depth < 8; depth++) {
+    const candidate = path.join(cursor, '.git')
+    if (existsSync(candidate)) {
+      gitPath = candidate
+      break
+    }
+    const parent = path.dirname(cursor)
+    if (parent === cursor) break
+    cursor = parent
+  }
+
+  if (!gitPath) {
+    return { isGit: false, branches: [] }
+  }
+
+  let actualGitDir = gitPath
+  try {
+    const st = await stat(gitPath)
+    if (st.isFile()) {
+      const content = await readFile(gitPath, 'utf8')
+      const match = /^gitdir:\s*(.+)$/mu.exec(content.trim())
+      if (match?.[1]) {
+        actualGitDir = path.resolve(path.dirname(gitPath), match[1].trim())
+      }
+    }
+  } catch {
+    // Keep gitPath fallback
+  }
+
+  let currentBranch: string | undefined
+  try {
+    const headRaw = (await readFile(path.join(actualGitDir, 'HEAD'), 'utf8')).trim()
+    const refMatch = /^ref:\s*refs\/heads\/(.+)$/u.exec(headRaw)
+    if (refMatch?.[1]) {
+      currentBranch = refMatch[1].trim()
+    } else if (headRaw.length >= 7) {
+      currentBranch = `HEAD (${headRaw.slice(0, 8)})`
+    }
+  } catch {
+    // Detached or unreadable HEAD
+  }
+
+  const branchSet = new Set<string>()
+  if (currentBranch && !currentBranch.startsWith('HEAD (')) {
+    branchSet.add(currentBranch)
+  }
+
+  let commonGitDir = actualGitDir
+  try {
+    const commondirRaw = (await readFile(path.join(actualGitDir, 'commondir'), 'utf8')).trim()
+    if (commondirRaw) {
+      commonGitDir = path.resolve(actualGitDir, commondirRaw)
+    }
+  } catch {
+    // Standard non-worktree git dir
+  }
+
+  try {
+    const headsDir = path.join(commonGitDir, 'refs', 'heads')
+    const entries = await readdir(headsDir, { withFileTypes: true })
+    for (const entry of entries) {
+      if (entry.isFile()) branchSet.add(entry.name)
+    }
+  } catch {
+    // Packed-refs or empty repo
+  }
+
+  let defaultBranch: string | undefined
+  try {
+    const originHead = (await readFile(path.join(commonGitDir, 'refs', 'remotes', 'origin', 'HEAD'), 'utf8')).trim()
+    const m = /^ref:\s*refs\/remotes\/origin\/(.+)$/u.exec(originHead)
+    if (m?.[1]) defaultBranch = m[1].trim()
+  } catch {
+    if (branchSet.has('main')) defaultBranch = 'main'
+    else if (branchSet.has('master')) defaultBranch = 'master'
+    else defaultBranch = currentBranch
+  }
+
+  return {
+    isGit: true,
+    gitDir: actualGitDir,
+    currentBranch,
+    defaultBranch,
+    branches: [...branchSet].sort((a, b) => a.localeCompare(b)),
+  }
+}
+
+function inferChangeStatus(row: WorkspaceChangedFileRow): 'added' | 'deleted' | 'modified' {
+  if (row.added > 0 && row.deleted === 0) return 'added'
+  if (row.deleted > 0 && row.added === 0) return 'deleted'
+  return 'modified'
+}
+
+export function formatWorkspaceFileDiffPatch(
+  row: WorkspaceChangedFileRow,
+  diffView: WorkspaceFileDiffView | null | undefined,
+): string {
+  const fileLabel = (row.display || row.path).replace(/^\/+/u, '')
+  if (!diffView) {
+    return `--- a/${fileLabel}\n+++ b/${fileLabel}\n`
+  }
+  if (diffView.kind === 'binary') {
+    return `--- a/${fileLabel}\n+++ b/${fileLabel}\nBinary files a/${fileLabel} and b/${fileLabel} differ\n`
+  }
+  if (diffView.kind === 'oversized') {
+    return `--- a/${fileLabel}\n+++ b/${fileLabel}\n@@ -1,0 +1,0 @@\n (diff omitted: oversized file)\n`
+  }
+  const fromHeader = diffView.before ? `a/${fileLabel}` : '/dev/null'
+  const toHeader = diffView.after ? `b/${fileLabel}` : '/dev/null'
+  const hunkBlocks = diffView.hunks.map((hunk) => {
+    const header = `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`
+    return [header, ...hunk.lines].join('\n')
+  })
+  return [`--- ${fromHeader}`, `+++ ${toHeader}`, ...hunkBlocks].join('\n') + '\n'
+}
+
+function resolveInsideWorkspace(baseDir: string, requestedRelOrAbs: string): string | null {
+  const root = path.resolve(baseDir)
+  const cleaned = requestedRelOrAbs.trim()
+  const candidate = cleaned.length === 0 || cleaned === '.'
+    ? root
+    : (path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(root, cleaned))
+  if (candidate === root || candidate.startsWith(`${root}${path.sep}`)) {
+    return candidate
+  }
+  return null
+}
+
+function toRelativeWorkspacePath(baseDir: string, absTarget: string): string {
+  const rel = path.relative(path.resolve(baseDir), absTarget).split(path.sep).join('/')
+  return rel.length === 0 ? '.' : rel
+}
+
+async function walkWorkspaceEntries(
+  baseDir: string,
+  query: string,
+  typeFilter: 'file' | 'directory' | undefined,
+  limit: number,
+): Promise<Array<{ readonly path: string; readonly type: 'file' | 'directory' }>> {
+  const root = path.resolve(baseDir)
+  const lowerQuery = query.trim().toLowerCase()
+  const results: Array<{ readonly path: string; readonly type: 'file' | 'directory'; readonly score: number }> = []
+  const queue: Array<{ readonly dir: string; readonly depth: number }> = [{ dir: root, depth: 0 }]
+  let visited = 0
+  const maxVisited = 2_500
+
+  while (queue.length > 0 && visited < maxVisited) {
+    const current = queue.shift()!
+    let dirents
+    try {
+      dirents = await readdir(current.dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const dirent of dirents) {
+      visited++
+      if (visited > maxVisited) break
+      if (dirent.name === '.git' || (dirent.isDirectory() && IGNORED_FS_WALK_DIRS.has(dirent.name))) {
+        continue
+      }
+      const absChild = path.join(current.dir, dirent.name)
+      const relPath = toRelativeWorkspacePath(root, absChild)
+      const entryType: 'file' | 'directory' = dirent.isDirectory() ? 'directory' : 'file'
+
+      if (dirent.isDirectory() && current.depth < 6) {
+        queue.push({ dir: absChild, depth: current.depth + 1 })
+      }
+
+      if (typeFilter && entryType !== typeFilter) continue
+
+      if (lowerQuery.length === 0) {
+        results.push({ path: relPath, type: entryType, score: 100 - current.depth })
+        continue
+      }
+
+      const lowerRel = relPath.toLowerCase()
+      const lowerBase = dirent.name.toLowerCase()
+      let score = -1
+      if (lowerBase === lowerQuery) score = 1000
+      else if (lowerBase.startsWith(lowerQuery)) score = 800 - lowerBase.length
+      else if (lowerBase.includes(lowerQuery)) score = 600 - lowerBase.length
+      else if (lowerRel.includes(lowerQuery)) score = 400 - lowerRel.length
+      else {
+        // Subsequence match for compact fuzzy file lookup
+        let qi = 0
+        for (let i = 0; i < lowerRel.length && qi < lowerQuery.length; i++) {
+          if (lowerRel[i] === lowerQuery[qi]) qi++
+        }
+        if (qi === lowerQuery.length) {
+          score = 150 - lowerRel.length
+        }
+      }
+
+      if (score >= 0) {
+        results.push({ path: relPath, type: entryType, score })
+      }
+    }
+  }
+
+  results.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.path.localeCompare(b.path)))
+  return results.slice(0, limit).map(({ path: p, type }) => ({ path: p, type }))
+}
+
+function buildModelCatalog(shared: DshAdapterSharedContext): {
+  readonly models: Array<Record<string, unknown>>
+  readonly providers: Array<Record<string, unknown>>
+} {
+  const state = shared.bridge.state
+  const rawModels: ModelOptionItem[] = state.availableModels.length > 0
+    ? [...state.availableModels]
+    : [
+      {
+        id: `${state.provider || 'deepseek-official'}/${state.model || 'deepseek-chat'}`,
+        provider: state.provider || 'deepseek-official',
+        providerId: state.provider || 'deepseek-official',
+        providerLabel: PROVIDER_DISPLAY_NAMES[state.provider || 'deepseek-official'] ?? (state.provider || 'deepseek-official'),
+        model: state.model || 'deepseek-chat',
+        modelId: state.model || 'deepseek-chat',
+        displayName: state.model || 'deepseek-chat',
+        label: state.model || 'deepseek-chat',
+        isCurrent: true,
+        reasoningEfforts: state.supportedEfforts ?? [],
+        contextWindow: state.contextMeter?.contextWindow ?? 128_000,
+        routable: true,
+      },
+    ]
+
+  const providerMap = new Map<string, { id: string; name: string; routable: boolean }>()
+  const seenModelKeys = new Set<string>()
+  const models: Array<Record<string, unknown>> = []
+
+  for (const item of rawModels) {
+    const providerID = (item.providerId || item.provider || 'deepseek-official').trim()
+    const modelID = (item.modelId || item.model || '').trim()
+    if (!providerID || !modelID) continue
+    const dedupKey = `${providerID}/${modelID}`
+    if (seenModelKeys.has(dedupKey)) continue
+    seenModelKeys.add(dedupKey)
+
+    const providerLabel = item.providerLabel
+      || PROVIDER_DISPLAY_NAMES[providerID]
+      || providerID
+    const existingProvider = providerMap.get(providerID)
+    providerMap.set(providerID, {
+      id: providerID,
+      name: providerLabel,
+      routable: Boolean(existingProvider?.routable || item.routable !== false),
+    })
+
+    const rawEfforts = [
+      ...(item.reasoningEfforts ?? item.effortLevels ?? item.variants ?? []),
+    ].filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+    const uniqueEfforts = [...new Set(rawEfforts)]
+    const filteredEfforts = OFF_HIDDEN_PROVIDERS.has(providerID)
+      ? uniqueEfforts.filter(e => e !== 'off' || item.defaultEffort === 'off')
+      : uniqueEfforts
+
+    const contextLimit = typeof item.contextWindow === 'number' && item.contextWindow > 0
+      ? Math.trunc(item.contextWindow)
+      : (state.contextMeter?.contextWindow ?? 128_000)
+
+    models.push({
+      id: modelID,
+      modelID,
+      providerID,
+      name: item.displayName || item.label || modelID,
+      type: 'chat',
+      capabilities: {
+        tools: true,
+        input: item.supportsVision ? ['text', 'image'] : ['text'],
+        output: ['text'],
+      },
+      variants: filteredEfforts.map(id => ({ id })),
+      ...(item.defaultEffort ? { defaultVariant: item.defaultEffort } : {}),
+      time: { released: 0 },
+      cost: [],
+      status: 'active',
+      enabled: item.routable !== false,
+      limit: {
+        context: contextLimit,
+        output: 16_384,
+      },
+    })
+  }
+
+  // Ensure active bridge model is always present in catalog even before async discovery completes
+  if (state.provider && state.model) {
+    const activeKey = `${state.provider}/${state.model}`
+    if (!seenModelKeys.has(activeKey)) {
+      seenModelKeys.add(activeKey)
+      if (!providerMap.has(state.provider)) {
+        providerMap.set(state.provider, {
+          id: state.provider,
+          name: PROVIDER_DISPLAY_NAMES[state.provider] ?? state.provider,
+          routable: true,
+        })
+      }
+      const activeEfforts = (state.supportedEfforts ?? []).filter(
+        e => !OFF_HIDDEN_PROVIDERS.has(state.provider) || e !== 'off',
+      )
+      models.unshift({
+        id: state.model,
+        modelID: state.model,
+        providerID: state.provider,
+        name: state.model,
+        type: 'chat',
+        capabilities: {
+          tools: true,
+          input: ['text', 'image'],
+          output: ['text'],
+        },
+        variants: activeEfforts.map(id => ({ id })),
+        time: { released: 0 },
+        cost: [],
+        status: 'active',
+        enabled: true,
+        limit: {
+          context: state.contextMeter?.contextWindow ?? 128_000,
+          output: 16_384,
+        },
+      })
+    }
+  }
+
+  const orderedProviders = orderModelProviders([...providerMap.values()]).map(p => ({
+    id: p.id,
+    integrationID: p.id,
+    name: p.name,
+    activation: 'enabled' as const,
+    package: '@deepseek-ai/dsh',
+  }))
+
+  return { models, providers: orderedProviders }
+}
+
+async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array<Record<string, unknown>>> {
+  const state = shared.bridge.state
+  const activeModelRef = state.provider && state.model
+    ? {
+      providerID: state.provider,
+      id: state.model,
+      ...(state.reasoningEffort ? { variant: state.reasoningEffort } : {}),
+    }
+    : undefined
+
+  const agents: Array<Record<string, unknown>> = [
+    {
+      id: 'build',
+      name: 'build',
+      ...(activeModelRef ? { model: activeModelRef } : {}),
+      request: { settings: {}, headers: {}, body: {} },
+      description: 'Default DeepSeek Harness execution and coding agent',
+      mode: 'primary',
+      hidden: false,
+      permissions: DEFAULT_AGENT_PERMISSIONS,
+    },
+    {
+      id: 'plan',
+      name: 'plan',
+      ...(activeModelRef ? { model: activeModelRef } : {}),
+      request: { settings: {}, headers: {}, body: {} },
+      description: 'Read-only planning and design review agent (/plan)',
+      mode: 'primary',
+      hidden: false,
+      color: '#f5a742',
+      permissions: DEFAULT_AGENT_PERMISSIONS,
+    },
+  ]
+
+  const seenIds = new Set<string>(['build', 'plan'])
+  const discoveredPresets = await discoverAgentPresets(shared.ctx, undefined).catch(() => ({ activePreset: 'default', availablePresets: [] as readonly string[] }))
+  const presetNames = [...new Set([...(state.availablePresets ?? []), ...discoveredPresets.availablePresets])]
+
+  for (const presetName of presetNames) {
+    const clean = presetName.trim()
+    if (!clean || seenIds.has(clean)) continue
+    seenIds.add(clean)
+    agents.push({
+      id: clean,
+      name: clean,
+      ...(activeModelRef ? { model: activeModelRef } : {}),
+      request: { settings: {}, headers: {}, body: {} },
+      description: `DeepSeek Harness agent preset (${clean})`,
+      mode: 'all',
+      hidden: false,
+      permissions: DEFAULT_AGENT_PERMISSIONS,
+    })
+  }
+
+  // Subagent role completion target (`@explore`, `@general`)
+  for (const subRole of ['general', 'explore']) {
+    if (seenIds.has(subRole)) continue
+    seenIds.add(subRole)
+    agents.push({
+      id: subRole,
+      name: subRole,
+      request: { settings: {}, headers: {}, body: {} },
+      description: `Subagent worker (${subRole})`,
+      mode: 'subagent',
+      hidden: false,
+      permissions: DEFAULT_AGENT_PERMISSIONS,
+    })
+  }
+
+  return agents
+}
+
+async function buildSkillCatalog(
+  shared: DshAdapterSharedContext,
+  baseDir: string,
+): Promise<Array<Record<string, unknown>>> {
+  const skillsByName = new Map<string, {
+    readonly name: string
+    readonly description: string
+    readonly path: string
+    readonly content: string
+    readonly autoinvoke: boolean
+  }>()
+
+  const skillsSvc = safeCtxGet<{
+    list?: (opts?: { cwd?: string }) => Promise<ReadonlyArray<Record<string, unknown>>>
+    load?: (name: string, opts?: { cwd?: string }) => Promise<Record<string, unknown> | undefined>
+  }>(shared.ctx, 'skills')
+
+  if (skillsSvc && typeof skillsSvc.list === 'function') {
+    const listed = await skillsSvc.list({ cwd: baseDir }).catch(() => [])
+    for (const raw of listed) {
+      const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+      if (!name) continue
+      const description = typeof raw.description === 'string' ? raw.description : ''
+      const rawPath = typeof raw.filePath === 'string'
+        ? raw.filePath
+        : (typeof raw.location === 'string'
+          ? raw.location
+          : (typeof raw.path === 'string' ? raw.path : ''))
+      const resolvedPath = rawPath && path.isAbsolute(rawPath)
+        ? rawPath
+        : path.resolve(baseDir, rawPath || `.skills/${name}/SKILL.md`)
+      let content = typeof raw.body === 'string'
+        ? raw.body
+        : (typeof raw.content === 'string' ? raw.content : '')
+      if (!content && existsSync(resolvedPath)) {
+        content = await readFile(resolvedPath, 'utf8').catch(() => '')
+      }
+      const invocation = typeof raw.invocation === 'object' && raw.invocation !== null
+        ? (raw.invocation as { modelInvocable?: boolean })
+        : undefined
+      const autoinvoke = invocation?.modelInvocable !== undefined
+        ? invocation.modelInvocable !== false
+        : raw.modelInvocable !== false
+      skillsByName.set(name, {
+        name,
+        description,
+        path: resolvedPath,
+        content,
+        autoinvoke,
+      })
+    }
+  }
+
+  const fleetSkills: readonly SkillCatalogRow[] = shared.bridge.state.fleet?.skills ?? []
+  for (const row of fleetSkills) {
+    const name = row.name.trim()
+    if (!name || skillsByName.has(name)) continue
+    const rawLoc = row.location || row.source || ''
+    const resolvedPath = rawLoc && path.isAbsolute(rawLoc)
+      ? rawLoc
+      : path.resolve(baseDir, rawLoc || `.skills/${name}/SKILL.md`)
+    const content = existsSync(resolvedPath)
+      ? await readFile(resolvedPath, 'utf8').catch(() => '')
+      : ''
+    skillsByName.set(name, {
+      name,
+      description: row.description || '',
+      path: resolvedPath,
+      content,
+      autoinvoke: row.modelInvocable !== false,
+    })
+  }
+
+  return [...skillsByName.values()].map(s => ({
+    id: s.name,
+    name: s.name,
+    description: s.description,
+    autoinvoke: s.autoinvoke,
+    path: s.path,
+    location: s.path,
+    content: s.content,
+  }))
+}
+
+function buildCommandCatalog(shared: DshAdapterSharedContext): Array<{ readonly name: string; readonly description?: string }> {
+  const state = shared.bridge.state
+  const agentsSvc = safeCtxGet<{ get?: (id: string) => unknown }>(shared.ctx, 'agents')
+  const liveAgent = (state.sessionId ? agentsSvc?.get?.(state.sessionId) : undefined) as Parameters<typeof buildMergedCommands>[1]
+  const merged = buildMergedCommands(
+    shared.ctx,
+    liveAgent ?? ({} as Parameters<typeof buildMergedCommands>[1]),
+    state.locale ?? 'zh-CN',
+    state.fleet?.skills ?? [],
+  )
+  const map = new Map<string, string | undefined>()
+
+  for (const cmd of [...state.commands, ...merged]) {
+    const cleanName = cmd.name.replace(/^\/+/u, '').trim()
+    if (!cleanName) continue
+    if (!map.has(cleanName)) {
+      map.set(cleanName, cmd.description)
+    }
+  }
+
+  // Ensure `/office` and Chinese command aliases are always discoverable and routable
+  if (!map.has('office')) {
+    map.set('office', 'Office Trio (.docx, .xlsx, .pptx) & PDF authoring and visual inspection')
+  }
+  for (const alias of CHINESE_COMMAND_ALIASES) {
+    if (!map.has(alias.name)) {
+      map.set(alias.name, alias.description)
+    }
+  }
+  for (const skill of state.fleet?.skills ?? []) {
+    if (skill.userInvocable === false) continue
+    const clean = skill.name.replace(/^\/+/u, '').trim()
+    if (clean && !map.has(clean)) {
+      map.set(clean, skill.description)
+    }
+  }
+
+  return [...map.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, description]) => ({
+      name,
+      ...(description ? { description } : {}),
+    }))
+}
+
+function buildOpenCodeConfigDocument(shared: DshAdapterSharedContext): Record<string, unknown> {
+  const state = shared.bridge.state
+  const tuiCfg = shared.getConfig()
+  const modelSelection = state.provider && state.model
+    ? {
+      providerID: state.provider,
+      model: state.model,
+      ...(state.reasoningEffort ? { variant: state.reasoningEffort } : {}),
+    }
+    : undefined
+
+  return {
+    shell: process.env.SHELL || '/bin/bash',
+    default_agent: state.collaborationMode === 'plan' ? 'plan' : 'build',
+    ...(modelSelection ? { model: modelSelection } : {}),
+    update: 'disable',
+    share: 'disabled',
+    snapshots: true,
+    ...tuiCfg,
+  }
+}
+
+function mapPluginBundleToOpenCodePlugin(bundle: PluginBundleRow): Record<string, unknown> {
+  return {
+    id: bundle.name,
+    source: bundle.official
+      ? { type: 'builtin' as const }
+      : {
+        type: 'package' as const,
+        target: bundle.name,
+        ...(bundle.version ? { version: bundle.version } : {}),
+      },
+    features: { server: true, tui: true },
+    state: bundle.error
+      ? { status: 'failed' as const, error: bundle.error }
+      : { status: 'active' as const },
+  }
+}
+
+function resolveDshRuntimeVersion(shared: DshAdapterSharedContext): string {
+  const rootPkg = safeCtxGet<{ version?: string }>(shared.ctx, 'runtimeInfo')
+  if (typeof rootPkg?.version === 'string' && rootPkg.version.length > 0) {
+    return rootPkg.version
+  }
+  return '0.8.0'
+}
+
+export function createCatalogRoutes(shared: DshAdapterSharedContext): RouteHandler {
+  const projectOverrides = new Map<string, Record<string, unknown>>()
+
+  const publicLocOf = (loc: DshLocationEnvelope) => ({
+    directory: loc.directory,
+    ...(loc.workspaceID ? { workspaceID: loc.workspaceID } : {}),
+  })
+
+  return async (url: URL, request: Request): Promise<Response | undefined> => {
+    const method = request.method.toUpperCase()
+    const { pathname } = url
+    const loc = shared.location()
+    const publicLoc = publicLocOf(loc)
+    const baseDir = loc.directory || shared.cwd
+
+    // 1. Server, Location & Paths
+    if (method === 'GET' && pathname === '/api/info') {
+      return jsonResponse({
+        version: resolveDshRuntimeVersion(shared),
+        pid: process.pid,
+        hostname: 'dsh.local',
+        urls: [],
+        paths: { tmp: resolveSafeTmpDir(baseDir) },
+        capabilities: { persistentPty: false },
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/location') {
+      const requestedDir = url.searchParams.get('location')
+      if (requestedDir && requestedDir.trim().length > 0) {
+        const resolved = path.resolve(requestedDir.trim())
+        return jsonResponse({
+          directory: resolved,
+          project: {
+            ...loc.project,
+            directory: resolved,
+          },
+        })
+      }
+      return jsonResponse({
+        directory: loc.directory,
+        project: loc.project,
+      })
+    }
+
+    if (method === 'POST' && pathname === '/api/location/reload') {
+      await Promise.all([
+        shared.bridge.refreshFleet?.().catch(() => undefined),
+        shared.bridge.refreshAvailableModels?.().catch(() => undefined),
+      ])
+      return empty204()
+    }
+
+    if (method === 'GET' && (pathname === '/path' || pathname === '/api/path')) {
+      return jsonResponse({
+        home: process.env.HOME || baseDir,
+        state: baseDir,
+        config: baseDir,
+        worktree: loc.project.directory,
+        directory: loc.directory,
+      })
+    }
+
+    // 2. Project, Worktree & VCS
+    if (method === 'GET' && pathname === '/api/project') {
+      const git = await resolveGitSnapshot(loc.project.directory)
+      const override = projectOverrides.get(loc.project.id) ?? {}
+      const now = Date.now()
+      return jsonResponse([
+        {
+          id: loc.project.id,
+          directory: loc.project.directory,
+          canonical: loc.project.canonical,
+          name: path.basename(loc.project.canonical) || 'workspace',
+          ...(git.isGit ? { vcs: 'git' } : {}),
+          worktrees: [loc.project.directory],
+          sandboxes: [loc.project.directory],
+          time: {
+            created: BOOT_EPOCH_MS,
+            updated: now,
+            active: now,
+          },
+          ...override,
+        },
+      ])
+    }
+
+    const projectUpdateMatch = method === 'PATCH' ? /^\/api\/project\/([^/]+)$/u.exec(pathname) : null
+    if (projectUpdateMatch) {
+      const projectID = decodeURIComponent(projectUpdateMatch[1] ?? loc.project.id)
+      const body = await readJsonBody(request)
+      const git = await resolveGitSnapshot(loc.project.directory)
+      const prev = projectOverrides.get(projectID) ?? {}
+      const nextOverride: Record<string, unknown> = {
+        ...prev,
+        ...(typeof body.name === 'string' ? { name: body.name } : {}),
+        ...(typeof body.canonical === 'string' ? { canonical: body.canonical } : {}),
+        ...(body.icon !== undefined ? { icon: body.icon } : {}),
+        ...(body.commands !== undefined ? { commands: body.commands } : {}),
+      }
+      projectOverrides.set(projectID, nextOverride)
+      const now = Date.now()
+      const updated = {
+        id: projectID,
+        directory: loc.project.directory,
+        canonical: loc.project.canonical,
+        name: path.basename(loc.project.canonical) || 'workspace',
+        ...(git.isGit ? { vcs: 'git' } : {}),
+        worktrees: [loc.project.directory],
+        sandboxes: [loc.project.directory],
+        time: { created: BOOT_EPOCH_MS, updated: now, active: now },
+        ...nextOverride,
+      }
+      shared.sse.emit({ type: 'project.updated', location: loc, data: updated })
+      return jsonResponse(updated)
+    }
+
+    if (pathname === '/api/worktree') {
+      if (method === 'GET') {
+        return jsonResponse([{ directory: loc.project.directory }])
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(request)
+        const dir = typeof body.directory === 'string' && body.directory.trim().length > 0
+          ? path.resolve(body.directory.trim())
+          : loc.project.directory
+        return jsonResponse({ directory: dir })
+      }
+      if (method === 'DELETE') {
+        return empty204()
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/worktree/refresh') {
+      return empty204()
+    }
+
+    if (method === 'POST' && pathname === '/api/vcs/init') {
+      return empty204()
+    }
+
+    if (method === 'GET' && pathname === '/vcs') {
+      const git = await resolveGitSnapshot(baseDir)
+      return jsonResponse({ branch: git.currentBranch ?? '' })
+    }
+
+    if (method === 'GET' && pathname === '/api/vcs') {
+      const git = await resolveGitSnapshot(baseDir)
+      return jsonResponse({
+        location: publicLoc,
+        data: {
+          ...(git.isGit ? { provider: 'git' } : {}),
+          branch: {
+            ...(git.currentBranch ? { current: git.currentBranch } : {}),
+            ...(git.defaultBranch ? { default: git.defaultBranch } : {}),
+          },
+        },
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/vcs/base') {
+      const git = await resolveGitSnapshot(baseDir)
+      const data = git.isGit && git.defaultBranch
+        ? { name: git.defaultBranch, ref: git.defaultBranch, source: 'default' as const }
+        : null
+      return jsonResponse({ location: publicLoc, data })
+    }
+
+    if (method === 'GET' && pathname === '/api/vcs/branch') {
+      const git = await resolveGitSnapshot(baseDir)
+      const search = (url.searchParams.get('search') ?? '').trim().toLowerCase()
+      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 50) || 50))
+      const filtered = search
+        ? git.branches.filter(b => b.toLowerCase().includes(search))
+        : git.branches
+      return jsonResponse({
+        location: publicLoc,
+        data: filtered.slice(0, limit),
+      })
+    }
+
+    if (method === 'GET' && (pathname === '/api/vcs/status' || pathname === '/api/file/status')) {
+      const rows = shared.bridge.state.fleet?.workspaceChanges ?? []
+      const statuses = rows.map(row => ({
+        file: row.display || row.path,
+        additions: Math.max(0, Math.trunc(row.added || 0)),
+        deletions: Math.max(0, Math.trunc(row.deleted || 0)),
+        status: inferChangeStatus(row),
+      }))
+      return jsonResponse({ location: publicLoc, data: statuses })
+    }
+
+    if (method === 'GET' && pathname === '/api/vcs/diff') {
+      const rows = shared.bridge.state.fleet?.workspaceChanges ?? []
+      const diffs = await Promise.all(
+        rows.map(async (row) => {
+          const diffView = await shared.bridge.loadWorkspaceFileDiff?.(row).catch(() => null)
+          return {
+            file: row.display || row.path,
+            patch: formatWorkspaceFileDiffPatch(row, diffView),
+            additions: Math.max(0, Math.trunc(row.added || 0)),
+            deletions: Math.max(0, Math.trunc(row.deleted || 0)),
+            status: inferChangeStatus(row),
+          }
+        }),
+      )
+      return jsonResponse({ location: publicLoc, data: diffs })
+    }
+
+    // 3. Experimental Flags, Migration, Capabilities, Console, Usage Limits & WebSearch
+    if (method === 'GET' && pathname === '/api/experimental/migration/v1') {
+      return jsonResponse({ status: 'completed' })
+    }
+
+    if (method === 'GET' && pathname === '/api/experimental/flag') {
+      return jsonResponse({
+        location: publicLoc,
+        data: {
+          'experimental.rich_media': true,
+        },
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/experimental/capabilities') {
+      return jsonResponse({
+        location: publicLoc,
+        data: {
+          persistentPty: false,
+          richMedia: true,
+        },
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/experimental/console') {
+      return jsonResponse({
+        location: publicLoc,
+        data: { enabled: false },
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/experimental/usage/limits') {
+      return jsonResponse({
+        location: publicLoc,
+        data: null,
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/websearch/provider') {
+      return jsonResponse({
+        location: publicLoc,
+        data: [],
+      })
+    }
+
+    // 4. Config
+    if (method === 'GET' && pathname === '/api/config') {
+      return jsonResponse([
+        {
+          type: 'document',
+          info: buildOpenCodeConfigDocument(shared),
+        },
+      ])
+    }
+
+    if (method === 'GET' && pathname === '/config') {
+      return jsonResponse(buildOpenCodeConfigDocument(shared))
+    }
+
+    if (method === 'GET' && pathname === '/api/config/shell') {
+      const sh = process.env.SHELL || '/bin/bash'
+      return jsonResponse([
+        {
+          path: sh,
+          name: path.basename(sh) || 'bash',
+          acceptable: true,
+        },
+      ])
+    }
+
+    if (method === 'PATCH' && pathname === '/api/experimental/config') {
+      const body = await readJsonBody(request)
+      await shared.updateConfig((draft) => {
+        Object.assign(draft, body)
+      }).catch(() => undefined)
+      shared.sse.emit({ type: 'config.updated', location: loc, data: {} })
+      return empty204()
+    }
+
+    if (method === 'PATCH' && (pathname === '/api/config' || pathname === '/config')) {
+      const body = await readJsonBody(request)
+      await shared.updateConfig((draft) => {
+        Object.assign(draft, body)
+      }).catch(() => undefined)
+      shared.sse.emit({ type: 'config.updated', location: loc, data: {} })
+      return jsonResponse(buildOpenCodeConfigDocument(shared))
+    }
+
+    // 5. Agents
+    if (method === 'GET' && (pathname === '/api/agent' || pathname === '/agent')) {
+      const agents = await buildAgentCatalog(shared)
+      if (pathname === '/agent') return jsonResponse(agents)
+      return jsonResponse({ location: publicLoc, data: agents })
+    }
+
+    const agentGetMatch = method === 'GET' ? /^\/api\/agent\/([^/]+)$/u.exec(pathname) : null
+    if (agentGetMatch) {
+      const agentID = decodeURIComponent(agentGetMatch[1] ?? '')
+      const agents = await buildAgentCatalog(shared)
+      const hit = agents.find(a => a.id === agentID || a.name === agentID)
+      if (!hit) {
+        return jsonResponse(
+          { error: { type: 'agent_not_found', message: `Agent not found: ${agentID}` } },
+          { status: 404 },
+        )
+      }
+      return jsonResponse({ location: publicLoc, data: hit })
+    }
+
+    // 6. Providers & Models
+    if (
+      method === 'GET'
+      && (
+        pathname === '/api/provider'
+        || pathname === '/provider'
+        || pathname === '/config/providers'
+        || pathname.startsWith('/api/provider/')
+        || pathname === '/api/model'
+        || pathname === '/api/model/default'
+      )
+    ) {
+      if (shared.bridge.state.availableModels.length === 0) {
+        await shared.bridge.refreshAvailableModels().catch(() => [])
+      }
+      const { models, providers } = buildModelCatalog(shared)
+
+      if (pathname === '/api/provider') {
+        return jsonResponse({ location: publicLoc, data: providers })
+      }
+      if (pathname === '/provider' || pathname === '/config/providers') {
+        return jsonResponse({
+          all: providers,
+          default: Object.fromEntries(
+            providers.map((p) => {
+              const firstModel = models.find(m => m.providerID === p.id)
+              return [p.id, firstModel?.id ?? '']
+            }),
+          ),
+          connected: providers.map(p => p.id),
+        })
+      }
+      const providerGetMatch = /^\/api\/provider\/([^/]+)$/u.exec(pathname)
+      if (providerGetMatch) {
+        const providerID = decodeURIComponent(providerGetMatch[1] ?? '')
+        const hit = providers.find(p => p.id === providerID)
+        if (!hit) {
+          return jsonResponse(
+            { error: { type: 'provider_not_found', message: `Provider not found: ${providerID}` } },
+            { status: 404 },
+          )
+        }
+        return jsonResponse({ location: publicLoc, data: hit })
+      }
+      if (pathname === '/api/model/default') {
+        const current = models.find(
+          m => m.providerID === shared.bridge.state.provider && m.id === shared.bridge.state.model,
+        ) ?? models[0] ?? null
+        return jsonResponse({ location: publicLoc, data: current })
+      }
+      if (pathname === '/api/model') {
+        return jsonResponse({ location: publicLoc, data: models })
+      }
+    }
+
+    // 7. Commands & Skills
+    if (method === 'GET' && (pathname === '/api/command' || pathname === '/command')) {
+      const commands = buildCommandCatalog(shared)
+      if (pathname === '/command') return jsonResponse(commands)
+      return jsonResponse({ location: publicLoc, data: commands })
+    }
+
+    if (method === 'GET' && pathname === '/api/skill') {
+      const skills = await buildSkillCatalog(shared, baseDir)
+      return jsonResponse({ location: publicLoc, data: skills })
+    }
+
+    const skillFileMatch = method === 'GET'
+      ? /^\/api\/experimental\/skill\/([^/]+)\/file\/(.+)$/u.exec(pathname)
+      : null
+    if (skillFileMatch) {
+      const skillID = decodeURIComponent(skillFileMatch[1] ?? '')
+      const relFile = skillFileMatch[2]
+        .split('/')
+        .map(seg => decodeURIComponent(seg))
+        .join('/')
+      const skills = await buildSkillCatalog(shared, baseDir)
+      const skill = skills.find(s => s.id === skillID || s.name === skillID)
+      if (!skill || typeof skill.path !== 'string') {
+        return jsonResponse(
+          { error: { type: 'skill_not_found', message: `Skill not found: ${skillID}` } },
+          { status: 404 },
+        )
+      }
+      const skillDir = path.dirname(skill.path)
+      const resolved = resolveInsideWorkspace(skillDir, relFile)
+      if (!resolved) {
+        return jsonResponse(
+          { error: { type: 'invalid_path', message: `Invalid skill file path: ${relFile}` } },
+          { status: 400 },
+        )
+      }
+      try {
+        const buf = await readFile(resolved)
+        return new Response(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), {
+          status: 200,
+          headers: { 'content-type': inferMimeFromPath(resolved, 'text/plain; charset=utf-8') },
+        })
+      } catch {
+        return jsonResponse(
+          { error: { type: 'file_not_found', message: `Skill file not found: ${relFile}` } },
+          { status: 404 },
+        )
+      }
+    }
+
+    // 8. Filesystem (`fs/list`, `fs/find`, `fs/read/:path`, legacy `/api/file*`)
+    if (method === 'GET' && (pathname === '/api/fs/list' || pathname === '/api/file')) {
+      const rel = url.searchParams.get('path') ?? ''
+      const resolvedDir = resolveInsideWorkspace(baseDir, rel)
+      if (!resolvedDir) {
+        return jsonResponse(
+          { error: { type: 'invalid_path', message: `Path escapes workspace: ${rel}` } },
+          { status: 400 },
+        )
+      }
+      try {
+        const dirents = await readdir(resolvedDir, { withFileTypes: true })
+        const entries = dirents
+          .filter(d => d.name !== '.git')
+          .map(d => ({
+            name: d.name,
+            path: toRelativeWorkspacePath(baseDir, path.join(resolvedDir, d.name)),
+            type: d.isDirectory() ? ('directory' as const) : ('file' as const),
+          }))
+          .sort((a, b) => (a.type !== b.type ? (a.type === 'directory' ? -1 : 1) : a.path.localeCompare(b.path)))
+        if (pathname === '/api/file') return jsonResponse(entries)
+        return jsonResponse({
+          location: publicLoc,
+          data: entries.map(({ path: p, type }) => ({ path: p, type })),
+        })
+      } catch {
+        if (pathname === '/api/file') return jsonResponse([])
+        return jsonResponse({ location: publicLoc, data: [] })
+      }
+    }
+
+    if (method === 'GET' && pathname === '/api/fs/find') {
+      const query = url.searchParams.get('query') ?? ''
+      const rawType = url.searchParams.get('type')
+      const typeFilter = rawType === 'file' || rawType === 'directory' ? rawType : undefined
+      const limit = Math.max(1, Math.min(200, Number(url.searchParams.get('limit') || 50) || 50))
+
+      const entryMap = new Map<string, { readonly path: string; readonly type: 'file' | 'directory' }>()
+      const mentionToken = `@${query}`
+      const bridgeMentions = await shared.bridge
+        .queryFileMentions(mentionToken, mentionToken.length)
+        .catch(() => [])
+
+      for (const m of bridgeMentions) {
+        const candidate = m.candidate as unknown as {
+          readonly relativePath?: string
+          readonly path?: string
+          readonly kind?: string
+          readonly isDirectory?: boolean
+        }
+        const rawPath = (candidate?.relativePath || candidate?.path || '').replace(/^@+/u, '').trim()
+        if (!rawPath) continue
+        const resolved = resolveInsideWorkspace(baseDir, rawPath)
+        if (!resolved) continue
+        const relPath = toRelativeWorkspacePath(baseDir, resolved)
+        if (relPath === '.') continue
+        const entryType: 'file' | 'directory' = candidate?.kind === 'directory' || candidate?.isDirectory || rawPath.endsWith('/')
+          ? 'directory'
+          : 'file'
+        if (typeFilter && entryType !== typeFilter) continue
+        entryMap.set(relPath, { path: relPath, type: entryType })
+        if (entryMap.size >= limit) break
+      }
+
+      if (entryMap.size < limit) {
+        const fsMatches = await walkWorkspaceEntries(baseDir, query, typeFilter, limit)
+        for (const item of fsMatches) {
+          if (!entryMap.has(item.path)) {
+            entryMap.set(item.path, item)
+          }
+          if (entryMap.size >= limit) break
+        }
+      }
+
+      return jsonResponse({
+        location: publicLoc,
+        data: [...entryMap.values()].slice(0, limit),
+      })
+    }
+
+    if (method === 'GET' && pathname.startsWith('/api/fs/read/')) {
+      const encodedRel = pathname.slice('/api/fs/read/'.length)
+      const decodedPath = encodedRel
+        .split('/')
+        .map(seg => decodeURIComponent(seg))
+        .join('/')
+      const resolved = resolveInsideWorkspace(baseDir, decodedPath)
+      if (!resolved) {
+        return jsonResponse(
+          { error: { type: 'invalid_path', message: `Path escapes workspace: ${decodedPath}` } },
+          { status: 400 },
+        )
+      }
+      try {
+        const buf = await readFile(resolved)
+        return new Response(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), {
+          status: 200,
+          headers: {
+            'content-type': inferMimeFromPath(resolved, 'text/plain; charset=utf-8'),
+            'content-length': String(buf.byteLength),
+          },
+        })
+      } catch {
+        return jsonResponse(
+          { error: { type: 'file_not_found', message: `File not found: ${decodedPath}` } },
+          { status: 404 },
+        )
+      }
+    }
+
+    if (method === 'GET' && pathname === '/api/file/content') {
+      const rel = url.searchParams.get('path') ?? ''
+      const resolved = resolveInsideWorkspace(baseDir, rel)
+      if (!resolved) {
+        return jsonResponse(
+          { error: { type: 'invalid_path', message: `Path escapes workspace: ${rel}` } },
+          { status: 400 },
+        )
+      }
+      try {
+        const content = await readFile(resolved, 'utf8')
+        return jsonResponse({ type: 'text', content })
+      } catch {
+        return jsonResponse(
+          { error: { type: 'file_not_found', message: `File not found: ${rel}` } },
+          { status: 404 },
+        )
+      }
+    }
+
+    // 9. References & Plugins
+    if (method === 'GET' && pathname === '/api/reference') {
+      return jsonResponse({
+        location: publicLoc,
+        data: [],
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/plugin') {
+      const bundles = shared.bridge.state.fleet?.pluginBundles ?? []
+      return jsonResponse({
+        location: publicLoc,
+        data: bundles.map(mapPluginBundleToOpenCodePlugin),
+      })
+    }
+
+    if (method === 'POST' && pathname === '/api/plugin/check') {
+      return jsonResponse({ location: publicLoc, data: [] })
+    }
+
+    if (method === 'POST' && pathname === '/api/plugin/update') {
+      return empty204()
+    }
+
+    return undefined
+  }
+}

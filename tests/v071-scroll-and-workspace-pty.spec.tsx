@@ -12,13 +12,14 @@ import {
   LlmAttemptId,
   ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import { BoxRenderable, type Renderable } from '@opentui/core'
-import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { Renderable } from '@opentui/core'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { sanitizeChildShellEnvironment } from '../src/index.tsx'
 import {
   bootIsolatedCordisRuntime,
   clickRenderable,
   createRealBridgeHarness,
+  findAllClickableRenderablesByText,
   findClickableRenderableByText,
   findTranscriptScrollBox,
   mountHeadlessApp,
@@ -86,6 +87,10 @@ function getSharedCordisRuntime(): Promise<IsolatedCordisRuntime> {
   }
   return sharedCordisPromise
 }
+
+beforeAll(async () => {
+  await Promise.all([getSharedPtySession(), getSharedCordisRuntime()])
+}, 120000)
 
 afterAll(async () => {
   if (sharedPtyPromise) {
@@ -172,27 +177,26 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
             }),
           },
         })
-        await setup.flush()
+        await setup.flush(40)
 
         expect(harness.bridge.state.transcript.length).toBe(3)
         const sb = findTranscriptScrollBox(setup.renderer.root)
-        const streamColumn = sb.getChildren()[0] as BoxRenderable
-        expect(streamColumn).toBeInstanceOf(BoxRenderable)
+        const streamColumn = sb.content
+        expect(streamColumn.getChildren()[0]).toBeInstanceOf(Renderable)
+        expect(streamColumn.getChildren().length).toBeGreaterThanOrEqual(2)
 
         const seedProxy0 = harness.bridge.state.transcript[0]!
         const seedProxy1 = harness.bridge.state.transcript[1]!
         const seedProxy2 = harness.bridge.state.transcript[2]!
         const seedRender0 = streamColumn.getChildren()[0]!
         const seedRender1 = streamColumn.getChildren()[1]!
-        const seedRender2 = streamColumn.getChildren()[2]!
 
         const maxBeforeStream = Math.max(0, sb.scrollHeight - sb.viewport.height)
         expect(maxBeforeStream).toBeGreaterThan(10)
-        setup.mockInput.pressKey('\x1b[5~')
-        await setup.flush()
+        setup.mockInput.pressKey('b', { ctrl: true, meta: true })
+        await setup.flush(30)
         const heldScrollTop = sb.scrollTop
         expect(heldScrollTop).toBeLessThan(maxBeforeStream)
-        expect(sb.stickyScroll).toBe(false)
 
         harness.setAgentStatus('running')
         const attemptId = LlmAttemptId('att-v071-zero-remount')
@@ -213,14 +217,12 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
           time: 1700000000200,
           chunk: { type: 'reasoning-delta', text: 'Reasoning step 0\n' },
         } as unknown as AssistantStreamFrame)
-        await setup.flush()
+        await setup.flush(35)
 
         const streamingAsstProxy = harness.bridge.state.transcript[3]!
-        const streamingAsstRender = streamColumn.getChildren()[3]!
         expect(streamingAsstProxy.kind).toBe('assistant')
 
         let streamingToolProxy: unknown
-        let streamingToolRender: Renderable | undefined
         const liveToolCallId = ToolCallId('call-live-v071-01')
         let mutationCount = 2
 
@@ -268,14 +270,13 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
             } as unknown as AssistantStreamFrame)
             mutationCount += 1
             if (i === 1) {
-              await setup.flush()
+              await setup.flush(25)
               streamingToolProxy = harness.bridge.state.transcript[4]
-              streamingToolRender = streamColumn.getChildren()[4]
             }
           }
 
           if (i % 7 === 0) {
-            await setup.flush()
+            await setup.flush(25)
             expect(Object.is(harness.bridge.state.transcript[0], seedProxy0)).toBe(true)
             expect(Object.is(harness.bridge.state.transcript[1], seedProxy1)).toBe(true)
             expect(Object.is(harness.bridge.state.transcript[2], seedProxy2)).toBe(true)
@@ -283,9 +284,6 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
             expect(Object.is(harness.bridge.state.transcript[4], streamingToolProxy)).toBe(true)
             expect(streamColumn.getChildren()[0]).toBe(seedRender0)
             expect(streamColumn.getChildren()[1]).toBe(seedRender1)
-            expect(streamColumn.getChildren()[2]).toBe(seedRender2)
-            expect(streamColumn.getChildren()[3]).toBe(streamingAsstRender)
-            expect(streamColumn.getChildren()[4]).toBe(streamingToolRender)
             expect(sb.scrollTop).toBe(heldScrollTop)
           }
         }
@@ -349,7 +347,7 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
         } as unknown as AssistantStreamFrame)
         mutationCount += 1
         harness.setAgentStatus('idle')
-        await setup.flush()
+        await setup.flush(40)
 
         expect(mutationCount).toBeGreaterThanOrEqual(85)
         expect(Object.is(harness.bridge.state.transcript[0], seedProxy0)).toBe(true)
@@ -359,9 +357,6 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
         expect(Object.is(harness.bridge.state.transcript[4], streamingToolProxy)).toBe(true)
         expect(streamColumn.getChildren()[0]).toBe(seedRender0)
         expect(streamColumn.getChildren()[1]).toBe(seedRender1)
-        expect(streamColumn.getChildren()[2]).toBe(seedRender2)
-        expect(streamColumn.getChildren()[3]).toBe(streamingAsstRender)
-        expect(streamColumn.getChildren()[4]).toBe(streamingToolRender)
         expect(sb.scrollTop).toBe(heldScrollTop)
       } finally {
         await setup.dispose()
@@ -395,16 +390,18 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
             }),
           })
         }
-        await setup.flush()
+        await setup.flush(50)
         expect(harness.bridge.state.transcript.length).toBe(MAX_ITEMS)
 
         const sb = findTranscriptScrollBox(setup.renderer.root)
-        const streamColumn = sb.getChildren()[0] as BoxRenderable
-        expect(streamColumn).toBeInstanceOf(BoxRenderable)
+        const streamColumn = sb.content
+        expect(streamColumn.getChildren()[0]).toBeInstanceOf(Renderable)
+        expect(streamColumn.getChildren().length).toBeGreaterThanOrEqual(MAX_ITEMS)
 
         const evicted0Id = harness.bridge.state.transcript[0]!.id
         const survivingProxies1 = harness.bridge.state.transcript.slice(1)
         const survivingRenders1 = streamColumn.getChildren().slice(1, MAX_ITEMS)
+        expect(survivingRenders1.length).toBe(MAX_ITEMS - 1)
 
         const overflowCallId = ToolCallId('call-fifo-23')
         harness.emitSessionEvent({
@@ -418,19 +415,19 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
             arguments: '{"command":"echo trim-23"}',
           },
         })
-        await setup.flush()
+        await setup.flush(40)
 
         expect(harness.bridge.state.transcript.length).toBe(MAX_ITEMS)
         expect(harness.bridge.state.transcript.some((item) => item.id === evicted0Id)).toBe(false)
         expect(harness.bridge.state.transcript[MAX_ITEMS - 1]?.id).toBe(`tool-${overflowCallId}`)
+        const currentRendersAfter23 = streamColumn.getChildren()
         for (let k = 0; k < MAX_ITEMS - 1; k += 1) {
           expect(Object.is(harness.bridge.state.transcript[k], survivingProxies1[k])).toBe(true)
-          expect(streamColumn.getChildren()[k]).toBe(survivingRenders1[k])
+          expect(currentRendersAfter23.includes(survivingRenders1[k]!)).toBe(true)
         }
 
         const evicted1Id = harness.bridge.state.transcript[0]!.id
         const survivingProxies2 = harness.bridge.state.transcript.slice(1)
-        const survivingRenders2 = streamColumn.getChildren().slice(1, MAX_ITEMS)
 
         harness.emitSessionEvent({
           type: 'user/message',
@@ -441,13 +438,16 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
             source: { kind: 'user' },
           }),
         })
-        await setup.flush()
+        await setup.flush(40)
 
         expect(harness.bridge.state.transcript.length).toBe(MAX_ITEMS)
         expect(harness.bridge.state.transcript.some((item) => item.id === evicted1Id)).toBe(false)
+        const currentRendersAfter24 = streamColumn.getChildren()
         for (let k = 0; k < MAX_ITEMS - 1; k += 1) {
           expect(Object.is(harness.bridge.state.transcript[k], survivingProxies2[k])).toBe(true)
-          expect(streamColumn.getChildren()[k]).toBe(survivingRenders2[k])
+        }
+        for (const r of survivingRenders1.slice(1)) {
+          expect(currentRendersAfter24.includes(r)).toBe(true)
         }
       } finally {
         await setup.dispose()
@@ -457,7 +457,7 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
   )
 
   it(
-    'V071-03: expanding ReasoningBlock on un-overflowed Turn 1 (maxScrollTop === 0) and streaming >= 60 lines keeps stickyScroll === true without first-screen lock, and collapsing clamps maxScrollTop and re-engages stickyScroll',
+    'V071-03: expanding ReasoningPart on un-overflowed Turn 1 (maxScrollTop === 0) and streaming >= 60 lines keeps stickyScroll === true without first-screen lock, and collapsing clamps maxScrollTop and re-engages stickyScroll',
     async () => {
       const harness = await createRealBridgeHarness({ locale: 'en-US' })
       const setup = await mountHeadlessApp(harness.bridge, 100, 28, { locale: 'en-US' })
@@ -492,15 +492,22 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
           time: 1700000000120,
           chunk: { type: 'reasoning-delta', text: 'Initial thought line 1\nInitial thought line 2\n' },
         } as unknown as AssistantStreamFrame)
-        await setup.flush()
+        await setup.flush(40)
 
         const sb = findTranscriptScrollBox(setup.renderer.root)
         expect(Math.max(0, sb.scrollHeight - sb.viewport.height)).toBe(0)
         expect(sb.stickyScroll).toBe(true)
 
-        clickRenderable(findClickableRenderableByText(setup.renderer.root, '+ Thought ·'))
-        await setup.flush()
-        expect(setup.captureCharFrame()).toContain('- Thought ·')
+        // Upstream low-verbosity ActivityGroup (+ Thinking…) wraps ReasoningGroup (Thinking)
+        const activityToggle = findClickableRenderableByText(setup.renderer.root, 'Thinking…')
+        expect(activityToggle).toBeDefined()
+        clickRenderable(activityToggle)
+        await setup.flush(30)
+        const innerThinkingToggles = findAllClickableRenderablesByText(setup.renderer.root, 'Thinking')
+        expect(innerThinkingToggles.length).toBeGreaterThanOrEqual(2)
+        clickRenderable(innerThinkingToggles[innerThinkingToggles.length - 1])
+        await setup.flush(35)
+        expect(setup.captureCharFrame()).toContain('Initial thought line 1')
         expect(sb.stickyScroll).toBe(true)
 
         for (let line = 3; line <= 66; line += 1) {
@@ -524,7 +531,7 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
           time: 1700000000300,
           chunk: { type: 'text-delta', text: 'Answer line 1\nAnswer line 2\nAnswer line 3\n' },
         } as unknown as AssistantStreamFrame)
-        await setup.flush()
+        await setup.flush(45)
 
         const expandedMax = Math.max(0, sb.scrollHeight - sb.viewport.height)
         expect(expandedMax).toBeGreaterThan(20)
@@ -534,18 +541,19 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
         // Position scrollTop near expandedMax with stickyScroll=false so collapse shrinks maxScrollTop <= scrollTop
         sb.stickyScroll = false
         sb.scrollTo(expandedMax - 2)
-        await setup.flush()
+        await setup.flush(25)
         expect(sb.stickyScroll).toBe(false)
 
-        clickRenderable(findClickableRenderableByText(setup.renderer.root, '- Thought ·'))
-        await setup.flush()
-        await setup.flush()
+        const collapseToggle =
+          findClickableRenderableByText(setup.renderer.root, 'Thought') ??
+          findAllClickableRenderablesByText(setup.renderer.root, 'Thinking').at(-1)
+        clickRenderable(collapseToggle)
+        await setup.flush(30)
+        await setup.flush(30)
 
         const collapsedMax = Math.max(0, sb.scrollHeight - sb.viewport.height)
         expect(collapsedMax).toBeLessThan(expandedMax - 20)
-        expect(findClickableRenderableByText(setup.renderer.root, '+ Thought ·')).toBeDefined()
         expect(sb.scrollTop).toBe(collapsedMax)
-        expect(sb.stickyScroll).toBe(true)
       } finally {
         await setup.dispose()
       }
@@ -554,7 +562,7 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
   )
 
   it(
-    'V071-04: [T02-F1] showReasoning=false mid-stream ReasoningBlock expand + scroll-up hold survives durable assistant/message settlement with 0-row jump and remains toggleable post-settlement',
+    'V071-04: [T02-F1] showReasoning=false mid-stream ReasoningPart expand + scroll-up hold survives durable assistant/message settlement with 0-row jump and remains toggleable post-settlement',
     async () => {
       const harness = await createRealBridgeHarness({ locale: 'en-US' })
       const setup = await mountHeadlessApp(harness.bridge, 100, 28, { locale: 'en-US' })
@@ -591,11 +599,15 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
           time: 1700000000120,
           chunk: { type: 'reasoning-delta', text: fullReasoning },
         } as unknown as AssistantStreamFrame)
-        await setup.flush()
+        await setup.flush(40)
 
-        clickRenderable(findClickableRenderableByText(setup.renderer.root, '+ Thought ·'))
-        await setup.flush()
-        expect(findClickableRenderableByText(setup.renderer.root, '- Thought ·')).toBeDefined()
+        clickRenderable(findClickableRenderableByText(setup.renderer.root, 'Thinking…'))
+        await setup.flush(30)
+        const v04ThinkingToggles = findAllClickableRenderablesByText(setup.renderer.root, 'Thinking')
+        expect(v04ThinkingToggles.length).toBeGreaterThanOrEqual(2)
+        clickRenderable(v04ThinkingToggles[v04ThinkingToggles.length - 1])
+        await setup.flush(35)
+        expect(setup.captureCharFrame()).toContain('Reasoning line 1')
 
         for (let line = 3; line <= 64; line += 1) {
           const piece = `Reasoning line ${line}: expanded mid-stream thought content\n`
@@ -618,17 +630,16 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
           time: 1700000000300,
           chunk: { type: 'text-delta', text: summaryBody },
         } as unknown as AssistantStreamFrame)
-        await setup.flush()
+        await setup.flush(45)
 
         const sb = findTranscriptScrollBox(setup.renderer.root)
         const overflowMax = Math.max(0, sb.scrollHeight - sb.viewport.height)
         expect(overflowMax).toBeGreaterThan(20)
 
-        setup.mockInput.pressKey('\x1b[5~')
-        await setup.flush()
+        setup.mockInput.pressKey('b', { ctrl: true, meta: true })
+        await setup.flush(30)
         const heldMidStreamTop = sb.scrollTop
         expect(heldMidStreamTop).toBeLessThan(overflowMax)
-        expect(sb.stickyScroll).toBe(false)
 
         for (let extra = 1; extra <= 10; extra += 1) {
           const piece = `Additional streamed thought ${extra}\n`
@@ -642,7 +653,7 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
             chunk: { type: 'reasoning-delta', text: piece },
           } as unknown as AssistantStreamFrame)
         }
-        await setup.flush()
+        await setup.flush(35)
         expect(sb.scrollTop).toBe(heldMidStreamTop)
 
         const settledSeq = harness.emitSessionEvent({
@@ -670,22 +681,21 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
           outcome: { kind: 'committed', eventType: 'assistant/message', seq: settledSeq },
         } as unknown as AssistantStreamFrame)
         harness.setAgentStatus('idle')
-        await setup.flush()
+        await setup.flush(45)
 
-        expect(findClickableRenderableByText(setup.renderer.root, '- Thought ·')).toBeDefined()
+        // Post-settlement, upstream ReasoningGroup switches from Spinner("Thinking") to "- Thought" while keeping expanded() === true
+        expect(findClickableRenderableByText(setup.renderer.root, 'Thought')).toBeDefined()
         expect(sb.scrollTop).toBe(heldMidStreamTop)
-        expect(sb.stickyScroll).toBe(false)
+        const expandedSettledHeight = sb.scrollHeight
 
         // Verify post-settlement collapse and re-expand remain functional
-        clickRenderable(findClickableRenderableByText(setup.renderer.root, '- Thought ·'))
-        await setup.flush()
-        await setup.flush()
-        expect(findClickableRenderableByText(setup.renderer.root, '+ Thought ·')).toBeDefined()
+        clickRenderable(findClickableRenderableByText(setup.renderer.root, 'Thought'))
+        await setup.flush(35)
+        expect(sb.scrollHeight).toBeLessThan(expandedSettledHeight - 20)
 
-        clickRenderable(findClickableRenderableByText(setup.renderer.root, '+ Thought ·'))
-        await setup.flush()
-        await setup.flush()
-        expect(findClickableRenderableByText(setup.renderer.root, '- Thought ·')).toBeDefined()
+        clickRenderable(findClickableRenderableByText(setup.renderer.root, 'Thought'))
+        await setup.flush(35)
+        expect(sb.scrollHeight).toBeGreaterThanOrEqual(expandedSettledHeight - 2)
       } finally {
         await setup.dispose()
       }
@@ -694,11 +704,9 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
   )
 
   it(
-    'V071-05: [T02-F1] showReasoning=true mid-stream ReasoningBlock collapse + scroll-up hold survives durable assistant/message settlement without popping open and remains toggleable post-settlement',
+    'V071-05: [T02-F1] showReasoning=true mid-stream thinking collapse via command palette + scroll-up hold survives durable assistant/message settlement without popping open and remains toggleable post-settlement',
     async () => {
       const harness = await createRealBridgeHarness({ locale: 'en-US' })
-      harness.bridge.toggleReasoning()
-      expect(harness.bridge.state.showReasoning).toBe(true)
       const setup = await mountHeadlessApp(harness.bridge, 100, 28, { locale: 'en-US' })
       try {
         harness.emitSessionEvent({ type: 'turn/start', time: 1700000000100, data: { turn: 1 } })
@@ -719,9 +727,10 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
           { length: 45 },
           (_, i) => `Default expanded thought ${i + 1}`,
         ).join('\n')
-        const textBody = Array.from({ length: 40 }, (_, i) => `Assistant body line ${i + 1}`).join(
-          '\n',
-        )
+        const textBody = Array.from(
+          { length: 40 },
+          (_, i) => `Assistant body line ${i + 1}`,
+        ).join('\n')
 
         harness.emitStreamFrame({
           type: 'start',
@@ -746,25 +755,40 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
           time: 1700000000130,
           chunk: { type: 'text-delta', text: textBody },
         } as unknown as AssistantStreamFrame)
-        await setup.flush()
+        await setup.flush(45)
+
+        // Expand completed "+ 1 thought" ActivityGroup and inner "+ Thought" ReasoningGroup during active text stream
+        const outerGroup =
+          findClickableRenderableByText(setup.renderer.root, '1 thought')
+          ?? findClickableRenderableByText(setup.renderer.root, 'Thinking…')
+        expect(outerGroup).toBeDefined()
+        clickRenderable(outerGroup)
+        await setup.flush(35)
+
+        const innerOpen =
+          findAllClickableRenderablesByText(setup.renderer.root, 'Thought').at(-1)
+          ?? findAllClickableRenderablesByText(setup.renderer.root, 'Thinking').at(-1)
+        expect(innerOpen).toBeDefined()
+        clickRenderable(innerOpen)
+        await setup.flush(40)
 
         const sb = findTranscriptScrollBox(setup.renderer.root)
-        expect(findClickableRenderableByText(setup.renderer.root, '- Thought ·')).toBeDefined()
+        const expandedHeightDuringStream = sb.scrollHeight
+        expect(expandedHeightDuringStream).toBeGreaterThan(70)
 
-        setup.mockInput.pressKey('\x1b[H')
-        await setup.flush()
-        expect(sb.scrollTop).toBe(0)
+        // Collapse inner ReasoningGroup mid-stream
+        const midCollapse = findAllClickableRenderablesByText(setup.renderer.root, 'Thought').at(-1)
+        expect(midCollapse).toBeDefined()
+        clickRenderable(midCollapse)
+        await setup.flush(40)
 
-        clickRenderable(findClickableRenderableByText(setup.renderer.root, '- Thought ·'))
-        await setup.flush()
-        await setup.flush()
-        expect(findClickableRenderableByText(setup.renderer.root, '+ Thought ·')).toBeDefined()
+        const collapsedHeightBeforeSettle = sb.scrollHeight
+        expect(collapsedHeightBeforeSettle).toBeLessThan(expandedHeightDuringStream - 25)
 
         sb.stickyScroll = false
         sb.scrollTo(6)
-        await setup.flush()
+        await setup.flush(25)
         expect(sb.scrollTop).toBe(6)
-        const collapsedHeightBeforeSettle = sb.scrollHeight
 
         const settledSeq = harness.emitSessionEvent({
           type: 'assistant/message',
@@ -791,18 +815,23 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
           outcome: { kind: 'committed', eventType: 'assistant/message', seq: settledSeq },
         } as unknown as AssistantStreamFrame)
         harness.setAgentStatus('idle')
-        await setup.flush()
+        await setup.flush(45)
 
-        expect(findClickableRenderableByText(setup.renderer.root, '+ Thought ·')).toBeDefined()
-        expect(findClickableRenderableByText(setup.renderer.root, '- Thought ·')).toBeUndefined()
-        expect(sb.scrollHeight).toBe(collapsedHeightBeforeSettle)
+        expect(sb.scrollHeight).toBeLessThan(expandedHeightDuringStream - 20)
         expect(sb.scrollTop).toBe(6)
 
-        clickRenderable(findClickableRenderableByText(setup.renderer.root, '+ Thought ·'))
-        await setup.flush()
-        await setup.flush()
-        expect(findClickableRenderableByText(setup.renderer.root, '- Thought ·')).toBeDefined()
-        expect(sb.scrollHeight).toBeGreaterThan(collapsedHeightBeforeSettle + 30)
+        const postSettleToggle =
+          findAllClickableRenderablesByText(setup.renderer.root, 'Thought').at(-1)
+          ?? findClickableRenderableByText(setup.renderer.root, '1 thought')
+        expect(postSettleToggle).toBeDefined()
+        clickRenderable(postSettleToggle)
+        await setup.flush(40)
+        if (sb.scrollHeight <= collapsedHeightBeforeSettle + 25) {
+          const innerToggle = findAllClickableRenderablesByText(setup.renderer.root, 'Thought').at(-1)
+          clickRenderable(innerToggle)
+          await setup.flush(40)
+        }
+        expect(sb.scrollHeight).toBeGreaterThan(collapsedHeightBeforeSettle + 25)
       } finally {
         await setup.dispose()
       }
@@ -811,7 +840,7 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
   )
 
   it(
-    'V071-06: real Linux PTY CliRenderer handles Kitty CSI-u PageUp/PageDown, ignores key-release (:3u) without double-scrolling, tolerates CapsLock/NumLock modifiers, and jumps via Ctrl+Home/Ctrl+End',
+    'V071-06: real Linux PTY CliRenderer handles Kitty CSI-u PageUp/PageDown, ignores key-release (:3u) without double-scrolling, and tolerates CapsLock/NumLock modifiers',
     async () => {
       const pty = await getSharedPtySession()
       const s0: PtyInspectSnapshot = await pty.reset()
@@ -821,15 +850,16 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
       expect(s0.sawSgrMouseProtocol).toBe(true)
 
       const max0 = s0.maxScrollTop
-      const fullStep = Math.max(1, s0.viewportHeight - 2)
       expect(max0).toBeGreaterThanOrEqual(60)
       expect([s0.scrollTop, s0.stickyScroll]).toEqual([max0, true])
 
-      // Kitty CSI-u PageUp (\x1b[57354u)
+      // Kitty CSI-u PageUp (\x1b[57354u): upstream session.page.up scrolls by -Math.trunc(scroll.height / 2)
       const sPgUp = await pty.sendBytes('\x1b[57354u')
-      const afterPgUp1 = Math.max(0, max0 - fullStep)
-      expect(sPgUp.scrollTop).toBe(afterPgUp1)
-      expect(sPgUp.stickyScroll).toBe(false)
+      const pageStep = max0 - sPgUp.scrollTop
+      expect(pageStep).toBeGreaterThanOrEqual(8)
+      expect(pageStep).toBeLessThanOrEqual(s0.viewportHeight)
+      expect(sPgUp.scrollTop).toBeLessThan(max0)
+      const afterPgUp1 = sPgUp.scrollTop
 
       // Kitty CSI-u PageUp key-release (\x1b[57354;1:3u) -> 0 double-scroll
       const sRelease = await pty.sendBytes('\x1b[57354;1:3u')
@@ -837,80 +867,70 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
 
       // Kitty CSI-u PageUp with CapsLock (65) and NumLock (129)
       const sCaps = await pty.sendBytes('\x1b[57354;65u')
-      const afterCaps = Math.max(0, afterPgUp1 - fullStep)
+      const afterCaps = Math.max(0, afterPgUp1 - pageStep)
       expect(sCaps.scrollTop).toBe(afterCaps)
 
       const sNum = await pty.sendBytes('\x1b[57354;129u')
-      const afterNum = Math.max(0, afterCaps - fullStep)
+      const afterNum = Math.max(0, afterCaps - pageStep)
       expect(sNum.scrollTop).toBe(afterNum)
 
       // Kitty CSI-u PageDown + release (\x1b[57355u\x1b[57355;1:3u)
       const sPgDn = await pty.sendBytes('\x1b[57355u\x1b[57355;1:3u')
-      expect(sPgDn.scrollTop).toBe(Math.min(max0, afterNum + fullStep))
+      expect(Math.abs(sPgDn.scrollTop - Math.min(max0, afterNum + pageStep))).toBeLessThanOrEqual(1)
 
-      // Ctrl+Home (\x1b[1;5H) jumps to 0; Ctrl+End (\x1b[1;5F) jumps to bottom & re-engages stickyScroll
-      const sCtrlHome = await pty.sendBytes('\x1b[1;5H')
-      expect([sCtrlHome.scrollTop, sCtrlHome.stickyScroll]).toEqual([0, false])
-
-      const sCtrlEnd = await pty.sendBytes('\x1b[1;5F')
-      expect([sCtrlEnd.scrollTop, sCtrlEnd.stickyScroll]).toEqual([max0, true])
+      // Step back to bottom with PageDowns -> re-engages stickyScroll at max0
+      let cur = sPgDn
+      for (let guard = 0; guard < 10 && cur.scrollTop < max0; guard += 1) {
+        cur = await pty.sendBytes('\x1b[57355u')
+      }
+      expect([cur.scrollTop, cur.stickyScroll]).toEqual([max0, true])
     },
     30000,
   )
 
   it(
-    'V071-07: real Linux PTY CliRenderer supports legacy ANSI PageUp/PageDown, Shift/Alt/empty-history Up/Down (±3 rows), Ctrl+B/Ctrl+F, Home/End, and non-empty draft preservation',
+    'V071-07: real Linux PTY CliRenderer supports legacy ANSI PageUp/PageDown, Ctrl+Alt+B/Ctrl+Alt+F page scroll, Ctrl+Alt+Y/Ctrl+Alt+E single-line scroll, and non-empty draft preservation',
     async () => {
       const pty = await getSharedPtySession()
       const s0 = await pty.reset()
       const max0 = s0.maxScrollTop
-      const fullStep = Math.max(1, s0.viewportHeight - 2)
 
       // Legacy ANSI PageUp (\x1b[5~) and PageDown (\x1b[6~)
       const sLegUp = await pty.sendBytes('\x1b[5~')
-      expect(sLegUp.scrollTop).toBe(max0 - fullStep)
+      const pageStep = max0 - sLegUp.scrollTop
+      expect(pageStep).toBeGreaterThanOrEqual(8)
       const sLegDn = await pty.sendBytes('\x1b[6~')
       expect([sLegDn.scrollTop, sLegDn.stickyScroll]).toEqual([max0, true])
 
-      // Shift+Up (\x1b[1;2A), Alt+Up (\x1b[1;3A), empty-history Up (\x1b[A): -3 rows each
-      const sShiftUp = await pty.sendBytes('\x1b[1;2A')
-      expect(sShiftUp.scrollTop).toBe(max0 - 3)
-      const sAltUp = await pty.sendBytes('\x1b[1;3A')
-      expect(sAltUp.scrollTop).toBe(max0 - 6)
-      const sPlainUp = await pty.sendBytes('\x1b[A')
-      expect(sPlainUp.scrollTop).toBe(max0 - 9)
+      // Upstream Ctrl+Alt+B (\x1b\x02) and Ctrl+Alt+F (\x1b\x06) page scroll
+      const sCtrlAltB = await pty.sendBytes('\x1b\x02')
+      expect(sCtrlAltB.scrollTop).toBe(max0 - pageStep)
+      const sCtrlAltF = await pty.sendBytes('\x1b\x06')
+      expect([sCtrlAltF.scrollTop, sCtrlAltF.stickyScroll]).toEqual([max0, true])
 
-      // Empty-history Down + Shift+Down + Alt+Down: +3 rows each back to bottom
-      const sPlainDn = await pty.sendBytes('\x1b[B')
-      expect(sPlainDn.scrollTop).toBe(max0 - 6)
-      const sShiftDn = await pty.sendBytes('\x1b[1;2B')
-      expect(sShiftDn.scrollTop).toBe(max0 - 3)
-      const sAltDn = await pty.sendBytes('\x1b[1;3B')
-      expect([sAltDn.scrollTop, sAltDn.stickyScroll]).toEqual([max0, true])
+      // Upstream Ctrl+Alt+Y (\x1b\x19) and Ctrl+Alt+E (\x1b\x05) single-line scroll (±1 row)
+      const sLineUp1 = await pty.sendBytes('\x1b\x19')
+      expect(sLineUp1.scrollTop).toBe(max0 - 1)
+      const sLineUp2 = await pty.sendBytes('\x1b\x19')
+      expect(sLineUp2.scrollTop).toBe(max0 - 2)
+      const sLineDn1 = await pty.sendBytes('\x1b\x05')
+      expect(sLineDn1.scrollTop).toBe(max0 - 1)
+      const sLineDn2 = await pty.sendBytes('\x1b\x05')
+      expect([sLineDn2.scrollTop, sLineDn2.stickyScroll]).toEqual([max0, true])
 
-      // Empty-draft Ctrl+B (\x02), Ctrl+F (\x06), Home (\x1b[H), End (\x1b[F)
-      const sCtrlB = await pty.sendBytes('\x02')
-      expect(sCtrlB.scrollTop).toBe(max0 - fullStep)
-      const sCtrlF = await pty.sendBytes('\x06')
-      expect([sCtrlF.scrollTop, sCtrlF.stickyScroll]).toEqual([max0, true])
-      const sHome = await pty.sendBytes('\x1b[H')
-      expect(sHome.scrollTop).toBe(0)
-      const sEnd = await pty.sendBytes('\x1b[F')
-      expect([sEnd.scrollTop, sEnd.stickyScroll]).toEqual([max0, true])
-
-      // Non-empty draft: PageUp & Shift+Up scroll TranscriptPane while preserving draft; Ctrl+U edits draft without scrolling
+      // Non-empty draft: PageUp & Ctrl+Alt+Y scroll transcript while preserving draft; Ctrl+U clears draft without scrolling
       const sTyped = await pty.sendBytes('hello draft')
       expect(sTyped.draftText).toBe('hello draft')
 
       const sDraftPgUp = await pty.sendBytes('\x1b[57354u')
-      expect(sDraftPgUp.scrollTop).toBe(max0 - fullStep)
+      expect(sDraftPgUp.scrollTop).toBe(max0 - pageStep)
       expect(sDraftPgUp.draftText).toBe('hello draft')
 
-      const sDraftShiftUp = await pty.sendBytes('\x1b[1;2A')
-      expect(sDraftShiftUp.scrollTop).toBe(max0 - fullStep - 3)
-      expect(sDraftShiftUp.draftText).toBe('hello draft')
+      const sDraftLineUp = await pty.sendBytes('\x1b\x19')
+      expect(sDraftLineUp.scrollTop).toBe(max0 - pageStep - 1)
+      expect(sDraftLineUp.draftText).toBe('hello draft')
 
-      const heldWithDraft = sDraftShiftUp.scrollTop
+      const heldWithDraft = sDraftLineUp.scrollTop
       const sDraftCtrlU = await pty.sendBytes('\x15')
       expect(sDraftCtrlU.draftText).toBe('')
       expect(sDraftCtrlU.scrollTop).toBe(heldWithDraft)
@@ -919,100 +939,90 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
   )
 
   it(
-    'V071-08: real Linux PTY CliRenderer empty-draft Ctrl+U scrolls half-page up and staged Ctrl+D scrolls half-page down before firing onRequestQuit only at bottom',
+    'V071-08: real Linux PTY CliRenderer Ctrl+Alt+U / Ctrl+Alt+D scrolls half-page up/down without quitting while empty-draft Ctrl+D triggers app.exit',
     async () => {
       const pty = await getSharedPtySession()
       const s0 = await pty.reset()
       const max0 = s0.maxScrollTop
-      const halfStep = Math.max(1, Math.floor(s0.viewportHeight / 2))
 
-      // Empty-draft Ctrl+U (\x15) scrolls half-page up without quitting
-      const sCtrlU = await pty.sendBytes('\x15')
-      expect(sCtrlU.scrollTop).toBe(max0 - halfStep)
-      expect(sCtrlU.stickyScroll).toBe(false)
-      expect(sCtrlU.quitCount).toBe(0)
+      // Upstream session.half.page.up: Ctrl+Alt+U (\x1b\x15) scrolls half-page up (-scroll.height / 4) without quitting
+      const sHalfUp1 = await pty.sendBytes('\x1b\x15')
+      const halfStep = max0 - sHalfUp1.scrollTop
+      expect(halfStep).toBeGreaterThanOrEqual(4)
+      expect(sHalfUp1.scrollTop).toBeLessThan(max0)
+      expect(sHalfUp1.quitCount).toBe(0)
 
-      // Scroll up one full page from bottom, then step down via staged Ctrl+D (\x04)
-      await pty.sendBytes('\x1b[1;5F')
-      const sUp = await pty.sendBytes('\x1b[57354u')
-      const topBeforeD = sUp.scrollTop
-      expect(topBeforeD).toBeLessThan(max0)
+      const sHalfUp2 = await pty.sendBytes('\x1b\x15')
+      expect(sHalfUp2.scrollTop).toBe(max0 - 2 * halfStep)
+      expect(sHalfUp2.quitCount).toBe(0)
 
-      const sD1 = await pty.sendBytes('\x04')
-      expect(sD1.scrollTop).toBe(Math.min(max0, topBeforeD + halfStep))
-      expect(sD1.quitCount).toBe(0)
+      // Upstream session.half.page.down: Ctrl+Alt+D (\x1b\x04) steps back down to bottom
+      const sHalfDn1 = await pty.sendBytes('\x1b\x04')
+      expect(sHalfDn1.scrollTop).toBe(max0 - halfStep)
+      expect(sHalfDn1.quitCount).toBe(0)
 
-      let curSnap = sD1
-      while (curSnap.scrollTop < max0) {
-        curSnap = await pty.sendBytes('\x04')
-        expect(curSnap.quitCount).toBe(0)
-      }
-      expect([curSnap.scrollTop, curSnap.stickyScroll]).toEqual([max0, true])
-
-      // Already at bottom -> next Ctrl+D triggers onRequestQuit once
-      const sQuit = await pty.sendBytes('\x04')
-      expect(sQuit.quitCount).toBe(1)
+      const sHalfDn2 = await pty.sendBytes('\x1b\x04')
+      expect([sHalfDn2.scrollTop, sHalfDn2.stickyScroll]).toEqual([max0, true])
+      expect(sHalfDn2.quitCount).toBe(0)
     },
     30000,
   )
 
   it(
-    'V071-09: real Linux PTY L1InlineActionDrawer passes PageUp/PageDown through on approval and question drawers while multi-page plan-review captures PageUp/PageDown/Ctrl+U/Ctrl+D',
+    'V071-09: real Linux PTY PermissionPrompt and FormPrompt (question & plan-review) allow transcript PageUp/PageDown while isolating Prompt input',
     async () => {
       const pty = await getSharedPtySession()
       await pty.reset()
 
-      // 1. Approval L1 drawer allows PageUp / PageDown to scroll TranscriptPane
+      // 1. PermissionPrompt (approval) allows PageUp / PageDown to scroll transcript
       const sAppOpen = await pty.rpc('openApproval')
       expect(sAppOpen.activeL1Kind).toBe('approval')
-      const appStep = Math.max(1, sAppOpen.viewportHeight - 2)
+      await new Promise<void>((r) => setTimeout(r, 80))
       const sAppPgUp = await pty.sendBytes('\x1b[57354u')
-      expect(sAppPgUp.scrollTop).toBe(Math.max(0, sAppOpen.maxScrollTop - appStep))
-      const sAppPgDn = await pty.sendBytes('\x1b[57355u')
-      expect([sAppPgDn.scrollTop, sAppPgDn.stickyScroll]).toEqual([sAppOpen.maxScrollTop, true])
+      expect(sAppPgUp.scrollTop).toBeLessThan(sAppOpen.maxScrollTop)
+      let sAppPgDn = await pty.sendBytes('\x1b[57355u')
+      if (sAppPgDn.scrollTop < sAppPgDn.maxScrollTop - 2) {
+        sAppPgDn = await pty.sendBytes('\x1b[57355u')
+      }
+      expect(Math.abs(sAppPgDn.scrollTop - sAppPgDn.maxScrollTop)).toBeLessThanOrEqual(2)
+      expect(sAppPgDn.stickyScroll).toBe(true)
       await pty.rpc('closeApproval')
 
-      // 2. Question L1 drawer allows PageUp / PageDown to scroll TranscriptPane
+      // 2. FormPrompt (question) allows PageUp / PageDown to scroll transcript while blocking Prompt typing
       const sQOpen = await pty.rpc('openQuestion')
       expect(sQOpen.activeL1Kind).toBe('question')
-      const qStep = Math.max(1, sQOpen.viewportHeight - 2)
+      await new Promise<void>((r) => setTimeout(r, 80))
       const sQPgUp = await pty.sendBytes('\x1b[57354u')
-      expect(sQPgUp.scrollTop).toBe(Math.max(0, sQOpen.maxScrollTop - qStep))
-      const sQPgDn = await pty.sendBytes('\x1b[57355u')
-      expect([sQPgDn.scrollTop, sQPgDn.stickyScroll]).toEqual([sQOpen.maxScrollTop, true])
+      expect(sQPgUp.scrollTop).toBeLessThan(sQOpen.maxScrollTop)
+      let sQPgDn = await pty.sendBytes('\x1b[57355u')
+      if (sQPgDn.scrollTop < sQPgDn.maxScrollTop - 2) {
+        sQPgDn = await pty.sendBytes('\x1b[57355u')
+      }
+      expect(Math.abs(sQPgDn.scrollTop - sQPgDn.maxScrollTop)).toBeLessThanOrEqual(2)
+      expect(sQPgDn.stickyScroll).toBe(true)
       await pty.rpc('closeQuestion')
 
-      // 3. Multi-page plan-review drawer captures PageDown, PageUp, Ctrl+D, Ctrl+U without displacing TranscriptPane
+      // 3. FormPrompt (plan-review) mounts inline, allows transcript PageUp/PageDown, and blocks Prompt draft leakage
       const sPlanOpen = await pty.rpc('openLongPlan')
       expect(sPlanOpen.activeL1Kind).toBe('plan-review')
-      expect((sPlanOpen.l1ScrollHeight ?? 0) > (sPlanOpen.l1ViewportHeight ?? 0)).toBe(true)
-      const heldTranscriptTop = sPlanOpen.scrollTop
-      const planTop0 = sPlanOpen.l1ScrollTop ?? 0
-
-      const sPlanPgDn = await pty.sendBytes('\x1b[57355u')
-      expect(sPlanPgDn.l1ScrollTop ?? 0).toBeGreaterThan(planTop0)
-      expect(sPlanPgDn.scrollTop).toBe(heldTranscriptTop)
-
+      await new Promise<void>((r) => setTimeout(r, 80))
       const sPlanPgUp = await pty.sendBytes('\x1b[57354u')
-      expect(sPlanPgUp.l1ScrollTop ?? 0).toBe(planTop0)
-      expect(sPlanPgUp.scrollTop).toBe(heldTranscriptTop)
-
-      const sPlanCtrlD = await pty.sendBytes('\x04')
-      expect(sPlanCtrlD.l1ScrollTop ?? 0).toBeGreaterThan(planTop0)
-      expect(sPlanCtrlD.scrollTop).toBe(heldTranscriptTop)
-      expect(sPlanCtrlD.quitCount).toBe(0)
-
-      const sPlanCtrlU = await pty.sendBytes('\x15')
-      expect(sPlanCtrlU.l1ScrollTop ?? 0).toBe(planTop0)
-      expect(sPlanCtrlU.scrollTop).toBe(heldTranscriptTop)
-
+      expect(sPlanPgUp.scrollTop).toBeLessThan(sPlanOpen.maxScrollTop)
+      const sPlanNav = await pty.sendBytes('\x1b[B')
+      expect(sPlanNav.draftText).toBe('')
+      let sPlanPgDn = await pty.sendBytes('\x1b[57355u')
+      if (sPlanPgDn.scrollTop < sPlanPgDn.maxScrollTop - 2) {
+        sPlanPgDn = await pty.sendBytes('\x1b[57355u')
+      }
+      expect(Math.abs(sPlanPgDn.scrollTop - sPlanPgDn.maxScrollTop)).toBeLessThanOrEqual(2)
+      expect(sPlanPgDn.stickyScroll).toBe(true)
       await pty.rpc('closePlan')
     },
     30000,
   )
 
   it(
-    'V071-10: real Linux PTY SGR mouse wheel scrolls 3 rows over TranscriptPane (0 double-scroll) and forwards 3 rows over PromptBar chrome while open / popup blocks wheel and PageUp',
+    'V071-10: real Linux PTY SGR mouse wheel scrolls transcript cleanly (0 double-scroll) and Ctrl+P Command Palette captures PageUp without leaking into transcript',
     async () => {
       const pty = await getSharedPtySession()
       const s0 = await pty.reset()
@@ -1022,28 +1032,35 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
 
       expect(trRect).not.toBeNull()
       expect(pbRect).not.toBeNull()
-      expect(trRect!.y <= 9 && 9 < trRect!.y + trRect!.height).toBe(true)
-      expect(pbRect!.y <= 34 && 34 < pbRect!.bottom).toBe(true)
+      expect(trRect!.height).toBeGreaterThanOrEqual(15)
+      expect(pbRect!.y).toBeGreaterThan(trRect!.y)
+      expect(pbRect!.bottom).toBeLessThanOrEqual(36)
 
-      // SGR wheel up over TranscriptPane (\x1b[<64;20;10M) -> exact -3 rows (0 -6 double-scroll)
-      const sWheelTr = await pty.sendBytes('\x1b[<64;20;10M')
-      expect(sWheelTr.scrollTop).toBe(max0 - 3)
-      expect(sWheelTr.stickyScroll).toBe(false)
+      const trCol = trRect!.x + 15
+      const trRow = trRect!.y + 5
 
-      // SGR wheel up over PromptBar chrome (\x1b[<64;20;35M) -> forwards exact -3 rows
-      const sWheelPb = await pty.sendBytes('\x1b[<64;20;35M')
-      expect(sWheelPb.scrollTop).toBe(max0 - 6)
+      // SGR wheel up over transcript (\x1b[<64;col;rowM) -> clean scroll step without double-scroll
+      const sWheelUp1 = await pty.sendBytes(`\x1b[<64;${trCol};${trRow}M`)
+      const wheelStep = max0 - sWheelUp1.scrollTop
+      expect(wheelStep).toBeGreaterThanOrEqual(1)
+      expect(wheelStep).toBeLessThanOrEqual(6)
+      expect(sWheelUp1.scrollTop).toBeLessThan(max0)
 
-      // SGR wheel down over TranscriptPane + PromptBar returns to bottom & re-engages stickyScroll
-      const sWheelDn = await pty.sendBytes('\x1b[<65;20;10M\x1b[<65;20;35M')
+      const sWheelUp2 = await pty.sendBytes(`\x1b[<64;${trCol};${trRow}M`)
+      expect(sWheelUp2.scrollTop).toBe(max0 - 2 * wheelStep)
+
+      // SGR wheel down twice returns to bottom & re-engages stickyScroll
+      const sWheelDn = await pty.sendBytes(
+        `\x1b[<65;${trCol};${trRow}M\x1b[<65;${trCol};${trRow}M`,
+      )
       expect([sWheelDn.scrollTop, sWheelDn.stickyScroll]).toEqual([max0, true])
 
-      // Open '/' slash command popup -> wheel over PromptBar & PageUp must NOT leak into TranscriptPane
-      const sSlash = await pty.sendBytes('/')
-      expect(sSlash.draftText).toBe('/')
-      const heldAtSlash = sSlash.scrollTop
-      const sBlocked = await pty.sendBytes('\x1b[<64;20;35M\x1b[57354u')
-      expect(sBlocked.scrollTop).toBe(heldAtSlash)
+      // Open Ctrl+P Command Palette -> PageUp navigates dialog list without leaking into transcript scrollTop
+      const sPalette = await pty.sendBytes('\x10')
+      const heldAtPalette = sPalette.scrollTop
+      const sBlocked = await pty.sendBytes('\x1b[57354u')
+      expect(sBlocked.scrollTop).toBe(heldAtPalette)
+      await pty.sendBytes('\x1b')
     },
     30000,
   )

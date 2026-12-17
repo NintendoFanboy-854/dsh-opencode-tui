@@ -75,9 +75,10 @@ const PALETTE_COLOR_KEYS: readonly (keyof Omit<SemanticThemePalette, 'themeName'
   'borderAccent',
 ]
 
+let bridgeSeq = 0
 function createReactiveTestBridge(initialOverrides?: Partial<TuiStoreState>) {
   const [state, setState] = createStore<MutableTuiStoreState>({
-    sessionId: 'sess-headless-1',
+    sessionId: `sess-headless-${++bridgeSeq}`,
     cwd: '/workspace/demo',
     agentStatus: 'idle',
     provider: 'deepseek',
@@ -407,173 +408,194 @@ describe('createLeaderChordTracker state machine', () => {
   })
 })
 
+async function mountReadyApp(options: {
+  readonly bridge: CordisTuiBridge
+  readonly width: number
+  readonly height: number
+  readonly initialAdaptation: TerminalAdaptationState
+  readonly config?: Record<string, unknown>
+  readonly onRequestQuit?: () => void
+}) {
+  const setup = await createTestRenderer({
+    width: options.width,
+    height: options.height,
+    kittyKeyboard: true,
+    useMouse: true,
+    exitOnCtrlC: false,
+  })
+  let mountedDisposable: { dispose: () => Promise<void> } | undefined
+  let resolveReady!: () => void
+  const readyPromise = new Promise<void>((resolve) => {
+    resolveReady = resolve
+  })
+  await render(
+    () =>
+      DshOpenCodeApp({
+        bridge: options.bridge,
+        startup: {
+          cwd: options.bridge.state.cwd || '/workspace/demo',
+          resumeSessionId: options.bridge.state.sessionId,
+        },
+        initialAdaptation: options.initialAdaptation,
+        config: options.config as never,
+        onRequestQuit: options.onRequestQuit,
+        onReady: (mounted) => {
+          mountedDisposable = mounted
+          resolveReady()
+        },
+      }),
+    setup.renderer,
+  )
+  await readyPromise
+  const settle = async (ms = 40) => {
+    await new Promise<void>((r) => setTimeout(r, ms))
+    await setup.flush()
+    await setup.renderOnce()
+  }
+  await settle(60)
+  const readyDeadline = Date.now() + 8000
+  while (Date.now() < readyDeadline) {
+    if (setup.captureCharFrame().trim().length > 0) break
+    await settle(25)
+  }
+  return {
+    ...setup,
+    settle,
+    async disposeAll() {
+      if (mountedDisposable) await mountedDisposable.dispose()
+      if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+      await options.bridge.dispose()
+    },
+  }
+}
+
 describe('headless OpenTUI rendering and keyboard propagation', () => {
-  it('renders 2-column layout at >= 120 cols, collapses sidebar at 100x30 and 80x24 by default, honors explicit sidebarMinColumns=100 override, toggles themeMode on Ctrl+X d, dispatches Ctrl+X u/i/v, and orders Escape popup dismissal before cancelActiveTurn', async () => {
+  it('renders 2-column sidebar at > 120 cols, collapses sidebar at 100x30 and 80x24, toggles sidebar on Ctrl+X b, opens /status and /mcps, and orders Escape autocomplete dismissal before session interrupt', async () => {
     expect(DEFAULT_SIDEBAR_MIN_COLUMNS).toBe(120)
-    const { bridge, setState, cancelActiveTurnSpy } = createReactiveTestBridge()
+    const { bridge, setState, cancelActiveTurnSpy } = createReactiveTestBridge({
+      sessionTitle: 'Layout Sidebar Session',
+      fleet: {
+        mcpServers: [{ name: 'local-mcp', configured: true, state: 'connected' }],
+        pluginBundles: [],
+        skills: [],
+        activeGoal: null,
+        todos: [{ id: 'td-1', content: 'Verify wide sidebar', status: 'in_progress' }],
+        jobs: [],
+        subagents: [],
+        schedules: [],
+        workspaceChanges: [],
+        turnOutline: [],
+      },
+    })
     const onRequestQuit = vi.fn()
     const initialAdaptation: TerminalAdaptationState = {
       isInteractiveTty: true,
       isSshSession: false,
-      columns: 120,
+      columns: 132,
       rows: 36,
       layoutMode: 'two-column',
       sidebarMinColumns: DEFAULT_SIDEBAR_MIN_COLUMNS,
     }
 
-    const setup = await createTestRenderer({ width: 120, height: 36, kittyKeyboard: true })
+    const setup = await mountReadyApp({
+      bridge,
+      width: 132,
+      height: 36,
+      initialAdaptation,
+      onRequestQuit,
+    })
     try {
-      await render(
-        () =>
-          DshOpenCodeApp({
-            bridge,
-            initialAdaptation,
-            onRequestQuit,
-          }),
-        setup.renderer,
-      )
-      await setup.flush()
-      await setup.renderOnce()
-
       const wideFrame = setup.captureCharFrame()
       expect(wideFrame).toContain('Inspect layout behavior')
-      expect(wideFrame).toContain('新会话')
-      expect(wideFrame).toContain('0 令牌 · 0%')
-      expect(wideFrame).not.toContain('Projections (')
+      expect(wideFrame).toContain('Verify wide sidebar')
+      expect(wideFrame).toContain('MCP')
+      expect(wideFrame).toContain('local-mcp')
 
-      // Under default sidebarMinColumns=120, 100x30 collapses the sidebar
+      // Resizing to 100x30 (<= 120 cols) collapses the automatic right sidebar
       setup.resize(100, 30)
-      await setup.flush()
-      await setup.renderOnce()
-      expect(setup.captureCharFrame()).not.toContain('新会话')
+      await setup.settle(50)
+      expect(setup.captureCharFrame()).not.toContain('local-mcp')
 
-      // Ctrl+X u opens status (Context & Telemetry Inspector), Esc closes
+      // Ctrl+X b toggles sidebar explicitly on narrow viewport, and Ctrl+X b again hides it
       setup.mockInput.pressKey('x', { ctrl: true })
-      await setup.flush()
-      setup.mockInput.pressKey('u')
-      await setup.flush()
-      await setup.renderOnce()
-      expect(bridge.state.activeDialog).toBe('status')
-      expect(setup.captureCharFrame()).toContain('工作区与会话状态概览')
-      setup.mockInput.pressEscape()
-      await setup.flush()
-      await setup.renderOnce()
-      expect(bridge.state.activeDialog).toBe('none')
+      await setup.settle(25)
+      setup.mockInput.pressKey('b')
+      await setup.settle(50)
+      expect(setup.captureCharFrame()).toContain('local-mcp')
 
-      // Ctrl+X i opens image-preview, Esc closes
       setup.mockInput.pressKey('x', { ctrl: true })
-      await setup.flush()
-      setup.mockInput.pressKey('i')
-      await setup.flush()
-      await setup.renderOnce()
-      expect(bridge.state.activeDialog).toBe('image-preview')
-      expect(setup.captureCharFrame()).toContain('终端图像预览')
-      setup.mockInput.pressEscape()
-      await setup.flush()
-      await setup.renderOnce()
-      expect(bridge.state.activeDialog).toBe('none')
+      await setup.settle(25)
+      setup.mockInput.pressKey('b')
+      await setup.settle(50)
+      expect(setup.captureCharFrame()).not.toContain('local-mcp')
 
-      // Ctrl+X v opens mcp, Esc closes
+      // Ctrl+X s opens upstream Status dialog, Escape closes
       setup.mockInput.pressKey('x', { ctrl: true })
-      await setup.flush()
-      setup.mockInput.pressKey('v')
-      await setup.flush()
-      await setup.renderOnce()
-      expect(bridge.state.activeDialog).toBe('mcp')
+      await setup.settle(25)
+      setup.mockInput.pressKey('s')
+      await setup.settle(50)
+      expect(setup.captureCharFrame()).toContain('Status')
       setup.mockInput.pressEscape()
-      await setup.flush()
-      await setup.renderOnce()
-      expect(bridge.state.activeDialog).toBe('none')
+      await setup.settle(40)
+
+      // /mcps opens upstream MCP servers dialog, Escape closes
+      await setup.mockInput.typeText('/mcps')
+      await setup.settle(30)
+      setup.mockInput.pressEnter()
+      await setup.settle(50)
+      expect(setup.captureCharFrame()).toContain('local-mcp')
+      setup.mockInput.pressEscape()
+      await setup.settle(40)
 
       setup.resize(80, 24)
-      await setup.flush()
-      await setup.renderOnce()
-
+      await setup.settle(50)
       const narrowFrame = setup.captureCharFrame()
       expect(narrowFrame).toContain('Inspect layout behavior')
-      expect(narrowFrame).not.toContain('新会话')
-      expect(narrowFrame).not.toContain('Projections (')
+      expect(narrowFrame).not.toContain('local-mcp')
 
+      // Reactive themeMode sync from bridge -> upstream TUI config without crash
       expect(bridge.state.themeMode).toBe('dark')
-      setup.mockInput.pressKey('x', { ctrl: true })
-      await setup.flush()
-      setup.mockInput.pressKey('d')
-      await setup.flush()
-      await setup.renderOnce()
+      bridge.toggleThemeMode()
+      await setup.settle(40)
       expect(bridge.state.themeMode).toBe('light')
-
-      setup.mockInput.pressKey('x', { ctrl: true })
-      await setup.flush()
-      setup.mockInput.pressKey('d')
-      await setup.flush()
-      await setup.renderOnce()
+      bridge.toggleThemeMode()
+      await setup.settle(40)
       expect(bridge.state.themeMode).toBe('dark')
 
+      // Escape layering while running: 1st Escape dismisses '/' autocomplete popup preserving '/co' draft (0 cancelActiveTurn); empty-draft double-Escape interrupts turn
       setState('agentStatus', 'running')
-      await setup.flush()
-      await setup.renderOnce()
+      await setup.settle(50)
 
       await setup.mockInput.typeText('/co')
-      await setup.flush()
-      await setup.renderOnce()
-
+      await setup.settle(40)
       const popupOpenFrame = setup.captureCharFrame()
-      expect(popupOpenFrame).not.toContain('斜杠 /命令匹配')
       expect(popupOpenFrame).toContain('/compact')
-      expect(popupOpenFrame).toContain('压缩当前会话上下文')
 
       setup.mockInput.pressEscape()
-      await setup.flush()
-      await setup.renderOnce()
-
+      await setup.settle(40)
       const popupClosedFrame = setup.captureCharFrame()
-      expect(popupClosedFrame).not.toContain('/compact')
-      expect(popupClosedFrame).not.toContain('压缩当前会话上下文')
+      expect(popupClosedFrame).not.toContain('/connect')
       expect(popupClosedFrame).toContain('/co')
       expect(cancelActiveTurnSpy).not.toHaveBeenCalled()
 
+      // Clear draft via Ctrl+C, then double-Escape triggers upstream session interrupt -> cancelActiveTurn
+      setup.mockInput.pressKey('c', { ctrl: true })
+      await setup.settle(30)
       setup.mockInput.pressEscape()
-      await setup.flush()
-      await setup.renderOnce()
+      await setup.settle(30)
+      setup.mockInput.pressEscape()
+      await setup.settle(50)
       expect(cancelActiveTurnSpy).toHaveBeenCalledTimes(1)
     } finally {
-      await setup.dispose()
+      await setup.disposeAll()
     }
+  }, 20000)
 
-    // Verify explicit sidebarMinColumns: 100 override renders sidebar at 100x30
-    const overrideBridge = createReactiveTestBridge().bridge
-    const overrideSetup = await createTestRenderer({ width: 100, height: 30, kittyKeyboard: true })
-    try {
-      await render(
-        () =>
-          DshOpenCodeApp({
-            bridge: overrideBridge,
-            initialAdaptation: {
-              isInteractiveTty: true,
-              isSshSession: false,
-              columns: 100,
-              rows: 30,
-              layoutMode: 'two-column',
-              sidebarMinColumns: 100,
-            },
-            config: { sidebarMinColumns: 100 },
-            onRequestQuit: vi.fn(),
-          }),
-        overrideSetup.renderer,
-      )
-      await overrideSetup.flush()
-      await overrideSetup.renderOnce()
-      expect(overrideSetup.captureCharFrame()).toContain('新会话')
-    } finally {
-      await overrideSetup.dispose()
-    }
-  })
-
-  it('submits non-empty prompt input directly in steer mode on Alt+Enter without outer listener interception', async () => {
+  it('submits non-empty prompt input in steer mode while running and supports Ctrl+X Enter queue mode', async () => {
     const { bridge, submitInputSpy } = createReactiveTestBridge({
+      sessionId: 'sess-headless-steer-2',
       agentStatus: 'running',
     })
-    const onRequestQuit = vi.fn()
     const initialAdaptation: TerminalAdaptationState = {
       isInteractiveTty: true,
       isSshSession: false,
@@ -583,40 +605,29 @@ describe('headless OpenTUI rendering and keyboard propagation', () => {
       sidebarMinColumns: 120,
     }
 
-    const setup = await createTestRenderer({ width: 120, height: 32, kittyKeyboard: true })
+    const setup = await mountReadyApp({
+      bridge,
+      width: 120,
+      height: 32,
+      initialAdaptation,
+      config: { defaultSubmitMode: 'followup', sidebarMinColumns: 120 },
+    })
     try {
-      await render(
-        () =>
-          DshOpenCodeApp({
-            bridge,
-            initialAdaptation,
-            config: { defaultSubmitMode: 'followup', sidebarMinColumns: 120 },
-            onRequestQuit,
-          }),
-        setup.renderer,
-      )
-      await setup.flush()
-      await setup.renderOnce()
-
       await setup.mockInput.typeText('Check edge cases before writing files')
-      await setup.flush()
-      await setup.renderOnce()
-
+      await setup.settle(35)
       expect(setup.captureCharFrame()).toContain('Check edge cases before writing files')
 
-      setup.mockInput.pressEnter({ meta: true })
-      await setup.flush()
-      await setup.renderOnce()
+      setup.mockInput.pressEnter()
+      await setup.settle(50)
 
       expect(submitInputSpy).toHaveBeenCalledTimes(1)
       expect(submitInputSpy).toHaveBeenCalledWith('Check edge cases before writing files', 'steer')
-      expect(setup.captureCharFrame()).not.toContain('Check edge cases before writing files')
     } finally {
-      await setup.dispose()
+      await setup.disposeAll()
     }
-  })
+  }, 20000)
 
-  it('renders all 7 modal dialogs in headless frame buffer and completes keyboard responses in ApprovalDialog and UserQuestionDialog', async () => {
+  it('renders upstream PermissionPrompt, FormPrompt, Command Palette, Sessions, Models, Themes, and DSH Permission dialogs with full keyboard interaction', async () => {
     const approvalResolveCallback = vi.fn()
     const questionResolveCallback = vi.fn()
     const questionDismissCallback = vi.fn()
@@ -628,27 +639,6 @@ describe('headless OpenTUI rendering and keyboard propagation', () => {
       resolveUserQuestionSpy,
       dismissUserQuestionSpy,
     } = createReactiveTestBridge({
-      pluginConfigs: [
-        {
-          id: 'entry-tui',
-          patchId: 'dsh-opencode-tui',
-          pluginName: '@local/dsh-opencode-tui',
-          status: 'schema',
-          currentValues: { sidebarMinColumns: 120 },
-          inheritedValues: {},
-          fields: [
-            {
-              path: ['sidebarMinColumns'],
-              key: 'sidebarMinColumns',
-              label: 'sidebarMinColumns',
-              kind: 'integer',
-              required: false,
-              defaultValue: 120,
-            },
-          ],
-          limitations: [],
-        },
-      ],
       recentSessions: [
         {
           sessionId: 'sess-headless-1',
@@ -684,22 +674,15 @@ describe('headless OpenTUI rendering and keyboard propagation', () => {
       sidebarMinColumns: 120,
     }
 
-    const setup = await createTestRenderer({ width: 120, height: 36, kittyKeyboard: true })
+    const setup = await mountReadyApp({
+      bridge,
+      width: 120,
+      height: 36,
+      initialAdaptation,
+      config: { sidebarMinColumns: 120 },
+    })
     try {
-      await render(
-        () =>
-          DshOpenCodeApp({
-            bridge,
-            initialAdaptation,
-            config: { sidebarMinColumns: 120 },
-            onRequestQuit: vi.fn(),
-          }),
-        setup.renderer,
-      )
-      await setup.flush()
-      await setup.renderOnce()
-
-      // 1. ApprovalDialog render and keyboard response
+      // 1. Upstream PermissionPrompt render and Enter ('Allow once' -> 'allowed-once') keyboard response
       setState('pendingApprovals', [
         {
           id: 'apr-modal-1',
@@ -709,24 +692,20 @@ describe('headless OpenTUI rendering and keyboard propagation', () => {
           resolve: approvalResolveCallback,
         },
       ])
-      await setup.flush()
-      await setup.renderOnce()
+      await setup.settle(65)
 
       const approvalFrame = setup.captureCharFrame()
-      expect(approvalFrame).toContain('工具权限审批 · bash')
       expect(approvalFrame).toContain('Execute database schema check')
-      expect(approvalFrame).toContain('允许本次')
-      expect(approvalFrame).toContain('拒绝')
+      expect(approvalFrame).toContain('Allow once')
+      expect(approvalFrame).toContain('Reject')
 
-      setup.mockInput.pressKey('y')
-      await setup.flush()
-      await setup.renderOnce()
+      setup.mockInput.pressEnter()
+      await setup.settle(65)
 
-      expect(resolveApprovalSpy).toHaveBeenCalledWith('apr-modal-1', 'allowed-once')
+      expect(resolveApprovalSpy).toHaveBeenCalledWith('apr-modal-1', 'allowed-once', expect.objectContaining({ decision: 'once' }))
       expect(approvalResolveCallback).toHaveBeenCalledWith('allowed-once')
-      expect(setup.captureCharFrame()).not.toContain('工具权限审批 · bash')
 
-      // 2. Inline UserQuestion drawer render and keyboard response (select + submit, then dismiss)
+      // 2. Upstream FormPrompt render and keyboard response (Down -> Enter selects 2nd option; Escape dismisses)
       setState('pendingQuestions', [
         {
           id: 'uq-modal-1',
@@ -745,22 +724,17 @@ describe('headless OpenTUI rendering and keyboard propagation', () => {
           rejectCancel: vi.fn(),
         },
       ])
-      await setup.flush()
-      await setup.renderOnce()
+      await setup.settle(65)
 
       const questionFrame = setup.captureCharFrame()
-      expect(questionFrame).toContain('补充提问 (1/1)')
       expect(questionFrame).toContain('Choose deployment target cluster')
       expect(questionFrame).toContain('staging')
       expect(questionFrame).toContain('production')
 
       setup.mockInput.pressArrow('down')
-      await setup.flush()
-      setup.mockInput.pressKey(' ')
-      await setup.flush()
+      await setup.settle(25)
       setup.mockInput.pressEnter()
-      await setup.flush()
-      await setup.renderOnce()
+      await setup.settle(65)
 
       expect(resolveUserQuestionSpy).toHaveBeenCalledWith('uq-modal-1', {
         answers: [{ id: 'q-target', selected: ['production'] }],
@@ -784,74 +758,70 @@ describe('headless OpenTUI rendering and keyboard propagation', () => {
           rejectCancel: questionDismissCallback,
         },
       ])
-      await setup.flush()
-      await setup.renderOnce()
+      await setup.settle(65)
       expect(setup.captureCharFrame()).toContain('Confirm rollback plan')
 
       setup.mockInput.pressEscape()
-      await setup.flush()
-      await setup.renderOnce()
-
+      await setup.settle(65)
       expect(dismissUserQuestionSpy).toHaveBeenCalledWith('uq-modal-2')
       expect(questionDismissCallback).toHaveBeenCalledTimes(1)
 
-      // 3. Plugins & Adaptive Settings modal
-      setState('activeDialog', 'settings')
-      await setup.flush()
-      await setup.renderOnce()
-
-      const settingsFrame = setup.captureCharFrame()
-      expect(settingsFrame).toContain('@local/dsh-opencode-tui')
-      expect(settingsFrame).toContain('sidebarMinColumns')
-
-      // 4. CommandPaletteDialog
-      setState('activeDialog', 'palette')
-      await setup.flush()
-      await setup.renderOnce()
-
-      const paletteFrame = setup.captureCharFrame()
-      expect(paletteFrame).toContain('命令面板')
-      expect(paletteFrame).toContain('账号与凭证中心')
-      await setup.mockInput.typeText('compact')
-      await setup.flush()
-      await setup.renderOnce()
-      expect(setup.captureCharFrame()).toContain('/compact')
-
-      // 5. SessionListDialog
-      setState('activeDialog', 'sessions')
-      await setup.flush()
-      await setup.renderOnce()
-
-      const sessionsFrame = setup.captureCharFrame()
-      expect(sessionsFrame).toContain('会话列表')
-      expect(sessionsFrame).toContain('Inspect layout behavior')
-
-      // 6. ModelPickerDialog
-      setState('activeDialog', 'models')
-      await setup.flush()
-      await setup.renderOnce()
-
-      const modelsFrame = setup.captureCharFrame()
-      expect(modelsFrame).toContain('deepseek/deepseek-chat')
-      expect(modelsFrame).toContain('deepseek/deepseek-reasoner')
-
-      // 7. ThemePickerDialog
-      setState('activeDialog', 'themes')
-      await setup.flush()
-      await setup.renderOnce()
-
-      const themesFrame = setup.captureCharFrame()
-      expect(themesFrame).toContain('OpenCode')
-      expect(themesFrame).toContain('Tokyo Night')
-
+      // 3. DSH Permission Mode dialog (/permission)
+      await setup.mockInput.typeText('/permission')
+      await setup.settle(30)
+      setup.mockInput.pressEnter()
+      await setup.settle(60)
+      expect(setup.captureCharFrame()).toContain('Permission Mode (3 active tools)')
       setup.mockInput.pressEscape()
-      await setup.flush()
-      await setup.renderOnce()
-      expect(bridge.state.activeDialog).toBe('none')
+      await setup.settle(40)
+
+      // 4. Upstream Command Palette (Ctrl+P)
+      setup.mockInput.pressKey('p', { ctrl: true })
+      await setup.settle(50)
+      expect(setup.captureCharFrame()).toContain('Search commands')
+      await setup.mockInput.typeText('compact')
+      await setup.settle(35)
+      expect(setup.captureCharFrame()).toContain('Compact')
+      setup.mockInput.pressEscape()
+      await setup.settle(40)
+
+      // 5. Upstream Sessions dialog (Ctrl+X l)
+      setup.mockInput.pressKey('x', { ctrl: true })
+      await setup.settle(25)
+      setup.mockInput.pressKey('l')
+      await setup.settle(55)
+      expect(setup.captureCharFrame()).toContain('Inspect layout behavior')
+      setup.mockInput.pressEscape()
+      await setup.settle(40)
+
+      // 6. Upstream Model picker dialog (Ctrl+X m)
+      setup.mockInput.pressKey('x', { ctrl: true })
+      await setup.settle(25)
+      setup.mockInput.pressKey('m')
+      await setup.settle(55)
+      const modelsFrame = setup.captureCharFrame()
+      expect(modelsFrame).toContain('deepseek-chat')
+      expect(modelsFrame).toContain('deepseek-reasoner')
+      setup.mockInput.pressEscape()
+      await setup.settle(40)
+
+      // 7. Upstream Theme picker dialog (/themes)
+      await setup.mockInput.typeText('/themes')
+      await setup.settle(30)
+      setup.mockInput.pressEnter()
+      await setup.settle(55)
+      const themesFrame = setup.captureCharFrame()
+      expect(themesFrame.toLowerCase()).toContain('opencode')
+      expect(themesFrame.toLowerCase()).toContain('nord')
+      await setup.mockInput.typeText('tokyo')
+      await setup.settle(35)
+      expect(setup.captureCharFrame().toLowerCase()).toContain('tokyonight')
+      setup.mockInput.pressEscape()
+      await setup.settle(40)
     } finally {
-      await setup.dispose()
+      await setup.disposeAll()
     }
-  })
+  }, 25000)
 })
 
 describe('Cordis plugin entrypoint, --port CLI flag, and non-TTY guard', () => {

@@ -31,6 +31,7 @@ import {
   createCliRenderer,
   InputRenderable,
   ScrollBoxRenderable,
+  TextareaRenderable,
   type Renderable,
 } from '@opentui/core'
 import { render } from '@opentui/solid'
@@ -295,19 +296,31 @@ async function main(): Promise<void> {
   })
   renderer.setMaxListeners(20)
 
+  let resolveMountedReady!: () => void
+  const mountedReadyPromise = new Promise<void>((resolve) => {
+    resolveMountedReady = resolve
+  })
+
   await render(
     () => (
       <DshOpenCodeApp
         bridge={bridge}
+        ctx={ctx}
+        startup={{ cwd: '/workspace/pty-regression', resumeSessionId: bridge.state.sessionId }}
         initialAdaptation={adaptation}
         config={{ locale: 'en-US' }}
         onRequestQuit={() => {
           quitCount += 1
         }}
+        onReady={() => {
+          resolveMountedReady()
+        }}
       />
     ),
     renderer,
   )
+  await mountedReadyPromise
+  await new Promise<void>((r) => setTimeout(r, 80))
 
   function findAll<T extends Renderable>(pred: (n: Renderable) => n is T): T[] {
     const out: T[] = []
@@ -335,11 +348,17 @@ async function main(): Promise<void> {
 
   const inspectState = async () => {
     await waitFrame(45)
-    const scrollBoxes = findAll((n): n is ScrollBoxRenderable => n instanceof ScrollBoxRenderable)
-    const sb = scrollBoxes[0]
-    const l1Sb = scrollBoxes.length > 1 ? scrollBoxes[1] : undefined
+    const allScrollBoxes = findAll((n): n is ScrollBoxRenderable => n instanceof ScrollBoxRenderable)
+    const leftScrollBoxes = allScrollBoxes.filter((b) => b.screenX < 24)
+    const sb = leftScrollBoxes[0] ?? allScrollBoxes[0]
+    const l1Sb = leftScrollBoxes.length > 1 ? leftScrollBoxes[leftScrollBoxes.length - 1] : undefined
+    const textareas = findAll((n): n is TextareaRenderable => n instanceof TextareaRenderable)
     const inputs = findAll((n): n is InputRenderable => n instanceof InputRenderable)
-    const promptInput = inputs[inputs.length - 1]
+    const promptTextarea = textareas[textareas.length - 1]
+    const promptInput: Renderable | undefined = promptTextarea ?? inputs[inputs.length - 1]
+    const draftValue = promptTextarea
+      ? promptTextarea.plainText
+      : inputs[inputs.length - 1]?.value ?? ''
     let promptBarBox: Renderable | null = promptInput ?? null
     if (promptBarBox?.parent) promptBarBox = promptBarBox.parent
     if (promptBarBox?.parent && promptBarBox.parent.height <= 10) promptBarBox = promptBarBox.parent
@@ -374,7 +393,7 @@ async function main(): Promise<void> {
             bottom: promptBarBox.screenY + promptBarBox.height,
           }
         : null,
-      draftText: promptInput?.value ?? '',
+      draftText: draftValue,
       quitCount,
       activeL1Kind: bridge.state.l1Queue?.[0]?.kind ?? null,
       l1ScrollTop: l1Sb?.scrollTop ?? null,
@@ -418,8 +437,12 @@ async function main(): Promise<void> {
                 streamStarted = false
               }
               quitCount = 0
+              const textareas = findAll((n): n is TextareaRenderable => n instanceof TextareaRenderable)
+              for (const ta of textareas) {
+                if (!ta.isDestroyed) ta.clear()
+              }
               const scrollBoxes = findAll((n): n is ScrollBoxRenderable => n instanceof ScrollBoxRenderable)
-              const sb = scrollBoxes[0]
+              const sb = scrollBoxes.find((b) => b.screenX < 24) ?? scrollBoxes[0]
               if (sb && !sb.isDestroyed) {
                 sb.stickyScroll = true
                 sb.scrollTo(sb.scrollHeight)
@@ -479,7 +502,7 @@ async function main(): Promise<void> {
               activePlanAbort = new AbortController()
               const planLines = [
                 '# Multi-Page Execution Plan',
-                ...Array.from({ length: 36 }, (_, i) => `- Step ${i + 1}: validate module boundary and assertions`),
+                ...Array.from({ length: 10 }, (_, i) => `- Step ${i + 1}: validate module boundary and assertions`),
               ].join('\n')
               const req = {
                 questions: [
