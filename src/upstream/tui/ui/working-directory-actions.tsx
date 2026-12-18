@@ -8,17 +8,13 @@ import { useToast } from "./toast"
 
 export function useWorkingDirectoryActions(input: { directory: () => string | undefined; onMove?: () => void }) {
   return usePathActions({
-    title: () => "Working directory",
+    title: () => "当前工作目录",
     path: input.directory,
     folder: input.directory,
     onMove: input.onMove,
   })
 }
 
-/**
- * A click target that opens a menu to copy `path`, open `folder` in the system file manager when this machine has it,
- * and move the session when `onMove` is given.
- */
 export function usePathActions(input: {
   title: () => string
   path: () => string | undefined
@@ -31,7 +27,7 @@ export function usePathActions(input: {
   const toast = useToast()
   const [hovered, setHovered] = createSignal(false)
 
-  const copied = () => toast.show({ message: "Path copied to clipboard", variant: "info" })
+  const copied = () => toast.show({ message: "路径已复制到剪贴板", variant: "info" })
 
   function openMenu() {
     if (renderer.getSelection()?.getSelectedText()) return
@@ -44,7 +40,7 @@ export function usePathActions(input: {
         renderFilter={false}
         options={[
           {
-            title: "Copy path",
+            title: "复制路径",
             value: "location.copy",
             description: path,
             onSelect: (dialog) => {
@@ -57,9 +53,9 @@ export function usePathActions(input: {
           ...(folder
             ? [
                 {
-                  title: "Open folder",
+                  title: "打开所在文件夹",
                   value: "location.open",
-                  description: "in system file manager",
+                  description: "在系统文件管理器中打开",
                   onSelect: (dialog: DialogContext) => {
                     dialog.clear()
                     void openPath(folder).catch(toast.error)
@@ -70,9 +66,9 @@ export function usePathActions(input: {
           ...(input.onMove
             ? [
                 {
-                  title: "Workspaces",
+                  title: "切换工作目录",
                   value: "session.move",
-                  description: "to another working directory",
+                  description: "将会话移动至其他工作目录",
                   onSelect: () => void input.onMove?.(),
                 },
               ]
@@ -87,7 +83,6 @@ export function usePathActions(input: {
     onMouseOver: () => setHovered(true),
     onMouseOut: () => setHovered(false),
     onMouseUp: openMenu,
-    /** Copies the path, as the menu's first entry does. */
     copy: () => {
       const path = input.path()
       if (path) void clipboard.write(path).then(copied, toast.error)

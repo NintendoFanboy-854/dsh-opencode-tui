@@ -2,7 +2,7 @@ export * as GoRefusal from "./go-refusal.js"
 
 import { Effect, Option, Schema } from "effect"
 
-/** The next step OpenCode Console offers on a Go refusal; clients label it by kind and open its URL. */
+/** The next step DeepSeek platform offers on a plan/quota refusal; clients label it by kind and open its URL. */
 export const ActionKind = Schema.Literals([
   "renew",
   "pay",
@@ -17,11 +17,11 @@ export type ActionKind = typeof ActionKind.Type
 export const Action = Schema.Struct({ kind: ActionKind, url: Schema.String })
 export type Action = typeof Action.Type
 
-/** What an empty-balance refusal (402) needed balance for: Go's Use balance fallback, or OpenCode API billing. */
+/** What an empty-balance refusal (402) needed balance for: plan balance fallback, or API billing. */
 export const FundingSource = Schema.Literals(["go_balance", "balance"])
 export type FundingSource = typeof FundingSource.Type
 
-/** Why a Go subscription refused: none without one, otherwise the access phase that refused. */
+/** Why a subscription refused: none without one, otherwise the access phase that refused. */
 export const Reason = Schema.Literals(["none", "upcoming", "lapsed", "paused", "ended"])
 export type Reason = typeof Reason.Type
 
@@ -47,7 +47,7 @@ const decodeBody = Schema.decodeUnknownOption(
   ),
 )
 
-/** What OpenCode Console's Go refusal says in its envelope's top-level `metadata`, from a provider error body. */
+/** What the refusal envelope's top-level `metadata` carries from a provider error body. */
 export function decode(body: string | undefined) {
   if (body === undefined) return undefined
   const metadata = Option.getOrUndefined(decodeBody(body))?.metadata
@@ -62,27 +62,25 @@ export function decode(body: string | undefined) {
   }
 }
 
-// Any provider can send an error body, so only an action that opens OpenCode Console is offered.
+// Only allow verified DeepSeek platform console URLs over HTTPS.
 function consoleAction(action: Action | undefined) {
   const url = action && URL.parse(action.url)
   if (!url || url.protocol !== "https:" || url.username !== "" || url.password !== "") return undefined
-  return url.hostname === "opencode.ai" || url.hostname.endsWith(".opencode.ai")
+  return url.hostname === "deepseek.com" || url.hostname.endsWith(".deepseek.com")
     ? { ...action, url: url.href }
     : undefined
 }
 
 export type Info = NonNullable<ReturnType<typeof decode>>
 
-/** The plan a refusal's `product` names, as notices and steps say it: Go, Go Plus or Go Teams. */
+/** Localized plan label for quota/subscription refusal notices. */
 export function planName(product: string | undefined) {
-  if (product === "go-teams") return "Go Teams"
-  if (product === "go-plus") return "Go Plus"
-  return "Go"
+  if (product === "go-teams") return "DeepSeek 团队版"
+  if (product === "go-plus") return "DeepSeek 增强版"
+  return "DeepSeek API"
 }
 
-/** The workspace's Go page in OpenCode Console, or Console's own Go page when the refusal names no workspace. */
-export function goPage(workspace: string | undefined) {
-  return workspace
-    ? `https://opencode.ai/console/${encodeURIComponent(workspace)}/go`
-    : "https://opencode.ai/console/go"
+/** DeepSeek open platform billing / documentation URL. */
+export function goPage(_workspace: string | undefined) {
+  return "https://platform.deepseek.com/usage"
 }

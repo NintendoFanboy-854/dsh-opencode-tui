@@ -11,8 +11,9 @@ export function DialogSessionRename(props: { sessionID: string; currentTitle?: s
 
   return (
     <DialogPrompt
-      title="Rename session"
-      placeholder="Session title"
+      title="重命名会话"
+      placeholder="输入新的会话标题…"
+      submitLabel="保存"
       value={props.currentTitle}
       onConfirm={(value) => {
         const title = value.trim()
@@ -22,7 +23,7 @@ export function DialogSessionRename(props: { sessionID: string; currentTitle?: s
           .then(() => dialog.clear())
           .catch((error) =>
             toast.show({
-              message: `Failed to rename session: ${errorMessage(error)}`,
+              message: `重命名会话失败: ${errorMessage(error)}`,
               variant: "error",
               duration: 5000,
             }),

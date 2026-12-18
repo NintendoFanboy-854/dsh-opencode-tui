@@ -8,10 +8,10 @@ import { useData } from "../../../context/data"
 import { useClient } from "../../../context/client"
 import { useTheme } from "../../../context/theme"
 import { useStorage } from "../../../context/storage"
-import { Locale } from "../../../util/locale"
 import { Keymap } from "../../../context/keymap"
 import { useComposerTab } from "./context"
-import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
+import { formatAgentDisplayName } from "../../../component/prompt/metadata"
+import { localizeSessionTitle } from "../sidebar"
 import { ownedJobs, sessionFamily } from "../../../util/session"
 
 interface SubagentEntry {
@@ -19,7 +19,6 @@ interface SubagentEntry {
   agent: string
   title: string
   status: string
-  // Running jobs in its tree. A subagent stays active while any of them runs.
   jobs: string[]
   current: boolean
   prefix: string
@@ -37,7 +36,6 @@ export function SubagentsTab(props: { sessionID: string }) {
 
   const session = createMemo(() => data.session.get(props.sessionID))
   const [store, setStore] = createStore({ selected: 0 })
-  // The session route remounts on navigation, so the filter lives in TUI memory and only ctrl+a changes it.
   const [filter, updateFilter] = useStorage().memory("subagents-filter", { initial: { active: true } })
 
   const entries = createMemo<SubagentEntry[]>(() => {
@@ -48,15 +46,15 @@ export function SubagentsTab(props: { sessionID: string }) {
     const jobs = data.job.list(data.session.root(current.id))
     const result = sessionFamily<SessionInfo>(data.session.list(), current.id).map(
       ({ session, prefix }): SubagentEntry => {
-        const title = withTimestampedFallback(session)
+        const title = localizeSessionTitle(session)
         const agentMatch = title.match(/@(\w+) subagent/)
         return {
           sessionID: session.id,
           agent: session.agent
-            ? Locale.titlecase(session.agent)
+            ? formatAgentDisplayName(session.agent)
             : agentMatch
-              ? Locale.titlecase(agentMatch[1])
-              : "Subagent",
+              ? formatAgentDisplayName(agentMatch[1])
+              : "子代理",
           title: agentMatch ? title.replace(agentMatch[0], "").trim() || title : title,
           status: data.session.status(session.id),
           jobs: ownedJobs(jobs, session.id, (id) => data.session.get(id)?.parentID).map((job) => job.id),
@@ -93,7 +91,6 @@ export function SubagentsTab(props: { sessionID: string }) {
       setStore("selected", next)
       const scrollCurrentIntoView = () => scrollToIndex(next, true)
       scrollCurrentIntoView()
-      // The remounted scrollbox finishes layout on the next frame and resets its scroll position.
       renderer.requestAnimationFrame(() => renderer.requestAnimationFrame(scrollCurrentIntoView))
     }
     wasActive = true
@@ -123,15 +120,15 @@ export function SubagentsTab(props: { sessionID: string }) {
   onMount(() => {
     const cleanup = composer.register({
       id: "subagents",
-      label: "Subagents",
+      label: "子代理",
       hints: () => {
         const entry = selectedEntry()
         return [
           ...(entry && (entry.status === "running" || entry.jobs.length > 0)
-            ? [{ label: "interrupt", shortcut: shortcuts.get("composer.subagent.interrupt") ?? "" }]
+            ? [{ label: "中断", shortcut: shortcuts.get("composer.subagent.interrupt") ?? "" }]
             : []),
           {
-            label: `show ${filter.active ? "inactive" : "active"}`,
+            label: filter.active ? "显示已完成项" : "显示活动项",
             shortcut: shortcuts.get("composer.subagent.toggle-activity") ?? "",
           },
         ]
@@ -147,8 +144,8 @@ export function SubagentsTab(props: { sessionID: string }) {
     commands: [
       {
         id: "composer.subagent.up",
-        title: "Previous subagent",
-        group: "Composer",
+        title: "上一子代理",
+        group: "面板",
         run() {
           if (store.selected === 0) {
             composer.close()
@@ -159,8 +156,8 @@ export function SubagentsTab(props: { sessionID: string }) {
       },
       {
         id: "composer.subagent.down",
-        title: "Next subagent",
-        group: "Composer",
+        title: "下一子代理",
+        group: "面板",
         run() {
           const list = entries()
           if (list.length === 0) return
@@ -169,8 +166,8 @@ export function SubagentsTab(props: { sessionID: string }) {
       },
       {
         id: "composer.subagent.select",
-        title: "Navigate to subagent",
-        group: "Composer",
+        title: "打开所选子代理",
+        group: "面板",
         run() {
           const entry = entries()[store.selected]
           if (entry) navigate({ type: "session", sessionID: entry.sessionID })
@@ -178,8 +175,8 @@ export function SubagentsTab(props: { sessionID: string }) {
       },
       {
         id: "composer.subagent.toggle-activity",
-        title: "Toggle active subagents",
-        group: "Composer",
+        title: "切换显示活动或已完成子代理",
+        group: "面板",
         bind: "ctrl+a",
         run() {
           updateFilter((draft) => (draft.active = !draft.active))
@@ -189,8 +186,8 @@ export function SubagentsTab(props: { sessionID: string }) {
       },
       {
         id: "composer.subagent.interrupt",
-        title: "Interrupt subagent",
-        group: "Composer",
+        title: "中断所选子代理",
+        group: "面板",
         run() {
           const entry = selectedEntry()
           if (!entry) return
@@ -206,13 +203,13 @@ export function SubagentsTab(props: { sessionID: string }) {
       <scrollbox scrollbarOptions={{ visible: false }} maxHeight={5} ref={(r: ScrollBoxRenderable) => (scroll = r)}>
         <Show
           when={entries().length > 0}
-          fallback={<text fg={theme.text.muted}> No {filter.active ? "active" : "inactive"} subagents</text>}
+          fallback={<text fg={theme.text.muted}> {filter.active ? "暂无运行中的子代理" : "暂无已完成的子代理"}</text>}
         >
           <For each={entries()}>
             {(entry, index) => {
               const active = createMemo(() => index() === store.selected)
               const status = createMemo(() => {
-                if (entry.status === "running") return "Running"
+                if (entry.status === "running") return "运行中"
                 return ""
               })
               return (
@@ -246,7 +243,7 @@ export function SubagentsTab(props: { sessionID: string }) {
                       wrapMode="none"
                     >
                       {entry.prefix}
-                      {entry.agent}: {entry.title}
+                      {entry.agent}：{entry.title}
                     </text>
                   </box>
                   <Show when={status()}>

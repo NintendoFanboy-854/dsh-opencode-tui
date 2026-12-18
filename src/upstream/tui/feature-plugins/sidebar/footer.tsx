@@ -1,9 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createMemo, Show } from "solid-js"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
-import { FilePath } from "../../ui/file-path"
-import { useWorkingDirectoryActions } from "../../ui/working-directory-actions"
-import { usePromptMove } from "../../component/prompt/move"
 import { hasConnectedProvider } from "../../util/connected-provider"
 
 export function SidebarOnboarding(props: { context: Plugin.Context; sessionID: string }) {
@@ -40,7 +37,7 @@ export function SidebarOnboarding(props: { context: Plugin.Context; sessionID: s
         <box flexGrow={1} gap={1}>
           <box flexDirection="row" justifyContent="space-between">
             <text fg={props.context.theme.text.base}>
-              <b>Getting started</b>
+              <b>快速开始</b>
             </text>
             <text
               id="sidebar.footer.getting-started.dismiss"
@@ -48,16 +45,14 @@ export function SidebarOnboarding(props: { context: Plugin.Context; sessionID: s
               onMouseUp={() => {
                 void updateOnboarding((draft) => {
                   draft.dismissed = true
-                }).catch((error) => console.error("Failed to dismiss sidebar onboarding", error))
+                }).catch((error) => console.error("关闭侧栏新手引导失败", error))
               }}
             >
               ✕
             </text>
           </box>
-          <text fg={props.context.theme.text.muted}>OpenCode includes free models so you can start immediately.</text>
-          <text fg={props.context.theme.text.muted}>
-            Connect from 75+ providers to use other models, including Claude, GPT, Gemini etc
-          </text>
+          <text fg={props.context.theme.text.muted}>配置 DeepSeek 账号或 API 密钥即可开始智能编程与代理协作。</text>
+          <text fg={props.context.theme.text.muted}>支持 DeepSeek 官方账号登录与主流模型服务商密钥接入。</text>
           <box
             id="sidebar.footer.getting-started.connect"
             flexDirection="row"
@@ -65,8 +60,8 @@ export function SidebarOnboarding(props: { context: Plugin.Context; sessionID: s
             justifyContent="space-between"
             onMouseUp={() => props.context.keymap.dispatch("provider.connect")}
           >
-            <text fg={props.context.theme.text.base}>Connect provider</text>
-            <text fg={props.context.theme.text.muted}>/connect</text>
+            <text fg={props.context.theme.text.base}>登录账号或配置密钥</text>
+            <text fg={props.context.theme.text.muted}>/account</text>
           </box>
         </box>
       </box>
@@ -75,49 +70,12 @@ export function SidebarOnboarding(props: { context: Plugin.Context; sessionID: s
 }
 
 function SidebarFooter(props: { context: Plugin.Context; sessionID: string }) {
-  const session = createMemo(() => props.context.data.session.get(props.sessionID))
-  const move = usePromptMove({
-    projectID: () => session()?.projectID,
-    sessionID: () => props.sessionID,
-  })
-  const actions = useWorkingDirectoryActions({
-    directory: () => props.context.location?.directory,
-    onMove: () => void move.open(),
-  })
-  const directory = createMemo(() => {
-    if (!props.context.location) return undefined
-    const value = props.context.ui.format.path(props.context.location.directory)
-    const branch = props.context.data.location.vcs.info(props.context.location)?.branch.current
-    return branch ? `${value}:${branch}` : value
-  })
-  return (
-    <box gap={1}>
-      <SidebarOnboarding context={props.context} sessionID={props.sessionID} />
-      <Show when={directory()}>
-        {(value) => (
-          <box
-            id="sidebar.footer.location"
-            onMouseOver={actions.onMouseOver}
-            onMouseOut={actions.onMouseOut}
-            onMouseUp={actions.onMouseUp}
-          >
-            <FilePath
-              value={value()}
-              maxWidth={38}
-              fg={actions.hovered() ? props.context.theme.text.base : props.context.theme.text.muted}
-            />
-          </box>
-        )}
-      </Show>
-    </box>
-  )
+  return <SidebarOnboarding context={props.context} sessionID={props.sessionID} />
 }
 
 export default Plugin.define({
   id: "opencode.sidebar.footer",
   setup(context) {
-    // Append keeps the path open to additive plugin claims; an external
-    // replace still takes the boundary over.
     context.ui.slot({
       append: "sidebar.footer",
       render: (props) => <SidebarFooter context={context} sessionID={props.sessionID} />,

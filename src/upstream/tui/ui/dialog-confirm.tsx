@@ -3,7 +3,6 @@ import { useTheme } from "../context/theme"
 import { useNewDesigns } from "../config"
 import { DialogButtons, DialogHeader, DialogLayout, useDialog } from "./dialog"
 import { createStore } from "solid-js/store"
-import { Locale } from "../util/locale"
 
 export type DialogConfirmProps = {
   title: string
@@ -17,6 +16,10 @@ export type DialogConfirmProps = {
 }
 
 const keys = ["cancel", "confirm"] as const
+const defaultLabels = {
+  cancel: "取消",
+  confirm: "确认",
+} as const
 
 export function DialogConfirm(props: DialogConfirmProps) {
   const dialog = useDialog()
@@ -37,12 +40,12 @@ export function DialogConfirm(props: DialogConfirmProps) {
   Keymap.createLayer(() => ({
     mode: "modal",
     commands: [
-      { bind: "return", title: "Confirm dialog selection", group: "Dialog", run: () => choose(store.active) },
-      { bind: "left", title: "Previous dialog option", group: "Dialog", run: toggle },
-      { bind: "right", title: "Next dialog option", group: "Dialog", run: toggle },
-      { bind: "tab", title: "Next dialog option", group: "Dialog", run: toggle },
-      { bind: "shift+tab", title: "Previous dialog option", group: "Dialog", run: toggle },
-      ...(newDesigns() ? [{ bind: "escape", title: "Cancel", group: "Dialog", run: () => choose("cancel") }] : []),
+      { bind: "return", title: "确认对话框选择", group: "对话框", run: () => choose(store.active) },
+      { bind: "left", title: "上一个选项", group: "对话框", run: toggle },
+      { bind: "right", title: "下一个选项", group: "对话框", run: toggle },
+      { bind: "tab", title: "下一个选项", group: "对话框", run: toggle },
+      { bind: "shift+tab", title: "上一个选项", group: "对话框", run: toggle },
+      ...(newDesigns() ? [{ bind: "escape", title: "取消", group: "对话框", run: () => choose("cancel") }] : []),
     ],
   }))
   return (
@@ -50,7 +53,7 @@ export function DialogConfirm(props: DialogConfirmProps) {
       header={<DialogHeader title={props.title} />}
       buttons={
         <DialogButtons
-          buttons={keys.map((key) => ({ label: Locale.titlecase(props.label?.[key] ?? key), run: () => choose(key) }))}
+          buttons={keys.map((key) => ({ label: props.label?.[key] ?? defaultLabels[key], run: () => choose(key) }))}
           active={keys.indexOf(store.active)}
           onActive={(index) => setStore("active", keys[index]!)}
         />

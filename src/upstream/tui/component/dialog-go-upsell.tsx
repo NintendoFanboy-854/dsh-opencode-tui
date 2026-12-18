@@ -21,9 +21,14 @@ import { credentialConnections } from "./dialog-integration"
 import { DialogModel } from "./dialog-model"
 import "./go-upsell-art"
 
-export const GO_URL = "https://opencode.ai/go"
+export const GO_URL = "https://platform.deepseek.com"
 const ACTIONS = ["don't show again", "dismiss", "subscribe"] as const
 type Action = (typeof ACTIONS)[number]
+const ACTION_LABELS: Record<Action, string> = {
+  "don't show again": "不再提示",
+  dismiss: "稍后再说",
+  subscribe: "连接账号",
+}
 type IntegrationAttempt = IntegrationOauthConnectOutput["data"]
 const OAUTH_CODE = /[A-Z0-9]{4}-[A-Z0-9]{4,5}/
 
@@ -53,7 +58,6 @@ export function DialogGoUpsell(props: {
   const animate = () => (config.animations ?? true) && !compact()
   const [selected, setSelected] = createSignal<Action>("subscribe")
   const [anchor, setAnchor] = createSignal<Renderable>()
-  // Text sits on a translucent panel so the rings stay legible behind it.
   const textBg = () => {
     const [r, g, b] = theme.background.base.toInts()
     return RGBA.fromInts(r, g, b, 186)
@@ -83,13 +87,13 @@ export function DialogGoUpsell(props: {
   Keymap.createLayer(() => ({
     mode: "modal",
     commands: [
-      { bind: "return", title: "Confirm Go option", group: "Dialog", run: () => run(selected()) },
-      { bind: "left", title: "Previous Go option", group: "Dialog", run: () => step(-1) },
-      { bind: "up", title: "Previous Go option", group: "Dialog", run: () => step(-1) },
-      { bind: "shift+tab", title: "Previous Go option", group: "Dialog", run: () => step(-1) },
-      { bind: "right", title: "Next Go option", group: "Dialog", run: () => step(1) },
-      { bind: "down", title: "Next Go option", group: "Dialog", run: () => step(1) },
-      { bind: "tab", title: "Next Go option", group: "Dialog", run: () => step(1) },
+      { bind: "return", title: "确认选项", group: "弹窗", run: () => run(selected()) },
+      { bind: "left", title: "上一个选项", group: "弹窗", run: () => step(-1) },
+      { bind: "up", title: "上一个选项", group: "弹窗", run: () => step(-1) },
+      { bind: "shift+tab", title: "上一个选项", group: "弹窗", run: () => step(-1) },
+      { bind: "right", title: "下一个选项", group: "弹窗", run: () => step(1) },
+      { bind: "down", title: "下一个选项", group: "弹窗", run: () => step(1) },
+      { bind: "tab", title: "下一个选项", group: "弹窗", run: () => step(1) },
     ],
   }))
 
@@ -112,7 +116,7 @@ export function DialogGoUpsell(props: {
         bg={selected() === action ? undefined : textBg()}
         attributes={selected() === action ? TextAttributes.BOLD : undefined}
       >
-        {action}
+        {ACTION_LABELS[action]}
       </text>
     </box>
   )
@@ -143,10 +147,10 @@ export function DialogGoUpsell(props: {
       <box zIndex={1} paddingLeft={inset()} paddingRight={inset()} paddingBottom={short() ? 0 : 1} gap={short() ? 0 : 1}>
         <box flexDirection="row" justifyContent="space-between" flexShrink={0}>
           <text attributes={TextAttributes.BOLD} fg={theme.text.base} bg={textBg()}>
-            Free limit reached
+            免费额度已用尽
           </text>
           <text fg={theme.text.muted} bg={textBg()} onMouseUp={() => dialog.clear()}>
-            esc
+            关闭 (Esc)
           </text>
         </box>
         <Show
@@ -154,10 +158,10 @@ export function DialogGoUpsell(props: {
           fallback={
             <scrollbox maxHeight={bodyMaxHeight()} flexShrink={1}>
               <text fg={theme.text.muted} bg={textBg()} wrapMode="word">
-                You've used today's free messages.{props.reset ? ` Resets at ${props.reset}.` : ""}
+                今日免费对话额度已用完。{props.reset ? `额度将于 ${props.reset} 重置。` : ""}
               </text>
               <text fg={theme.text.muted} bg={textBg()} wrapMode="word">
-                OpenCode Go gives you reliable access to the best open-source models for $10/month.
+                连接 DeepSeek 官方账号或配置 API 密钥后即可继续稳定调用全部模型。
               </text>
               <Link href={GO_URL} fg={primary()} bg={textBg()} wrapMode="none" />
             </scrollbox>
@@ -165,10 +169,10 @@ export function DialogGoUpsell(props: {
         >
           <box>
             <text fg={theme.text.muted} bg={textBg()} wrapMode="word">
-              You've used today's free messages.{props.reset ? ` Resets at ${props.reset}.` : ""}
+              今日免费对话额度已用完。{props.reset ? `额度将于 ${props.reset} 重置。` : ""}
             </text>
             <text fg={theme.text.muted} bg={textBg()} wrapMode="word">
-              OpenCode Go gives you reliable access to the best open-source models for $10/month.
+              连接 DeepSeek 官方账号或配置 API 密钥后即可继续稳定调用全部模型。
             </text>
           </box>
           <box ref={setAnchor} height={7} paddingBottom={1} alignItems="center" justifyContent="flex-end">
@@ -207,9 +211,14 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
   const newDesigns = useNewDesigns()
   const theme = useTheme().surface("dialog")
   const [attempt, setAttempt] = createSignal<IntegrationAttempt>()
-  const integration = createMemo(() => data.location.integration.list(location)?.find((item) => item.id === "opencode"))
+  const integration = createMemo(() =>
+    data.location.integration
+      .list(location)
+      ?.find((item) => item.id === "deepseek-account" || item.id === "deepseek-official"),
+  )
+  const targetIntegrationID = () => integration()?.id ?? "deepseek-account"
   const method = createMemo(() =>
-    integration()?.methods.find((item): item is IntegrationOAuthMethod => item.type === "oauth" && item.id === "device"),
+    integration()?.methods.find((item): item is IntegrationOAuthMethod => item.type === "oauth"),
   )
 
   let started = false
@@ -219,7 +228,7 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
   let pendingAttemptID: string | undefined
 
   const valid = () => {
-    const current = data.location.integration.list(location)?.find((item) => item.id === "opencode")
+    const current = integration()
     const active = current ? credentialConnections(current)[0] : undefined
     return Boolean(active && !active.status)
   }
@@ -262,7 +271,7 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
     if (closed || dialog.stack.length === 0) return false
     if (!valid()) return null
     if (announce) {
-      toast.show({ variant: "success", message: `Connected ${integration()?.name ?? "OpenCode Console"}` })
+      toast.show({ variant: "success", message: `已连接 ${integration()?.name ?? "DeepSeek 官方账号"}` })
     }
     finish()
     return true
@@ -273,7 +282,7 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
       (async () => {
         try {
           const result = await client.api.integration.oauth.status({
-            integrationID: "opencode",
+            integrationID: targetIntegrationID(),
             attemptID: current.attemptID,
             location: { directory: location.directory },
           })
@@ -291,7 +300,7 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
           }
           toast.show({
             variant: "error",
-            message: status.status === "failed" ? status.message : "Authorization expired",
+            message: status.status === "failed" ? status.message : "授权已过期，请重试",
           })
           dialog.clear()
         } catch (cause) {
@@ -311,11 +320,12 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
         answer[field.key] = field.default
       }
     }
+    const id = targetIntegrationID()
     trackConnect(
       (async () => {
         try {
           const base = {
-            integrationID: "opencode",
+            integrationID: id,
             location: { directory: location.directory },
             methodID: oauthMethod.id,
           }
@@ -324,7 +334,7 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
           )
           if (closed) {
             void client.api.integration.oauth.cancel({
-              integrationID: "opencode",
+              integrationID: id,
               attemptID: result.data.attemptID,
               location: { directory: location.directory },
             })
@@ -365,7 +375,7 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
     if (timer) clearTimeout(timer)
     if (settled || !pendingAttemptID) return
     void client.api.integration.oauth.cancel({
-      integrationID: "opencode",
+      integrationID: targetIntegrationID(),
       attemptID: pendingAttemptID,
       location: { directory: location.directory },
     })
@@ -376,7 +386,7 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
     if (!current) return
     Open.openUrl(current.url).catch(() =>
       toast.show({
-        message: "Could not open the browser. Copy the URL and continue manually.",
+        message: "无法自动打开浏览器，请复制链接并在浏览器中手动完成授权。",
         variant: "error",
       }),
     )
@@ -388,7 +398,7 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
     const value = current.instructions.match(OAUTH_CODE)?.[0] ?? current.url
     clipboard
       .write(value)
-      .then(() => toast.show({ message: "Copied to clipboard", variant: "info" }))
+      .then(() => toast.show({ message: "已复制到剪贴板", variant: "info" }))
       .catch(toast.error)
   }
 
@@ -396,12 +406,12 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
     mode: "modal",
     enabled: () => Boolean(attempt()),
     commands: [
-      { bind: newDesigns() ? "return" : "o", title: "Open authorization URL", group: "Dialog", run: open },
-      { bind: "c", title: "Copy authorization details", group: "Dialog", run: copy },
+      { bind: newDesigns() ? "return" : "o", title: "打开授权链接", group: "弹窗", run: open },
+      { bind: "c", title: "复制授权信息", group: "弹窗", run: copy },
     ],
   }))
 
-  const title = () => method()?.label ?? "Connect an integration"
+  const title = () => method()?.label ?? "连接 DeepSeek 账号"
 
   return (
     <DialogLayout
@@ -411,11 +421,11 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
           primary: attempt()
             ? [
                 {
-                  title: attempt()?.instructions.match(OAUTH_CODE) ? "copy code" : "copy link",
+                  title: attempt()?.instructions.match(OAUTH_CODE) ? "复制授权码" : "复制链接",
                   key: "c",
                   onTrigger: copy,
                 },
-                { title: "open link", key: "enter", onTrigger: open },
+                { title: "打开链接", key: "enter", onTrigger: open },
               ]
             : [],
         },
@@ -425,8 +435,8 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
           actions={{
             secondary: attempt()
               ? [
-                  { title: "open", key: "o" },
-                  { title: "copy", key: "c" },
+                  { title: "打开", key: "o" },
+                  { title: "复制", key: "c" },
                 ]
               : [],
           }}
@@ -444,7 +454,7 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
             </box>
           )}
         </Show>
-        <text fg={theme.text.muted}>{attempt() ? "Waiting for authorization…" : "Starting authorization…"}</text>
+        <text fg={theme.text.muted}>{attempt() ? "正在等待浏览器完成授权…" : "正在发起账号授权…"}</text>
       </box>
     </DialogLayout>
   )

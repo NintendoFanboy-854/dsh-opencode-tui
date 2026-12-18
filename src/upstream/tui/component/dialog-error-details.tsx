@@ -56,17 +56,17 @@ export function DialogErrorDetails(props: {
   Keymap.createLayer(() => ({
     mode: "modal",
     commands: [
-      { bind: "escape", title: "Back", group: "Dialog", run: props.onBack },
-      { bind: "c", title: "Copy details", group: "Dialog", run: copy },
-      { bind: "i", title: "Investigate error", group: "Dialog", run: investigate },
+      { bind: "escape", title: "返回", group: "弹窗", run: props.onBack },
+      { bind: "c", title: "复制错误详情", group: "弹窗", run: copy },
+      { bind: "i", title: "在对话中排查此错误", group: "弹窗", run: investigate },
     ],
   }))
 
   const actions = () => [
-    { title: "investigate", key: "i", onTrigger: investigate },
+    { title: "智能排查", key: "i", onTrigger: investigate },
     copied()
-      ? { title: "✓ copied", color: theme.text.feedback.success.base, onTrigger: copy }
-      : { title: "copy details", key: "c", onTrigger: copy },
+      ? { title: "✓ 已复制", color: theme.text.feedback.success.base, onTrigger: copy }
+      : { title: "复制详情", key: "c", onTrigger: copy },
   ]
 
   useKeyboard((event) => {
@@ -110,7 +110,7 @@ export function DialogErrorDetails(props: {
         </box>
       }
       footer={{ actions: { primary: actions() } }}
-      legacyFooter={<DialogFooter actions={{ secondary: actions(), primary: [{ title: "scroll", key: "↑/↓" }] }} />}
+      legacyFooter={<DialogFooter actions={{ secondary: actions(), primary: [{ title: "滚动", key: "↑/↓" }] }} />}
     >
       <scrollbox
         ref={(element: ScrollBoxRenderable) => (scroll = element)}
@@ -124,7 +124,7 @@ export function DialogErrorDetails(props: {
         </text>
       </scrollbox>
       <Show when={props.diagnosticRef}>
-        <text fg={theme.text.muted}>Reference: {props.diagnosticRef}</text>
+        <text fg={theme.text.muted}>诊断编号：{props.diagnosticRef}</text>
       </Show>
     </DialogLayout>
   )

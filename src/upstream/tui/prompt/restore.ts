@@ -7,11 +7,7 @@ import type { PromptInfo } from "./history"
 import { promptMentionsToCells } from "./mention"
 
 /**
- * Reads a sent prompt back for the composer, with its images as bytes. Reading before an undo or revert means a failed
- * read changes nothing, and the draft owns its bytes before the server releases the blob: an inbox
- * cancel releases it at once, a revert once it's committed on the next submit. An image the server no longer has is
- * left out with a warning, so it can't block the rewind; `allowMissing: false` rejects instead, as a fork without its
- * prompt is not what was asked for. Any other failed read rejects, since that image may still exist.
+ * Reads a sent prompt back for the composer, with its images as bytes.
  */
 export function usePromptRestore() {
   const client = useClient()
@@ -28,10 +24,7 @@ export function usePromptRestore() {
     )
     if (missing)
       toast.show({
-        message:
-          missing === 1
-            ? "An image in this message is no longer stored, so it can't be restored"
-            : `${missing} images in this message are no longer stored, so they can't be restored`,
+        message: `该消息中有 ${missing} 张图片已不在缓存中，无法一并恢复`,
         variant: "warning",
       })
     return { ...promptMentionsToCells(prompt, renderer.widthMethod), pasted: [] }

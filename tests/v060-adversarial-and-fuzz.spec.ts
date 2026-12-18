@@ -53,16 +53,16 @@ describe('T-26: Adversarial UI Layering, Modal Isolation, CJK Narrow Viewport & 
       })
       await setup.flush(60)
       expect(setup.captureCharFrame()).toContain('rm -rf ./build-cache')
-      expect(setup.captureCharFrame()).toContain('Allow once')
+      expect(setup.captureCharFrame()).toContain('允许一次')
 
       // Open Command Palette over active PermissionPrompt: Escape dismisses Command Palette ONLY, NOT PermissionPrompt
       setup.mockInput.pressKey('p', { ctrl: true })
       await setup.flush(50)
-      expect(setup.captureCharFrame()).toContain('Search commands')
+      expect(setup.captureCharFrame()).toContain('输入命令或功能名称搜索')
       setup.mockInput.pressEscape()
       await setup.flush(50)
       expect(resolvedDecision).toBeUndefined()
-      expect(setup.captureCharFrame()).toContain('Allow once')
+      expect(setup.captureCharFrame()).toContain('允许一次')
 
       // Now Enter confirms PermissionPrompt cleanly
       setup.mockInput.pressEnter()
@@ -220,9 +220,9 @@ describe('T-26: Adversarial UI Layering, Modal Isolation, CJK Narrow Viewport & 
     const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'en-US' })
     try {
       for (const [cmd, expectedTitle, stepDown] of [
-        ['/permission', 'Permission Mode', true],
-        ['/team', 'Multi-Agent Team Board', false],
-        ['/schedule', 'Schedules & Timers', false],
+        ['/permission', '权限审批模式', false],
+        ['/team', '多代理协作看板', false],
+        ['/schedule', '定时与延时任务', false],
       ] as const) {
         await setup.mockInput.typeText(cmd)
         await setup.flush(35)
@@ -236,7 +236,7 @@ describe('T-26: Adversarial UI Layering, Modal Isolation, CJK Narrow Viewport & 
         setup.mockInput.pressEscape()
         await setup.flush(40)
       }
-      expect(setup.captureCharFrame()).not.toContain('Schedules & Timers')
+      expect(setup.captureCharFrame()).not.toContain('定时与延时任务')
     } finally {
       await setup.dispose()
     }
@@ -253,14 +253,14 @@ describe('T-26: Adversarial UI Layering, Modal Isolation, CJK Narrow Viewport & 
       await setup.flush(30)
       setup.mockInput.pressEnter()
       await setup.flush(60)
-      expect(setup.captureCharFrame()).toContain('Import DeepSeek Chat Archive')
+      expect(setup.captureCharFrame()).toContain('导入 DeepSeek 历史对话归档')
 
       await setup.mockInput.typeText('/nonexistent/corrupt.json')
       await setup.flush(30)
       setup.mockInput.pressEnter()
       await setup.flush(65)
       const errFrame = setup.captureCharFrame()
-      expect(errFrame).toContain('Import DeepSeek Chat Archive')
+      expect(errFrame).toContain('导入 DeepSeek 历史对话归档')
       expect(errFrame).toContain('Invalid archive format')
     } finally {
       await setup.dispose()
@@ -286,7 +286,7 @@ describe('T-26: Adversarial UI Layering, Modal Isolation, CJK Narrow Viewport & 
     const setup = await mountHeadlessApp(harness.bridge, 100, 30, { locale: 'en-US' }, { route: 'home' })
     try {
       const homeFrame = setup.captureCharFrame()
-      expect(homeFrame).toContain('ctrl+p commands')
+      expect(homeFrame).toContain('ctrl+p 命令面板')
       await setup.mockInput.typeText('Launch session from Home route')
       await setup.flush(30)
       setup.mockInput.pressEnter()

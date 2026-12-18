@@ -4,8 +4,12 @@
  * (`src/dsh-adapter/session-routes.ts`).
  */
 import { Buffer } from 'node:buffer'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { createEffect, createRoot } from 'solid-js'
 import {
   extractContentBlocksText,
@@ -143,8 +147,11 @@ interface SessionLedger {
   dshId: string
   parentID?: string
   title?: string
+  directory?: string
+  projectID?: string
   agent: string
   model: ModelRefWire
+  explicitVariant?: string | null
   createdAt: number
   updatedAt: number
   busyAt?: number
@@ -167,7 +174,7 @@ interface SessionLedger {
   metadata?: Record<string, unknown>
   permissions?: ReadonlyArray<Record<string, unknown>>
   environment: Record<string, string>
-  instructionEntries: Map<string, string>
+  instructionEntries: Map<string, unknown>
   readonly messages: Array<Record<string, unknown>>
   readonly messageById: Map<string, Record<string, unknown>>
   readonly messageSeqById: Map<string, number>
@@ -176,6 +183,9 @@ interface SessionLedger {
   readonly userItemToMsgId: Map<string, string>
   readonly noticeItemToMsgId: Map<string, string>
   readonly stepsByKey: Map<string, StepStreamTracker>
+  readonly durableEvents: Array<Record<string, unknown>>
+  readonly logSubscribers: Set<(event: Record<string, unknown>) => void>
+  nextLogSeq: number
   isExecuting: boolean
   lastCompactionSummary?: string
   lastTodos: ReadonlyArray<{ readonly content: string; readonly status: 'pending' | 'in_progress' | 'completed' | 'cancelled' }>
@@ -500,7 +510,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     skillNames: readonly string[] = [],
   ): void => {
     const referencesOffice = skillNames.some(s => s.toLowerCase() === 'office')
-      || /(^|\s)\/office(?=\s|$)/iu.test(candidateText)
+    || /(^|\s)\/office(?=\s|$)/iu.test(candidateText)
     if (!referencesOffice) return
     const agentsSvc = safeCtxGet<{ get?: (id: string) => unknown }>(shared.ctx, 'agents')
     const liveAgent = safeTry(() => agentsSvc?.get?.(dshId), undefined)
@@ -514,10 +524,15 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     )
   }
 
+  const buildLedgerProjectId = (directory: string): string => {
+    const digest = createHash('sha1').update(directory).digest('hex').slice(0, 16)
+    return `prj_${digest}`
+  }
+
   const ensureLedger = (
     wireId: string,
     dshId?: string,
-    seed?: Partial<Pick<SessionLedger, 'title' | 'parentID' | 'agent' | 'model' | 'createdAt' | 'updatedAt' | 'archivedAt'>>,
+    seed?: Partial<Pick<SessionLedger, 'title' | 'parentID' | 'directory' | 'projectID' | 'agent' | 'model' | 'explicitVariant' | 'createdAt' | 'updatedAt' | 'archivedAt'>>,
   ): SessionLedger => {
     const resolvedDshId = dshId ?? resolveDshSessionId(wireId)
     const existing = ledgersByWireId.get(wireId)
@@ -540,15 +555,20 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       dshId: resolvedDshId,
       parentID: seed?.parentID,
       title: seed?.title,
+      ...(seed?.directory ? { directory: seed.directory } : {}),
+      ...(seed?.projectID ? { projectID: seed.projectID } : {}),
       agent: seed?.agent ?? currentBridgeAgentId(),
       model: seed?.model ?? currentBridgeModelRef(),
+      explicitVariant: seed?.explicitVariant !== undefined
+        ? seed.explicitVariant
+        : (seed?.model?.variant ?? null),
       createdAt: seed?.createdAt ?? now,
       updatedAt: seed?.updatedAt ?? now,
       archivedAt: seed?.archivedAt,
       deleted: false,
       tokens: ZERO_TOKENS,
       environment: {},
-      instructionEntries: new Map<string, string>(),
+      instructionEntries: new Map<string, unknown>(),
       messages: [],
       messageById: new Map<string, Record<string, unknown>>(),
       messageSeqById: new Map<string, number>(),
@@ -557,6 +577,9 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       userItemToMsgId: new Map<string, string>(),
       noticeItemToMsgId: new Map<string, string>(),
       stepsByKey: new Map<string, StepStreamTracker>(),
+      durableEvents: [],
+      logSubscribers: new Set<(event: Record<string, unknown>) => void>(),
+      nextLogSeq: 0,
       isExecuting: false,
       lastTodos: [],
     }
@@ -699,7 +722,11 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     }
   }
 
+  const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/iu
+
   const buildToolSuccessContent = async (
+    normalizedToolName: string,
+    normalizedInput: Record<string, unknown>,
     card: NormalizedToolCard,
     matchingDeliverables: readonly PresentedDeliverableItem[],
   ): Promise<[ToolContentWire, ...ToolContentWire[]]> => {
@@ -716,23 +743,54 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       const filePart = await registerDeliverableMedia(deliv)
       if (filePart) items.push(filePart)
     }
+    if (
+      !items.some(it => it.type === 'file')
+      && (normalizedToolName === 'read' || card.toolName === 'document_render' || card.toolName === 'present')
+    ) {
+      const candidatePath = [
+        normalizedInput.filePath,
+        normalizedInput.path,
+        normalizedInput.file_path,
+        normalizedInput.output_path,
+        normalizedInput.image_path,
+      ].find((v): v is string => typeof v === 'string' && v.trim().length > 0 && IMAGE_FILE_EXT_RE.test(v.trim()))
+      if (candidatePath) {
+        const baseDir = shared.bridge.state.cwd || shared.cwd
+        const abs = path.resolve(baseDir, candidatePath.trim())
+        if (existsSync(abs)) {
+          const mime = inferMimeFromPath(abs, 'image/png')
+          const hash = await shared.media.registerFilePath(abs, mime)
+          if (hash) {
+            items.push({
+              type: 'file',
+              uri: `media:${hash}`,
+              mime,
+              name: path.basename(abs),
+            })
+          }
+        }
+      }
+    }
     if (items.length === 0) {
-      items.push({ type: 'text', text: `Completed ${card.toolName}` })
+      items.push({ type: 'text', text: `已完成 ${card.toolName}` })
     }
     return items as [ToolContentWire, ...ToolContentWire[]]
   }
 
   const toSessionInfoWire = (ledger: SessionLedger): Record<string, unknown> => {
     const loc = shared.location()
+    const effectiveDir = ledger.directory || loc.directory
+    const effectiveProjectId = ledger.projectID
+      || (ledger.directory ? buildLedgerProjectId(ledger.directory) : loc.project.id)
     const isActiveBridgeSession = ledger.dshId === shared.bridge.state.sessionId
     const title = (isActiveBridgeSession ? shared.bridge.state.sessionTitle : undefined)
       || ledger.title
-      || 'New session'
+      || '新会话'
     return {
       id: ledger.wireId,
       ...(ledger.parentID ? { parentID: ledger.parentID } : {}),
       ...(ledger.fork ? { fork: ledger.fork } : {}),
-      projectID: loc.project.id,
+      projectID: effectiveProjectId,
       agent: ledger.agent,
       model: ledger.model,
       cost: 0,
@@ -748,7 +806,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       },
       title,
       location: {
-        directory: loc.directory,
+        directory: effectiveDir,
         ...(loc.workspaceID ? { workspaceID: loc.workspaceID } : {}),
       },
       ...(ledger.metadata ? { metadata: ledger.metadata } : {}),
@@ -760,13 +818,41 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
   const emitSse = (type: string, data: Record<string, unknown>, explicitEventId?: string): { id: string; created: number } => {
     const id = explicitEventId ?? mintEventId()
     const created = Date.now()
-    shared.sse.emit({
+    const loc = shared.location()
+    const eventObj: Record<string, unknown> = {
       id,
       created,
       type,
-      location: shared.location(),
+      location: loc,
       data,
-    })
+    }
+    const targetSessionId = typeof data.sessionID === 'string' ? data.sessionID : undefined
+    if (targetSessionId && type.startsWith('session.')) {
+      const targetLedger = ledgersByWireId.get(targetSessionId)
+      if (targetLedger) {
+        const seq = ++targetLedger.nextLogSeq
+        const durableEvent: Record<string, unknown> = {
+          ...eventObj,
+          durable: {
+            aggregateID: targetSessionId,
+            seq,
+            version: 1,
+          },
+        }
+        targetLedger.durableEvents.push(durableEvent)
+        if (targetLedger.durableEvents.length > 250) {
+          targetLedger.durableEvents.splice(0, targetLedger.durableEvents.length - 250)
+        }
+        for (const sub of [...targetLedger.logSubscribers]) {
+          try {
+            sub(durableEvent)
+          } catch {
+            targetLedger.logSubscribers.delete(sub)
+          }
+        }
+      }
+    }
+    shared.sse.emit(eventObj)
     return { id, created }
   }
 
@@ -790,7 +876,20 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       ledger.updatedAt = Date.now()
     }
     ledger.agent = currentBridgeAgentId()
-    ledger.model = currentBridgeModelRef()
+    const liveBridgeModel = currentBridgeModelRef()
+    if (
+      ledger.explicitVariant === null
+      && liveBridgeModel.providerID === ledger.model.providerID
+      && liveBridgeModel.id === ledger.model.id
+      && ledger.model.variant === undefined
+    ) {
+      ledger.model = {
+        providerID: liveBridgeModel.providerID,
+        id: liveBridgeModel.id,
+      }
+    } else {
+      ledger.model = liveBridgeModel
+    }
 
     if ((st.fleet?.todos?.length ?? 0) > 0) {
       ledger.lastTodos = normalizeTodosArray(st.fleet?.todos)
@@ -819,7 +918,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           title: childLedger.title,
           agent: childLedger.agent,
           model: childLedger.model,
-          version: '0.8.0',
+          version: '0.9.0',
         })
       }
     }
@@ -914,6 +1013,26 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
       if (item.kind === 'user') {
         let msgId = ledger.userItemToMsgId.get(item.id)
+        if (msgId && (item.images?.length ?? 0) > 0) {
+          const existingUserMsg = ledger.messageById.get(msgId)
+          if (existingUserMsg && !Array.isArray(existingUserMsg.files)) {
+            const hydratedFiles: Array<Record<string, unknown>> = []
+            for (const img of item.images ?? []) {
+              const part = await registerImageMedia(img)
+              if (part?.uri) {
+                hydratedFiles.push({
+                  uri: part.uri,
+                  mime: part.mime ?? 'image/png',
+                  name: part.name,
+                  source: { type: 'inline' },
+                })
+              }
+            }
+            if (hydratedFiles.length > 0) {
+              existingUserMsg.files = hydratedFiles
+            }
+          }
+        }
         if (!msgId) {
           const matchedAdmission = ledger.pendingAdmissions.find(
             adm => adm.matchedDshItemId === undefined && adm.text.trim() === item.text.trim(),
@@ -974,6 +1093,15 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       }
 
       if (item.kind === 'assistant') {
+        const existingTracker = ledger.stepsByKey.get(`turn:${item.turn}:step:${item.step}`)
+        if (
+          existingTracker?.endedEmitted
+          && !item.streaming
+          && item.text.length === existingTracker.emittedTextLen
+          && item.reasoning.length === existingTracker.emittedReasoningLen
+        ) {
+          continue
+        }
         const tracker = ensureStepTracker(item.turn, item.step, item)
 
         if (!tracker.firstTokenEmitted && (item.reasoning.length > 0 || item.text.length > 0)) {
@@ -1079,6 +1207,19 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
       if (item.kind === 'tool') {
         const card = item.card
+        const existingTool = ledger.stepsByKey.get(`turn:${card.turn}:step:${card.step}`)?.tools.get(card.callId)
+        const cardHasHydratedImage = (card.images?.some(im => !im.offloaded && Boolean(im.pngBytes?.byteLength || im.hostPath)) ?? false)
+          || ((deliverablesByCallId.get(card.callId)?.some(d => d.isImage)) ?? false)
+        const toolHasRegisteredFile = existingTool?.content.some(c => c.type === 'file') ?? false
+        if (
+          existingTool !== undefined
+          && (
+            (card.status === 'completed' && existingTool.terminalStatus === 'completed' && (!cardHasHydratedImage || toolHasRegisteredFile))
+            || (card.status === 'error' && existingTool.terminalStatus === 'error')
+          )
+        ) {
+          continue
+        }
         const tracker = ensureStepTracker(card.turn, card.step)
         if (!tracker.firstTokenEmitted) {
           tracker.firstTokenEmitted = true
@@ -1195,13 +1336,19 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
                 })
               }
             }
-          } else if (card.status === 'completed' && tool.terminalStatus !== 'completed') {
+          } else if (
+            card.status === 'completed'
+            && (
+              tool.terminalStatus !== 'completed'
+              || (cardHasHydratedImage && !tool.content.some(c => c.type === 'file'))
+            )
+          ) {
             const matchingDeliverables = deliverablesByCallId.get(card.callId) ?? []
-            const content = await buildToolSuccessContent(card, matchingDeliverables)
+            const content = await buildToolSuccessContent(tool.name, tool.normalizedInput, card, matchingDeliverables)
             tool.terminalStatus = 'completed'
             tool.content = content
             tool.metadata = meta
-            tool.completedAt = Date.now()
+            tool.completedAt = tool.completedAt ?? Date.now()
             if (emitEvents) {
               emitSse('session.tool.success', {
                 sessionID: wireSessionId,
@@ -1385,12 +1532,50 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     }
   }
 
-  const queueBridgeSync = (emitEvents = true): Promise<void> => {
+  const STREAM_SYNC_BATCH_MS = 16
+  let batchSyncTimer: ReturnType<typeof setTimeout> | null = null
+  let batchSyncPromise: Promise<void> | null = null
+  let resolveBatchSync: (() => void) | null = null
+  let pendingBatchEmitEvents = false
+
+  const flushBridgeSyncNow = (emitEvents: boolean): Promise<void> => {
+    if (batchSyncTimer !== null) {
+      clearTimeout(batchSyncTimer)
+      batchSyncTimer = null
+    }
+    const effectiveEmit = emitEvents || pendingBatchEmitEvents
+    pendingBatchEmitEvents = false
+    const waiter = resolveBatchSync
+    resolveBatchSync = null
+    batchSyncPromise = null
+
     const next = (syncingPromise ?? Promise.resolve())
-      .then(() => syncActiveSessionFromBridge(emitEvents))
+      .then(() => syncActiveSessionFromBridge(effectiveEmit))
       .catch(() => undefined)
+      .finally(() => {
+        waiter?.()
+      })
     syncingPromise = next
     return next
+  }
+
+  const queueBridgeSync = (emitEvents = true, force = false): Promise<void> => {
+    if (force || !emitEvents) {
+      return flushBridgeSyncNow(emitEvents)
+    }
+    pendingBatchEmitEvents = pendingBatchEmitEvents || emitEvents
+    if (batchSyncPromise !== null) {
+      return batchSyncPromise
+    }
+    batchSyncPromise = new Promise<void>((resolve) => {
+      resolveBatchSync = resolve
+    })
+    batchSyncTimer = setTimeout(() => {
+      batchSyncTimer = null
+      void flushBridgeSyncNow(pendingBatchEmitEvents)
+    }, STREAM_SYNC_BATCH_MS)
+    batchSyncTimer.unref?.()
+    return batchSyncPromise
   }
 
   /**
@@ -1506,7 +1691,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           )
         }
       } else if (type === 'compaction/summary' || type === 'compaction/checkpoint') {
-        const summary = typeof data.summary === 'string' ? data.summary : 'Conversation compacted'
+        const summary = typeof data.summary === 'string' ? data.summary : '会话上下文已压缩'
         const msgId = mintMessageId()
         upsertLedgerMessage(
           ledger,
@@ -1603,6 +1788,60 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     return matchingLedgers.slice(0, limit).map(toSessionInfoWire)
   }
 
+  const decodeFileUriToPath = (rawUri: string): string | undefined => {
+    const trimmed = rawUri.trim()
+    if (!trimmed) return undefined
+    if (trimmed.startsWith('file://')) {
+      try {
+        return decodeURIComponent(new URL(trimmed).pathname)
+      } catch {
+        return undefined
+      }
+    }
+    return trimmed
+  }
+
+  const formatMentionToken = (targetPath: string): string =>
+    /\s/u.test(targetPath) ? `@"${targetPath.replace(/"/gu, '')}"` : `@${targetPath}`
+
+  const mimeToAttachmentExt = (mimeStr: string): string => {
+    const lower = mimeStr.trim().toLowerCase()
+    if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpg'
+    if (lower === 'image/png') return 'png'
+    if (lower === 'image/webp') return 'webp'
+    if (lower === 'image/gif') return 'gif'
+    return lower.split('/')[1]?.replace(/[^a-zA-Z0-9]/gu, '') || 'bin'
+  }
+
+  const sanitizeAttachmentFileName = (rawName: string | undefined, mimeStr: string): string => {
+    const ext = mimeToAttachmentExt(mimeStr)
+    const base = (rawName || `attachment.${ext}`).replace(/[^a-zA-Z0-9._-]/gu, '_')
+    if (mimeStr.startsWith('image/') && !/\.(?:png|jpe?g|webp|gif)$/iu.test(base)) {
+      return `${base}.${ext}`
+    }
+    return base
+  }
+
+  const stageInlineAttachmentBytes = async (
+    bytes: Uint8Array,
+    mimeStr: string,
+    rawName: string | undefined,
+    activeCwd: string,
+  ): Promise<string | undefined> => {
+    const baseTmp = process.env.TMPDIR || process.env.TMP || os.tmpdir() || path.join(activeCwd, '.dsh-tmp')
+    const attachDir = path.resolve(baseTmp, 'dsh-inline-attachments')
+    const safeFileName = sanitizeAttachmentFileName(rawName, mimeStr)
+    const tempHashPrefix = createHash('sha256').update(bytes).digest('hex').slice(0, 12)
+    const stagedPath = path.join(attachDir, `${tempHashPrefix}-${safeFileName}`)
+    try {
+      await mkdir(attachDir, { recursive: true })
+      await writeFile(stagedPath, bytes)
+      return stagedPath
+    } catch {
+      return undefined
+    }
+  }
+
   const admitBase64PromptFiles = async (
     rawFiles: unknown,
   ): Promise<{
@@ -1614,62 +1853,171 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     }
     const wireFiles: Array<Record<string, unknown>> = []
     const mentionTokens: string[] = []
+    const imageMentionTokens: string[] = []
+    const activeCwd = shared.location().directory || shared.bridge.state.cwd || shared.cwd
 
     for (const f of rawFiles) {
       if (!isPlainRecord(f)) continue
-      const mime = typeof f.mime === 'string' ? f.mime : 'application/octet-stream'
-      const name = typeof f.name === 'string' ? f.name : undefined
+      const rawMime = typeof f.mime === 'string' ? f.mime.trim() : ''
+      const name = typeof f.name === 'string' && f.name.trim().length > 0
+        ? f.name.trim()
+        : (typeof f.filename === 'string' && f.filename.trim().length > 0 ? f.filename.trim() : undefined)
+      const description = typeof f.description === 'string' ? f.description : undefined
+      const mention = isPlainRecord(f.mention) ? f.mention : undefined
       const source = isPlainRecord(f.source) ? f.source : { type: 'inline' }
 
-      if (typeof f.uri === 'string' && f.uri.startsWith('media:')) {
-        wireFiles.push({
-          uri: f.uri,
-          mime,
-          ...(name ? { name } : {}),
-          source,
-        })
-        continue
+      let cleanSourcePath: string | undefined
+      if (source.type === 'uri' && typeof source.uri === 'string') {
+        cleanSourcePath = decodeFileUriToPath(source.uri)
+      } else if (typeof f.uri === 'string' && f.uri.startsWith('file:')) {
+        cleanSourcePath = decodeFileUriToPath(f.uri)
+      } else if (typeof f.path === 'string' && f.path.trim().length > 0) {
+        cleanSourcePath = f.path.trim()
+      } else if (name && !path.isAbsolute(name)) {
+        const candidateInCwd = path.resolve(activeCwd, name)
+        try {
+          if (existsSync(candidateInCwd) && statSync(candidateInCwd).isFile()) {
+            cleanSourcePath = candidateInCwd
+          }
+        } catch {
+          // Ignore unreadable candidate path
+        }
       }
 
-      if (typeof f.data === 'string' && f.data.length > 0) {
-        const bytes = new Uint8Array(Buffer.from(f.data, 'base64'))
-        const hash = shared.media.registerBuffer(bytes, mime, name)
-        wireFiles.push({
-          data: f.data,
-          uri: `media:${hash}`,
-          mime,
-          ...(name ? { name } : {}),
-          source,
-        })
-        if (source.type === 'uri' && typeof source.uri === 'string') {
-          const cleanPath = source.uri.startsWith('file://')
-            ? decodeURIComponent(new URL(source.uri).pathname)
-            : source.uri
-          const rel = path.isAbsolute(cleanPath)
-            ? path.relative(shared.cwd, cleanPath).split(path.sep).join('/')
-            : cleanPath
-          const displayTarget = rel && !rel.startsWith('..') ? rel : cleanPath
-          if (mime.startsWith('image/')) {
-            await shared.bridge.admitImageMentions?.(`@${cleanPath}`).catch(() => [])
-          }
-          mentionTokens.push(`@${displayTarget}`)
+      if (typeof f.uri === 'string' && f.uri.startsWith('media:')) {
+        const existing = shared.media.get(f.uri)
+        if (!existing && typeof f.data === 'string' && f.data.length > 0) {
+          // Fall through to inline `f.data` decoding below when `media:` entry is not yet cached.
+        } else if (!existing) {
+          continue
         } else {
-          const baseTmp = process.env.TMPDIR || process.env.TMP || path.join(shared.cwd, '.dsh-tmp')
-          const attachDir = path.resolve(baseTmp, 'dsh-inline-attachments')
-          const safeFileName = (name || `attachment.${mime.split('/')[1] || 'bin'}`).replace(/[^a-zA-Z0-9._-]/gu, '_')
-          const stagedPath = path.join(attachDir, `${hash.slice(0, 12)}-${safeFileName}`)
-          try {
-            await mkdir(attachDir, { recursive: true })
-            await writeFile(stagedPath, bytes)
-            if (mime.startsWith('image/')) {
-              await shared.bridge.admitImageMentions?.(`@${stagedPath}`).catch(() => [])
+          const effectiveName = name ?? existing.name
+          const resolvedMime = (rawMime && rawMime !== 'application/octet-stream' ? rawMime : '')
+            || (existing.mime && existing.mime !== 'application/octet-stream' ? existing.mime : '')
+            || (effectiveName ? inferMimeFromPath(effectiveName, '') : '')
+            || (cleanSourcePath ? inferMimeFromPath(cleanSourcePath, '') : '')
+            || existing.mime
+            || 'application/octet-stream'
+          const b64 = Buffer.from(existing.bytes).toString('base64')
+          let effectivePath = cleanSourcePath ?? existing.path
+          if ((!effectivePath || !existsSync(effectivePath)) && existing.bytes.byteLength > 0) {
+            const stagedPath = await stageInlineAttachmentBytes(
+              existing.bytes,
+              resolvedMime,
+              effectiveName,
+              activeCwd,
+            )
+            if (stagedPath) {
+              effectivePath = stagedPath
             }
-            mentionTokens.push(`@${stagedPath}`)
-          } catch {
-            if (name) mentionTokens.push(`@${name}`)
+          }
+          const canonicalHash = existing.bytes.byteLength > 0
+            ? shared.media.registerBuffer(existing.bytes, resolvedMime, effectivePath, effectiveName)
+            : f.uri.slice('media:'.length)
+          wireFiles.push({
+            ...(b64 ? { data: b64 } : {}),
+            uri: `media:${canonicalHash}`,
+            mime: resolvedMime,
+            ...(effectiveName ? { name: effectiveName } : {}),
+            ...(description !== undefined ? { description } : {}),
+            ...(mention !== undefined ? { mention } : {}),
+            source: effectivePath ? { type: 'uri', uri: pathToFileURL(path.resolve(effectivePath)).href } : source,
+          })
+          if (effectivePath) {
+            const rel = path.isAbsolute(effectivePath)
+              ? path.relative(activeCwd, effectivePath).split(path.sep).join('/')
+              : effectivePath
+            const displayTarget = rel && !rel.startsWith('..') ? rel : effectivePath
+            const tok = formatMentionToken(displayTarget)
+            mentionTokens.push(tok)
+            if (resolvedMime.startsWith('image/')) imageMentionTokens.push(tok)
+          }
+          continue
+        }
+      }
+
+      let bytes: Uint8Array | undefined
+      let base64Data: string | undefined
+      let dataUriMime: string | undefined
+
+      if (typeof f.uri === 'string' && f.uri.startsWith('data:')) {
+        const commaIdx = f.uri.indexOf(',')
+        if (commaIdx >= 0) {
+          const header = f.uri.slice(5, commaIdx)
+          const headerParts = header.split(';')
+          dataUriMime = headerParts[0]?.trim() || undefined
+          const isBase64 = headerParts.slice(1).some(p => p.trim().toLowerCase() === 'base64')
+          const rawPayload = f.uri.slice(commaIdx + 1)
+          if (rawPayload.length > 0) {
+            bytes = isBase64
+              ? new Uint8Array(Buffer.from(rawPayload, 'base64'))
+              : new Uint8Array(Buffer.from(decodeURIComponent(rawPayload), 'utf8'))
+            base64Data = isBase64 ? rawPayload : Buffer.from(bytes).toString('base64')
           }
         }
       }
+
+      if (bytes === undefined && typeof f.data === 'string' && f.data.length > 0) {
+        base64Data = f.data
+        bytes = new Uint8Array(Buffer.from(f.data, 'base64'))
+      }
+
+      if (bytes === undefined && cleanSourcePath) {
+        const buf = await readFile(cleanSourcePath).catch(() => undefined)
+        if (buf) {
+          bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+          base64Data = Buffer.from(bytes).toString('base64')
+        }
+      }
+
+      if (bytes && bytes.byteLength > 0) {
+        const mime = (rawMime && rawMime !== 'application/octet-stream' ? rawMime : '')
+          || (dataUriMime && dataUriMime !== 'application/octet-stream' ? dataUriMime : '')
+          || (name ? inferMimeFromPath(name, '') : '')
+          || (cleanSourcePath ? inferMimeFromPath(cleanSourcePath, '') : '')
+          || rawMime
+          || 'application/octet-stream'
+        const b64 = base64Data ?? Buffer.from(bytes).toString('base64')
+
+        let hostFilePath = cleanSourcePath
+        if (!hostFilePath || !existsSync(hostFilePath)) {
+          const stagedPath = await stageInlineAttachmentBytes(bytes, mime, name, activeCwd)
+          if (stagedPath) {
+            hostFilePath = stagedPath
+          }
+        }
+
+        const hash = shared.media.registerBuffer(bytes, mime, hostFilePath, name)
+        wireFiles.push({
+          data: b64,
+          uri: `media:${hash}`,
+          mime,
+          ...(name ? { name } : {}),
+          ...(description !== undefined ? { description } : {}),
+          ...(mention !== undefined ? { mention } : {}),
+          source: hostFilePath
+            ? { type: 'uri', uri: pathToFileURL(path.resolve(hostFilePath)).href }
+            : source,
+        })
+
+        if (hostFilePath) {
+          const rel = path.isAbsolute(hostFilePath)
+            ? path.relative(activeCwd, hostFilePath).split(path.sep).join('/')
+            : hostFilePath
+          const displayTarget = rel && !rel.startsWith('..') ? rel : hostFilePath
+          const tok = formatMentionToken(displayTarget)
+          mentionTokens.push(tok)
+          if (mime.startsWith('image/')) {
+            imageMentionTokens.push(tok)
+          }
+        } else if (name) {
+          mentionTokens.push(formatMentionToken(name))
+        }
+      }
+    }
+
+    if (imageMentionTokens.length > 0) {
+      await shared.bridge.admitImageMentions?.(imageMentionTokens.join(' ')).catch(() => [])
     }
 
     return { wireFiles, mentionTokens }
@@ -1718,8 +2066,8 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       media: { count: 0, bytes: 0 },
       prompt: {
         source: meter?.pressureSource === 'measured' ? 'live' : 'estimated',
-        system: sysTok > 0 ? [{ label: 'System prompt', source: 'dsh', chars: sysTok * 4, tokens: sysTok }] : [],
-        tools: toolsTok > 0 ? [{ label: 'Registered tools', source: 'dsh', chars: toolsTok * 4, tokens: toolsTok }] : [],
+        system: sysTok > 0 ? [{ label: '系统提示词', source: 'dsh', chars: sysTok * 4, tokens: sysTok }] : [],
+        tools: toolsTok > 0 ? [{ label: '已注册工具', source: 'dsh', chars: toolsTok * 4, tokens: toolsTok }] : [],
       },
       buckets: [
         ...(sysTok > 0 ? [{ id: 'baseline', tokens: sysTok, count: 1, items: [] }] : []),
@@ -1735,6 +2083,352 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     const { pathname } = url
 
     // 1. Experimental session endpoints (`/api/experimental/session/...`)
+    if (method === 'GET' && pathname === '/api/experimental/session/stats') {
+      await queueBridgeSync(false)
+      const summaries = shared.bridge.state.recentSessions.length > 0
+        ? shared.bridge.state.recentSessions
+        : await shared.bridge.refreshSessions().catch(() => [])
+      for (const s of summaries) {
+        const wireId = resolveWireSessionId(s.sessionId)
+        const parentWireId = s.parentSessionId ? resolveWireSessionId(s.parentSessionId) : undefined
+        ensureLedger(wireId, s.sessionId, {
+          title: s.title,
+          parentID: parentWireId,
+          createdAt: s.createdAt,
+          updatedAt: s.updatedAt ?? s.createdAt,
+          ...(s.archived ? { archivedAt: s.updatedAt ?? s.createdAt } : {}),
+        })
+      }
+      if (shared.bridge.state.sessionId) {
+        const activeWire = resolveWireSessionId(shared.bridge.state.sessionId)
+        ensureLedger(activeWire, shared.bridge.state.sessionId, {
+          title: shared.bridge.state.sessionTitle,
+        })
+      }
+
+      const rawTo = Number(url.searchParams.get('to'))
+      const to = Number.isFinite(rawTo) && rawTo > 0 ? Math.trunc(rawTo) : Date.now()
+      const rawFrom = Number(url.searchParams.get('from'))
+      const from = Number.isFinite(rawFrom) && rawFrom > 0 ? Math.trunc(rawFrom) : Math.max(0, to - 30 * 86_400_000)
+      const projectFilter = url.searchParams.get('project')?.trim() || undefined
+      const requestedTz = url.searchParams.get('timezone')?.trim() || 'UTC'
+      const toolsModeRaw = url.searchParams.get('tools')?.trim()
+      const toolsMode: 'none' | 'summary' | 'detail' =
+        toolsModeRaw === 'none' || toolsModeRaw === 'detail' || toolsModeRaw === 'summary'
+          ? toolsModeRaw
+          : 'summary'
+
+      let dateFormatter: Intl.DateTimeFormat
+      try {
+        dateFormatter = new Intl.DateTimeFormat('en-CA', {
+          timeZone: requestedTz,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        })
+      } catch {
+        dateFormatter = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'UTC',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        })
+      }
+      const formatDayKey = (epochMs: number): string => {
+        const safeMs = Number.isFinite(epochMs) && epochMs > 0 ? epochMs : to
+        return dateFormatter.format(new Date(safeMs))
+      }
+
+      const loc = shared.location()
+      let rootSessions = 0
+      const subagentIds = new Set<string>()
+      for (const sub of shared.bridge.state.fleet?.subagents ?? []) {
+        if (sub.sessionId) subagentIds.add(resolveWireSessionId(sub.sessionId))
+      }
+
+      let prompts = 0
+      let steps = 0
+      let totalInput = 0
+      let totalOutput = 0
+      let totalReasoning = 0
+      let totalCacheRead = 0
+      let totalCacheWrite = 0
+      let totalCost = 0
+
+      let toolCalls = 0
+      let toolSucceeded = 0
+      let toolFailed = 0
+      let toolUnfinished = 0
+      const toolMap = new Map<string, {
+        calls: number
+        succeeded: number
+        failed: number
+        unfinished: number
+        durations: number[]
+      }>()
+      const activityStepsByDate = new Map<string, number>()
+      const activeDateSet = new Set<string>()
+      const modelUsageMap = new Map<string, {
+        model: ModelRefWire
+        steps: number
+        input: number
+        output: number
+        reasoning: number
+        cacheRead: number
+        cacheWrite: number
+        cost: number
+      }>()
+
+      const allLedgers = [...ledgersByWireId.values()].filter(l => !l.deleted)
+      for (const ledger of allLedgers) {
+        const ledgerProj = ledger.projectID || (ledger.directory ? buildLedgerProjectId(ledger.directory) : loc.project.id)
+        if (projectFilter && ledgerProj !== projectFilter) continue
+        if (ledger.updatedAt < from && ledger.createdAt < from) continue
+        if (ledger.createdAt > to) continue
+
+        if (ledger.dshId !== shared.bridge.state.sessionId && ledger.messages.length === 0) {
+          await hydrateInactiveDshSessionMessages(ledger)
+        }
+
+        if (ledger.parentID) {
+          subagentIds.add(ledger.wireId)
+        } else {
+          rootSessions += 1
+        }
+
+        let ledgerStepTokensSum = 0
+        let ledgerAssistantSteps = 0
+
+        for (const msg of ledger.messages) {
+          const msgTimeObj = isPlainRecord(msg.time) ? msg.time : {}
+          const created = typeof msgTimeObj.created === 'number' && Number.isFinite(msgTimeObj.created)
+            ? msgTimeObj.created
+            : ledger.updatedAt
+          if (created < from || created > to) continue
+
+          if (msg.type === 'user') {
+            prompts += 1
+            activeDateSet.add(formatDayKey(created))
+          } else if (msg.type === 'assistant') {
+            steps += 1
+            ledgerAssistantSteps += 1
+            const dayKey = formatDayKey(created)
+            activeDateSet.add(dayKey)
+            activityStepsByDate.set(dayKey, (activityStepsByDate.get(dayKey) ?? 0) + 1)
+
+            const tok = isPlainRecord(msg.tokens) ? msg.tokens : undefined
+            const tokCache = tok && isPlainRecord(tok.cache) ? tok.cache : undefined
+            const inTok = Math.max(0, Math.trunc(Number(tok?.input ?? 0) || 0))
+            const outTok = Math.max(0, Math.trunc(Number(tok?.output ?? 0) || 0))
+            const reasTok = Math.max(0, Math.trunc(Number(tok?.reasoning ?? 0) || 0))
+            const cRead = Math.max(0, Math.trunc(Number(tokCache?.read ?? 0) || 0))
+            const cWrite = Math.max(0, Math.trunc(Number(tokCache?.write ?? 0) || 0))
+            const msgCost = typeof msg.cost === 'number' && Number.isFinite(msg.cost) ? msg.cost : 0
+
+            totalInput += inTok
+            totalOutput += outTok
+            totalReasoning += reasTok
+            totalCacheRead += cRead
+            totalCacheWrite += cWrite
+            totalCost += msgCost
+            ledgerStepTokensSum += inTok + outTok + reasTok + cRead + cWrite
+
+            const msgModelRaw = isPlainRecord(msg.model) ? msg.model : undefined
+            const msgModel: ModelRefWire = msgModelRaw
+              && typeof msgModelRaw.providerID === 'string'
+              && typeof msgModelRaw.id === 'string'
+              ? {
+                providerID: msgModelRaw.providerID,
+                id: msgModelRaw.id,
+                ...(typeof msgModelRaw.variant === 'string' ? { variant: msgModelRaw.variant } : {}),
+              }
+              : ledger.model
+            const modelKey = `${msgModel.providerID}/${msgModel.id}`
+            const existingModelUsage = modelUsageMap.get(modelKey) ?? {
+              model: { providerID: msgModel.providerID, id: msgModel.id },
+              steps: 0,
+              input: 0,
+              output: 0,
+              reasoning: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              cost: 0,
+            }
+            existingModelUsage.steps += 1
+            existingModelUsage.input += inTok
+            existingModelUsage.output += outTok
+            existingModelUsage.reasoning += reasTok
+            existingModelUsage.cacheRead += cRead
+            existingModelUsage.cacheWrite += cWrite
+            existingModelUsage.cost += msgCost
+            modelUsageMap.set(modelKey, existingModelUsage)
+
+            if (Array.isArray(msg.content)) {
+              for (const part of msg.content) {
+                if (!isPlainRecord(part) || part.type !== 'tool') continue
+                const toolName = typeof part.name === 'string' && part.name.length > 0 ? part.name : 'tool'
+                const state = isPlainRecord(part.state) ? part.state : {}
+                const status = typeof state.status === 'string' ? state.status : ''
+                toolCalls += 1
+                const entry = toolMap.get(toolName) ?? {
+                  calls: 0,
+                  succeeded: 0,
+                  failed: 0,
+                  unfinished: 0,
+                  durations: [],
+                }
+                entry.calls += 1
+                if (status === 'completed') {
+                  toolSucceeded += 1
+                  entry.succeeded += 1
+                } else if (status === 'error') {
+                  toolFailed += 1
+                  entry.failed += 1
+                } else {
+                  toolUnfinished += 1
+                  entry.unfinished += 1
+                }
+                const pTime = isPlainRecord(part.time) ? part.time : {}
+                const startedMs = typeof pTime.ran === 'number'
+                  ? pTime.ran
+                  : (typeof pTime.created === 'number' ? pTime.created : undefined)
+                const completedMs = typeof pTime.completed === 'number' ? pTime.completed : undefined
+                if (startedMs !== undefined && completedMs !== undefined && completedMs >= startedMs) {
+                  entry.durations.push(completedMs - startedMs)
+                }
+                toolMap.set(toolName, entry)
+              }
+            }
+          }
+        }
+
+        const ledgerTokSum =
+          ledger.tokens.input
+          + ledger.tokens.output
+          + ledger.tokens.reasoning
+          + ledger.tokens.cache.read
+          + ledger.tokens.cache.write
+        if (ledgerStepTokensSum === 0 && ledgerTokSum > 0) {
+          totalInput += ledger.tokens.input
+          totalOutput += ledger.tokens.output
+          totalReasoning += ledger.tokens.reasoning
+          totalCacheRead += ledger.tokens.cache.read
+          totalCacheWrite += ledger.tokens.cache.write
+          const modelKey = `${ledger.model.providerID}/${ledger.model.id}`
+          const existingModelUsage = modelUsageMap.get(modelKey) ?? {
+            model: { providerID: ledger.model.providerID, id: ledger.model.id },
+            steps: Math.max(1, ledgerAssistantSteps),
+            input: 0,
+            output: 0,
+            reasoning: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            cost: 0,
+          }
+          existingModelUsage.input += ledger.tokens.input
+          existingModelUsage.output += ledger.tokens.output
+          existingModelUsage.reasoning += ledger.tokens.reasoning
+          existingModelUsage.cacheRead += ledger.tokens.cache.read
+          existingModelUsage.cacheWrite += ledger.tokens.cache.write
+          modelUsageMap.set(modelKey, existingModelUsage)
+        }
+      }
+
+      const sortedDates = [...activeDateSet].sort()
+      let longestStreak = 0
+      let currentRun = 0
+      let prevDayEpoch: number | null = null
+      for (const dateStr of sortedDates) {
+        const parsedMs = Date.parse(`${dateStr}T00:00:00Z`)
+        if (!Number.isFinite(parsedMs)) continue
+        const dayIndex = Math.round(parsedMs / 86_400_000)
+        if (prevDayEpoch !== null && dayIndex === prevDayEpoch + 1) {
+          currentRun += 1
+        } else {
+          currentRun = 1
+        }
+        if (currentRun > longestStreak) longestStreak = currentRun
+        prevDayEpoch = dayIndex
+      }
+
+      const activity = [...activityStepsByDate.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([date, daySteps]) => ({ date, steps: daySteps }))
+
+      const toolTotals = {
+        calls: toolCalls,
+        succeeded: toolSucceeded,
+        failed: toolFailed,
+        unfinished: toolUnfinished,
+      }
+      const toolsPayload = toolsMode === 'none'
+        ? { mode: 'none' as const }
+        : toolsMode === 'summary'
+          ? { mode: 'summary' as const, totals: toolTotals }
+          : {
+            mode: 'detail' as const,
+            totals: toolTotals,
+            usage: [...toolMap.entries()]
+              .sort((a, b) => b[1].calls - a[1].calls || a[0].localeCompare(b[0]))
+              .map(([name, item]) => {
+                const sortedDur = [...item.durations].sort((x, y) => x - y)
+                const p50 = sortedDur.length > 0
+                  ? sortedDur[Math.floor((sortedDur.length - 1) * 0.5)]
+                  : undefined
+                return {
+                  name,
+                  calls: item.calls,
+                  succeeded: item.succeeded,
+                  failed: item.failed,
+                  unfinished: item.unfinished,
+                  ...(p50 !== undefined ? { durationP50: Math.round(p50) } : {}),
+                }
+              }),
+          }
+
+      const modelsPayload = [...modelUsageMap.values()]
+        .sort((a, b) => b.steps - a.steps)
+        .map(entry => ({
+          model: entry.model,
+          steps: entry.steps,
+          tokens: {
+            input: entry.input,
+            output: entry.output,
+            reasoning: entry.reasoning,
+            cache: {
+              read: entry.cacheRead,
+              write: entry.cacheWrite,
+            },
+          },
+          cost: entry.cost,
+        }))
+
+      return jsonResponse({
+        data: {
+          range: { from, to },
+          sessions: rootSessions,
+          subagents: subagentIds.size,
+          prompts,
+          steps,
+          tokens: {
+            input: totalInput,
+            output: totalOutput,
+            reasoning: totalReasoning,
+            cache: {
+              read: totalCacheRead,
+              write: totalCacheWrite,
+            },
+          },
+          cost: totalCost,
+          tools: toolsPayload,
+          activeDays: activeDateSet.size,
+          streak: longestStreak,
+          activity,
+          models: modelsPayload,
+        },
+      })
+    }
+
     if (method === 'POST' && pathname === '/api/experimental/session/import') {
       const body = await readJsonBody(request)
       const info = isPlainRecord(body.info) ? body.info : {}
@@ -1742,7 +2436,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         ? info.id
         : resolveWireSessionId(`imported-${Date.now()}`)
       const ledger = ensureLedger(rawId, resolveDshSessionId(rawId), {
-        title: typeof info.title === 'string' ? info.title : 'Imported session',
+        title: typeof info.title === 'string' ? info.title : '已导入会话',
       })
       if (Array.isArray(body.messages)) {
         for (const msg of body.messages) {
@@ -1761,13 +2455,40 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       const wireId = decodeURIComponent(expExportMatch[1] ?? '')
       await queueBridgeSync(false)
       const ledger = ensureLedger(wireId)
+      if (ledger.deleted) {
+        return jsonResponse(
+          { _tag: 'SessionNotFoundError', sessionID: wireId, message: `未找到会话：${wireId}` },
+          { status: 404 },
+        )
+      }
       if (ledger.dshId !== shared.bridge.state.sessionId) {
         await hydrateInactiveDshSessionMessages(ledger)
       }
+      const sanitize = url.searchParams.get('sanitize') !== 'false'
+      const scrubExportValue = (val: unknown): unknown => {
+        if (typeof val === 'string') {
+          if (!sanitize) return val
+          return val
+            .replace(/sk-[A-Za-z0-9_-]{16,}/gu, '[REDACTED_API_KEY]')
+            .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gu, 'Bearer [REDACTED_TOKEN]')
+        }
+        if (Array.isArray(val)) {
+          return val.map(item => scrubExportValue(item))
+        }
+        if (isPlainRecord(val)) {
+          const out: Record<string, unknown> = {}
+          for (const [k, v] of Object.entries(val)) {
+            out[k] = scrubExportValue(v)
+          }
+          return out
+        }
+        return val
+      }
+      const exportedMessages = ledger.messages.map(m => scrubExportValue(m) as Record<string, unknown>)
       return jsonResponse({
         data: {
           info: toSessionInfoWire(ledger),
-          messages: [...ledger.messages],
+          messages: exportedMessages,
         },
       })
     }
@@ -1779,6 +2500,9 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       const wireId = decodeURIComponent(expCtxUsageMatch[1] ?? '')
       await queueBridgeSync(false)
       const ledger = ensureLedger(wireId)
+      if (ledger.dshId !== shared.bridge.state.sessionId) {
+        await hydrateInactiveDshSessionMessages(ledger)
+      }
       return jsonResponse({ data: buildContextUsagePayload(ledger) })
     }
 
@@ -1789,15 +2513,142 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       const wireId = decodeURIComponent(expCtxRawMatch[1] ?? '')
       await queueBridgeSync(false)
       const ledger = ensureLedger(wireId)
-      const measuredPrompt = shared.bridge.state.contextMeter?.totalTokens ?? ledger.tokens.input
+      if (ledger.dshId !== shared.bridge.state.sessionId) {
+        await hydrateInactiveDshSessionMessages(ledger)
+      }
+      const includeText = url.searchParams.get('includePrompt') !== 'false'
+      let offsetTokens = 0
+      const parts = ledger.messages.flatMap((msg, idx) => {
+        if (msg.type !== 'user' && msg.type !== 'assistant') return []
+        const text = msg.type === 'user'
+          ? (typeof msg.text === 'string' ? msg.text : '')
+          : (Array.isArray(msg.content)
+            ? msg.content
+              .filter((p): p is Record<string, unknown> => isPlainRecord(p) && typeof p.text === 'string')
+              .map(p => String(p.text))
+              .join('\n')
+            : '')
+        const chars = text.length
+        const estTok = Math.max(1, Math.ceil(chars / 4))
+        const part: Record<string, unknown> = {
+          index: idx,
+          slot: 'messages',
+          wire: String(msg.type),
+          role: msg.type === 'user' ? 'user' : 'assistant',
+          category: 'chat',
+          title: msg.type === 'user' ? '用户消息' : '助手回复',
+          chars,
+          tokens: estTok,
+          offsetTokens,
+          ...(typeof msg.id === 'string' ? { ref: { kind: 'message', messageID: msg.id } } : {}),
+          ...(includeText ? { text } : {}),
+        }
+        offsetTokens += estTok
+        return [part]
+      })
+      const measuredPrompt = shared.bridge.state.contextMeter?.totalTokens ?? Math.max(ledger.tokens.input, offsetTokens)
       return jsonResponse({
         data: {
           sessionID: ledger.wireId,
           throughSeq: ledger.messages.length,
-          source: 'estimated',
+          source: shared.bridge.state.contextMeter?.pressureSource === 'measured' ? 'live' : 'estimated',
           model: ledger.model,
           measuredPrompt: Math.max(0, Math.trunc(measuredPrompt)),
-          parts: [],
+          parts,
+        },
+      })
+    }
+
+    const expLogMatch = method === 'GET'
+      ? /^\/api\/experimental\/session\/([^/]+)\/log$/u.exec(pathname)
+      : null
+    if (expLogMatch) {
+      const wireId = decodeURIComponent(expLogMatch[1] ?? '')
+      await queueBridgeSync(false)
+      const ledger = ensureLedger(wireId)
+      if (ledger.deleted) {
+        return jsonResponse(
+          { _tag: 'SessionNotFoundError', sessionID: wireId, message: `未找到会话：${wireId}` },
+          { status: 404 },
+        )
+      }
+      const afterRaw = Number(url.searchParams.get('after'))
+      const afterSeq = Number.isFinite(afterRaw) && afterRaw >= 0 ? Math.trunc(afterRaw) : 0
+      const follow = url.searchParams.get('follow') === 'true'
+      const encoder = new TextEncoder()
+      const encodeSse = (payload: Record<string, unknown>): Uint8Array =>
+        encoder.encode(`data: ${JSON.stringify(payload)}\n\n`)
+
+      let unsubscribeLog: (() => void) | undefined
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const ev of ledger.durableEvents) {
+            const durable = isPlainRecord(ev.durable) ? ev.durable : {}
+            const seq = typeof durable.seq === 'number' ? durable.seq : 0
+            if (seq > afterSeq) {
+              controller.enqueue(encodeSse(ev))
+            }
+          }
+          controller.enqueue(
+            encodeSse({
+              type: 'log.synced',
+              aggregateID: ledger.wireId,
+              seq: ledger.nextLogSeq,
+            }),
+          )
+          if (!follow || request.signal?.aborted) {
+            try {
+              controller.close()
+            } catch {
+              // Already closed
+            }
+            return
+          }
+          let closed = false
+          const keepalive = setInterval(() => {
+            if (closed) return
+            try {
+              controller.enqueue(encoder.encode(':keepalive\n\n'))
+            } catch {
+              cleanup()
+            }
+          }, 15_000)
+          ;(keepalive as { unref?: () => void }).unref?.()
+
+          const onEvent = (ev: Record<string, unknown>): void => {
+            if (closed) return
+            try {
+              controller.enqueue(encodeSse(ev))
+            } catch {
+              cleanup()
+            }
+          }
+          const cleanup = (): void => {
+            if (closed) return
+            closed = true
+            clearInterval(keepalive)
+            ledger.logSubscribers.delete(onEvent)
+            try {
+              controller.close()
+            } catch {
+              // Already closed
+            }
+          }
+          unsubscribeLog = cleanup
+          ledger.logSubscribers.add(onEvent)
+          request.signal?.addEventListener('abort', cleanup, { once: true })
+        },
+        cancel() {
+          unsubscribeLog?.()
+        },
+      })
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
         },
       })
     }
@@ -1813,7 +2664,22 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       }
       if (method === 'PUT' && entryKey) {
         const body = await readJsonBody(request)
-        if (typeof body.value === 'string') ledger.instructionEntries.set(entryKey, body.value)
+        if ('value' in body && body.value !== undefined) {
+          const serializedBytes = Buffer.byteLength(JSON.stringify(body.value), 'utf8')
+          const maxBytes = 65_536
+          if (serializedBytes > maxBytes) {
+            return jsonResponse(
+              {
+                _tag: 'InstructionEntryValueTooLargeError',
+                actualBytes: serializedBytes,
+                maxBytes,
+                message: `会话附加指令条目超过大小上限（${serializedBytes} > ${maxBytes} 字节）`,
+              },
+              { status: 413 },
+            )
+          }
+          ledger.instructionEntries.set(entryKey, body.value)
+        }
         return empty204()
       }
       if (method === 'DELETE' && entryKey) {
@@ -1838,8 +2704,36 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             void queueBridgeSync(true)
           })
         }
+        return empty204()
       }
-      void wireId
+
+      // `action === 'wait'`: poll until target session settles (up to 5,000 ms, 25 ms interval)
+      const ledger = ensureLedger(wireId)
+      const targetDsh = ledger.dshId || resolveDshSessionId(wireId)
+      const deadline = Date.now() + 5_000
+      const isTargetRunning = (): boolean => {
+        const sub = (shared.bridge.state.fleet?.subagents ?? []).find(s => s.sessionId === targetDsh)
+        if (sub) {
+          return sub.status === 'running' || ledger.isExecuting
+        }
+        if (targetDsh === shared.bridge.state.sessionId || !targetDsh) {
+          const streamingInTranscript = shared.bridge.state.transcript.some(
+            it => it?.kind === 'assistant' && it.streaming,
+          )
+          return shared.bridge.state.agentStatus === 'running' || streamingInTranscript || ledger.isExecuting
+        }
+        return ledger.isExecuting
+      }
+
+      while (Date.now() < deadline && !request.signal?.aborted) {
+        await queueBridgeSync(true, false)
+        if (!isTargetRunning()) break
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 25)
+          ;(timer as { unref?: () => void }).unref?.()
+        })
+      }
+      await queueBridgeSync(true, true)
       return empty204()
     }
 
@@ -1899,17 +2793,28 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           await shared.bridge.renameSession?.(targetDshId, body.title.trim()).catch(() => undefined)
         }
 
+        const explicitCreationLocation = isPlainRecord(body.location) && typeof body.location.directory === 'string'
+          ? path.resolve(shared.location().directory, body.location.directory.trim())
+          : undefined
+        const explicitCreationVariant = isPlainRecord(body.model) && typeof body.model.variant === 'string' && body.model.variant.trim().length > 0
+          ? body.model.variant.trim()
+          : null
         const ledger = ensureLedger(wireId, targetDshId, {
           title: typeof body.title === 'string' ? body.title : shared.bridge.state.sessionTitle,
           parentID: typeof body.parentID === 'string' ? body.parentID : undefined,
+          ...(explicitCreationLocation ? {
+            directory: explicitCreationLocation,
+            projectID: buildLedgerProjectId(explicitCreationLocation),
+          } : {}),
           agent: typeof body.agent === 'string' ? body.agent : currentBridgeAgentId(),
           model: isPlainRecord(body.model) && typeof body.model.providerID === 'string' && typeof body.model.id === 'string'
             ? {
               providerID: body.model.providerID,
               id: body.model.id,
-              ...(typeof body.model.variant === 'string' ? { variant: body.model.variant } : {}),
+              ...(explicitCreationVariant ? { variant: explicitCreationVariant } : {}),
             }
             : currentBridgeModelRef(),
+          explicitVariant: isPlainRecord(body.model) ? explicitCreationVariant : undefined,
         })
         if (isPlainRecord(body.metadata)) ledger.metadata = body.metadata
         if (Array.isArray(body.permissions)) ledger.permissions = body.permissions as Array<Record<string, unknown>>
@@ -1925,7 +2830,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           ...(ledger.title ? { title: ledger.title } : {}),
           agent: ledger.agent,
           model: ledger.model,
-          version: '0.8.0',
+          version: '0.9.0',
         })
 
         if (pathname === '/session') return jsonResponse(info)
@@ -2062,6 +2967,15 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         : 'build'
       const ledger = ensureLedger(wireSessionId, dshSessionId)
       const previous = ledger.agent
+      const bridgeCollab = shared.bridge.state.collaborationMode
+      const bridgePreset = shared.bridge.state.activePreset || 'default'
+      const bridgeAgentMatches =
+        (nextAgent === 'plan' && bridgeCollab === 'plan')
+        || (nextAgent === 'build' && bridgeCollab !== 'plan' && (bridgePreset === 'default' || bridgePreset === 'build'))
+        || (nextAgent !== 'plan' && nextAgent !== 'build' && bridgeCollab !== 'plan' && bridgePreset === nextAgent)
+      if (previous === nextAgent && bridgeAgentMatches) {
+        return empty204()
+      }
       ledger.agent = nextAgent
       ledger.updatedAt = Date.now()
 
@@ -2072,6 +2986,11 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       } else {
         await shared.bridge.setCollaborationMode?.('followup')
         await shared.bridge.setAgentPreset?.(nextAgent)
+      }
+
+      const hasConversationHistory = ledger.messages.some(m => m.type === 'user' || m.type === 'assistant')
+      if (!hasConversationHistory || previous === nextAgent) {
+        return empty204()
       }
 
       const { id: evtId, created } = emitSse('session.agent.selected', {
@@ -2110,12 +3029,45 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         id: modelID,
         ...(variant ? { variant } : {}),
       }
+      const curProvider = shared.bridge.state.provider || ''
+      const curModel = shared.bridge.state.model || ''
+      const curEffort = shared.bridge.state.reasoningEffort ?? ''
+      const nextEffort = variant ?? ''
+      const implicitDefaultVariantUnchanged =
+        nextEffort === ''
+        && ledger.explicitVariant === null
+        && previous.providerID === providerID
+        && previous.id === modelID
+      const ignoreOffVariant = OFF_HIDDEN_PROVIDERS.has(providerID) && nextEffort === '' && curEffort === 'off'
+      const ledgerUnchanged =
+        previous.providerID === providerID
+        && previous.id === modelID
+        && ((previous.variant ?? '') === nextEffort || implicitDefaultVariantUnchanged)
+      const bridgeUnchanged =
+        providerID === curProvider
+        && modelID === curModel
+        && (ignoreOffVariant || nextEffort === curEffort || implicitDefaultVariantUnchanged)
+      if (ledgerUnchanged && bridgeUnchanged) {
+        return empty204()
+      }
+
+      const modelOrExplicitVariantChanged =
+        previous.providerID !== providerID
+        || previous.id !== modelID
+        || (previous.variant ?? '') !== nextEffort
+
       ledger.model = nextModel
+      ledger.explicitVariant = variant ?? null
       ledger.updatedAt = Date.now()
 
       await shared.bridge.selectModel(providerID, modelID, variant ?? null)
       if (variant !== undefined) {
         await shared.bridge.setReasoningEffort?.(variant).catch(() => undefined)
+      }
+
+      const hasConversationHistory = ledger.messages.some(m => m.type === 'user' || m.type === 'assistant')
+      if (!hasConversationHistory || !modelOrExplicitVariantChanged) {
+        return empty204()
       }
 
       const evtId = mintEventId()
@@ -2143,14 +3095,88 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     // `POST /api/session/:id/move`
     if (method === 'POST' && subRoute === 'move') {
       const body = await readJsonBody(request)
-      const directory = typeof body.directory === 'string' && body.directory.trim().length > 0
-        ? path.resolve(body.directory.trim())
-        : shared.location().directory
-      const loc = shared.location()
-      emitSse('session.moved', {
-        sessionID: wireSessionId,
-        location: { directory },
-        projectID: loc.project.id,
+      const ledger = ensureLedger(wireSessionId, dshSessionId)
+      const curLoc = shared.location()
+      const baseDir = ledger.directory || curLoc.directory
+      const prevProjectId = ledger.projectID || (ledger.directory ? buildLedgerProjectId(ledger.directory) : curLoc.project.id)
+
+      const rawDir = typeof body.directory === 'string' ? body.directory.trim() : ''
+      if (!rawDir) {
+        const errMsg = '目标目录不存在或不是有效文件夹：(空路径)'
+        return jsonResponse(
+          {
+            _tag: 'LocationNotFoundError',
+            location: { directory: rawDir },
+            message: errMsg,
+            error: { type: 'invalid_directory', message: errMsg },
+          },
+          { status: 400 },
+        )
+      }
+
+      const homeDir = process.env.HOME || os.homedir() || baseDir
+      const expanded = rawDir === '~'
+        ? homeDir
+        : (rawDir.startsWith('~/') || rawDir.startsWith('~\\')
+          ? path.join(homeDir, rawDir.slice(2))
+          : rawDir)
+      const resolved = path.resolve(baseDir, expanded)
+
+      let isValidDir = false
+      try {
+        isValidDir = existsSync(resolved) && statSync(resolved).isDirectory()
+      } catch {
+        isValidDir = false
+      }
+      if (!isValidDir) {
+        const errMsg = `目标目录不存在或不是有效文件夹：${rawDir}`
+        return jsonResponse(
+          {
+            _tag: 'LocationNotFoundError',
+            location: { directory: rawDir },
+            message: errMsg,
+            error: { type: 'invalid_directory', message: errMsg },
+          },
+          { status: 400 },
+        )
+      }
+
+      const nextLoc = shared.setDirectory
+        ? await shared.setDirectory(resolved)
+        : {
+          directory: resolved,
+          project: {
+            id: buildLedgerProjectId(resolved),
+            directory: resolved,
+            canonical: resolved,
+          },
+        }
+
+      ledger.directory = nextLoc.directory
+      ledger.projectID = nextLoc.project.id
+      ledger.updatedAt = Date.now()
+
+      const evtId = mintEventId()
+      const msgId = messageIdFromEventId(evtId)
+      const { created } = emitSse(
+        'session.moved',
+        {
+          sessionID: wireSessionId,
+          location: { directory: nextLoc.directory },
+          projectID: nextLoc.project.id,
+        },
+        evtId,
+      )
+      upsertLedgerMessage(ledger, {
+        id: msgId,
+        type: 'location-switched',
+        projectID: nextLoc.project.id,
+        location: { directory: nextLoc.directory },
+        previous: {
+          location: { directory: baseDir },
+          projectID: prevProjectId,
+        },
+        time: { created },
       })
       return empty204()
     }
@@ -2250,7 +3276,9 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
     // `POST /api/session/:id/prompt` (plus `/prompt_async` & `POST /api/session/:id/message` aliases)
     if (method === 'POST' && (subRoute === 'prompt' || subRoute === 'prompt_async' || subRoute === 'message')) {
-      await ensureMountedIfRootSession()
+      if (!isSubagentSession && (!shared.bridge.state.sessionId || dshSessionId !== shared.bridge.state.sessionId)) {
+        await ensureMountedIfRootSession()
+      }
       const body = await readJsonBody(request)
       const ledger = ensureLedger(wireSessionId, dshSessionId)
       const inboxID = typeof body.id === 'string' && body.id.startsWith('msg_')
@@ -2265,10 +3293,16 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             .join('\n')
           : '')
 
-      if (typeof body.agent === 'string' && body.agent.trim().length > 0 && body.agent !== ledger.agent) {
-        ledger.agent = body.agent.trim()
-        if (ledger.agent === 'plan') await shared.bridge.setCollaborationMode?.('plan')
-        else if (ledger.agent === 'build') await shared.bridge.setCollaborationMode?.('followup')
+      if (typeof body.agent === 'string' && body.agent.trim().length > 0) {
+        const requestedAgent = body.agent.trim()
+        ledger.agent = requestedAgent
+        if (requestedAgent === 'plan' || requestedAgent === 'build') {
+          const wantsPlan = requestedAgent === 'plan'
+          const currentlyPlan = shared.bridge.state.collaborationMode === 'plan'
+          if (wantsPlan !== currentlyPlan) {
+            await shared.bridge.setCollaborationMode?.(wantsPlan ? 'plan' : 'followup')
+          }
+        }
       }
       if (isPlainRecord(body.model) && typeof body.model.providerID === 'string' && typeof body.model.id === 'string') {
         const variant = typeof body.model.variant === 'string' ? body.model.variant : null
@@ -2277,11 +3311,24 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           id: body.model.id,
           ...(variant ? { variant } : {}),
         }
-        await shared.bridge.selectModel(body.model.providerID, body.model.id, variant)
+        const curProvider = shared.bridge.state.provider || ''
+        const curModel = shared.bridge.state.model || ''
+        const curEffort = shared.bridge.state.reasoningEffort ?? ''
+        const nextEffort = variant ?? ''
+        const ignoreOffVariant = OFF_HIDDEN_PROVIDERS.has(body.model.providerID) && nextEffort === '' && curEffort === 'off'
+        const modelChanged =
+          body.model.providerID !== curProvider
+          || body.model.id !== curModel
+          || (!ignoreOffVariant && nextEffort !== curEffort)
+        if (modelChanged) {
+          await shared.bridge.selectModel(body.model.providerID, body.model.id, variant)
+        }
       }
 
       const skillNames = extractRequestedSkillNames(body.skills)
-      const { wireFiles, mentionTokens } = await admitBase64PromptFiles(body.files)
+      const { wireFiles, mentionTokens } = Array.isArray(body.files) && body.files.length > 0
+        ? await admitBase64PromptFiles(body.files)
+        : { wireFiles: [] as Array<Record<string, unknown>>, mentionTokens: [] as string[] }
       const textWithMentions = mentionTokens.length > 0
         ? `${mentionTokens.join(' ')} ${rawText}`.trim()
         : rawText
@@ -2349,11 +3396,11 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
       if (isSubagentSession && typeof shared.bridge.steerSubagent === 'function') {
         void shared.bridge.steerSubagent(dshSessionId, outboundText).finally(() => {
-          void queueBridgeSync(true)
+          void queueBridgeSync(true, true)
         })
       } else {
         void shared.bridge.submitInput(outboundText, dshMode).finally(() => {
-          void queueBridgeSync(true)
+          void queueBridgeSync(true, true)
         })
       }
 
@@ -2513,7 +3560,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         await queueBridgeSync(true)
         const postTokens = buildTokensFromBridge(shared)
         ledger.tokens = postTokens
-        const summaryText = shared.bridge.state.statusMessage?.trim() || 'Conversation compacted'
+        const summaryText = shared.bridge.state.statusMessage?.trim() || '会话上下文已压缩'
         emitSse('session.compaction.ended', {
           sessionID: wireSessionId,
           reason: 'manual',
@@ -2567,7 +3614,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             ...(nextGoal.blockedReason?.message ? { reason: nextGoal.blockedReason.message } : {}),
             rounds: nextGoal.roundsStarted,
             maxRounds: nextGoal.maxGoalRounds,
-            boot: 'dsh-v080',
+            boot: 'dsh-v090',
             updatedAt: Date.now(),
           }
           : null
@@ -2637,7 +3684,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         : undefined
 
       const forkedLedger = ensureLedger(forkedWireId, resolvedForkDshId, {
-        title: `${sourceLedger.title || 'Session'} (fork)`,
+        title: `${sourceLedger.title || '会话'}（分支）`,
         agent: sourceLedger.agent,
         model: sourceLedger.model,
       })
@@ -2673,7 +3720,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         title: forkedLedger.title,
         agent: forkedLedger.agent,
         model: forkedLedger.model,
-        version: '0.8.0',
+        version: '0.9.0',
       })
       if (boundaryObj) {
         emitSse('session.forked', {
@@ -2741,7 +3788,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           await queueBridgeSync(true)
           const postTokens = buildTokensFromBridge(shared)
           ledger.tokens = postTokens
-          const summary = shared.bridge.state.statusMessage?.trim() || 'Conversation compacted'
+          const summary = shared.bridge.state.statusMessage?.trim() || '会话上下文已压缩'
           ledger.lastCompactionSummary = summary
           upsertLedgerMessage(ledger, {
             id: inboxID,
@@ -2915,8 +3962,447 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
     if (method === 'POST' && subRoute === 'generate') {
       const body = await readJsonBody(request)
-      const prompt = typeof body.prompt === 'string' ? body.prompt : ''
-      return jsonResponse({ data: { text: prompt } })
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+      if (!prompt) {
+        return jsonResponse({ data: { text: '', tokens: ZERO_TOKENS, cost: 0 } })
+      }
+
+      await queueBridgeSync(false)
+      const ledger = ensureLedger(wireSessionId, dshSessionId)
+      if (dshSessionId !== shared.bridge.state.sessionId && ledger.messages.length === 0) {
+        await hydrateInactiveDshSessionMessages(ledger)
+      }
+
+      const systemPrompt = '你是 DeepSeek 终端助手。请基于提供的当前会话只读上下文，直接、简明地用中文回答用户的旁路快问（/btw），不要修改会话状态。'
+
+      // Build read-only snapshot from last <= 12 user/assistant messages (<= 24,000 chars total)
+      const rawTurnMessages: Array<{ readonly role: 'user' | 'assistant'; readonly text: string }> = []
+      for (const msg of ledger.messages) {
+        if (msg.type === 'user' && typeof msg.text === 'string' && msg.text.trim().length > 0) {
+          rawTurnMessages.push({ role: 'user', text: msg.text.trim() })
+        } else if (msg.type === 'assistant' && Array.isArray(msg.content)) {
+          const joined = msg.content
+            .filter((part): part is Record<string, unknown> => isPlainRecord(part) && part.type === 'text' && typeof part.text === 'string')
+            .map(part => String(part.text).trim())
+            .filter(Boolean)
+            .join('\n')
+          if (joined.length > 0) {
+            rawTurnMessages.push({ role: 'assistant', text: joined })
+          }
+        }
+      }
+      const recentSlice = rawTurnMessages.slice(-12)
+      let remainingBudget = 24_000
+      const boundedContextReversed: Array<{ readonly role: 'user' | 'assistant'; readonly text: string }> = []
+      for (let i = recentSlice.length - 1; i >= 0 && remainingBudget > 0; i -= 1) {
+        const item = recentSlice[i]!
+        const clipped = item.text.length <= remainingBudget
+          ? item.text
+          : item.text.slice(item.text.length - remainingBudget)
+        remainingBudget -= clipped.length
+        boundedContextReversed.push({ role: item.role, text: clipped })
+      }
+      const contextTurns = boundedContextReversed.reverse()
+
+      const activeProvider = ledger.model.providerID || shared.bridge.state.provider || 'deepseek-official'
+      const activeModel = ledger.model.id || shared.bridge.state.model || 'deepseek-chat'
+      const unconfiguredFallbackMsg =
+        '当前尚未配置可用的模型服务商密钥，请先通过 /account 配置账号或 API 密钥后再使用 /btw 旁路快问。'
+
+      // Tier 1: Ephemeral one-shot stream via mounted Cordis `ctx.llm` service (zero session mutation)
+      const llmSvc = safeCtxGet<{
+        listProviders?: () => ReadonlyArray<{ readonly id: string }>
+        stream?: (opts: Record<string, unknown>) => AsyncIterable<Record<string, unknown>>
+      }>(shared.ctx, 'llm')
+
+      if (llmSvc && typeof llmSvc.stream === 'function') {
+        const registeredProviders = safeTry(() => llmSvc.listProviders?.() ?? [], [])
+        const providerRegistered = registeredProviders.length === 0
+          || registeredProviders.some(p => p.id === activeProvider)
+        const targetProvider = providerRegistered
+          ? activeProvider
+          : (registeredProviders[0]?.id ?? activeProvider)
+
+        if (registeredProviders.length > 0) {
+          try {
+            const contextSummaryBlock = contextTurns.length > 0
+              ? [
+                '以下是当前会话最近的只读对话上下文（仅供参考）：',
+                ...contextTurns.map(t => `[${t.role === 'user' ? '用户' : '助手'}]: ${t.text}`),
+                '---',
+                prompt,
+              ].join('\n\n')
+              : prompt
+
+            const streamIter = llmSvc.stream({
+              provider: targetProvider,
+              model: activeModel,
+              system: systemPrompt,
+              messages: [
+                {
+                  role: 'user',
+                  content: [{ type: 'text', text: contextSummaryBlock }],
+                },
+              ],
+              maxTokens: 1024,
+              signal: request.signal,
+            })
+            let accText = ''
+            let streamTokens: TokenUsageWire = ZERO_TOKENS
+            let terminalFailureCode: string | undefined
+            let terminalFailureMessage: string | undefined
+
+            for await (const chunk of streamIter) {
+              const cType = typeof chunk.type === 'string' ? chunk.type : ''
+              if (cType === 'text-delta' && typeof chunk.text === 'string') {
+                accText += chunk.text
+              } else if (cType === 'block-end' && isPlainRecord(chunk.block) && chunk.block.type === 'text' && typeof chunk.block.text === 'string' && accText.length === 0) {
+                accText = chunk.block.text
+              } else if (cType === 'usage' && isPlainRecord(chunk.usage)) {
+                streamTokens = {
+                  input: Math.max(0, Math.trunc(Number(chunk.usage.inputTokens ?? 0) || 0)),
+                  output: Math.max(0, Math.trunc(Number(chunk.usage.outputTokens ?? 0) || 0)),
+                  reasoning: Math.max(0, Math.trunc(Number(chunk.usage.reasoningTokens ?? 0) || 0)),
+                  cache: {
+                    read: Math.max(0, Math.trunc(Number(chunk.usage.cacheReadTokens ?? 0) || 0)),
+                    write: Math.max(0, Math.trunc(Number(chunk.usage.cacheWriteTokens ?? 0) || 0)),
+                  },
+                }
+              } else if (cType === 'finish' && isPlainRecord(chunk.reason) && chunk.reason.kind === 'error' && isPlainRecord(chunk.reason.failure)) {
+                terminalFailureCode = typeof chunk.reason.failure.code === 'string' ? chunk.reason.failure.code : 'ERROR'
+                terminalFailureMessage = typeof chunk.reason.failure.message === 'string' ? chunk.reason.failure.message : undefined
+              }
+            }
+
+            if (accText.trim().length > 0) {
+              return jsonResponse({
+                data: {
+                  text: accText.trim(),
+                  tokens: streamTokens,
+                  cost: 0,
+                },
+              })
+            }
+            if (terminalFailureMessage && terminalFailureCode !== 'AUTH' && terminalFailureCode !== 'NO_ADAPTER') {
+              return jsonResponse({
+                data: {
+                  text: `旁路快问请求失败：${terminalFailureMessage}`,
+                  tokens: streamTokens,
+                  cost: 0,
+                },
+              })
+            }
+          } catch {
+            // Fall through to Tier 2 direct provider HTTP completion
+          }
+        }
+      }
+
+      // Tier 2: Direct ephemeral HTTP completion via `shared.originalFetch` (never loops back into dsh.local)
+      const resolveCredentialValue = async (envName: string): Promise<string | undefined> => {
+        const credSvc = safeCtxGet<{
+          resolve?: (ref: string) => Promise<{ readonly value?: string } | undefined>
+        }>(shared.ctx, 'credentials')
+        if (credSvc && typeof credSvc.resolve === 'function') {
+          const resolved = await credSvc.resolve(envName).catch(() => undefined)
+          if (typeof resolved?.value === 'string' && resolved.value.trim().length > 0) {
+            return resolved.value.trim()
+          }
+        }
+        const envVal = process.env[envName]?.trim()
+        if (envVal) return envVal
+
+        // Read-only lookup from DSH_HOME / homePaths YAML credential store if present
+        const candidateDirs: string[] = []
+        const homePaths = safeCtxGet<unknown>(shared.ctx, 'homePaths')
+        if (typeof homePaths === 'string' && homePaths.trim()) {
+          candidateDirs.push(homePaths.trim())
+        } else if (isPlainRecord(homePaths)) {
+          for (const k of ['root', 'home', 'dir', 'stateDir']) {
+            if (typeof homePaths[k] === 'string' && String(homePaths[k]).trim()) {
+              candidateDirs.push(String(homePaths[k]).trim())
+            }
+          }
+        }
+        if (process.env.DSH_HOME?.trim()) candidateDirs.push(process.env.DSH_HOME.trim())
+
+        const credFileName = `${'.'}credentials.${'yaml'}`
+        for (const dir of candidateDirs) {
+          const candidateFile = path.join(path.resolve(dir), credFileName)
+          try {
+            if (!existsSync(candidateFile)) continue
+            const rawYaml = readFileSync(candidateFile, 'utf8')
+            const escaped = envName.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+            const match = new RegExp(`^\\s*${escaped}\\s*:\\s*['"]?([^'"\\r\\n#]+)['"]?`, 'mu').exec(rawYaml)
+            const val = match?.[1]?.trim()
+            if (val) return val
+          } catch {
+            // Ignore unreadable credential store
+          }
+        }
+        return undefined
+      }
+
+      const lowerProvider = activeProvider.toLowerCase()
+      type DirectEndpointPlan =
+        | {
+          readonly kind: 'openai'
+          readonly url: string
+          readonly model: string
+          readonly headers: Record<string, string>
+        }
+        | {
+          readonly kind: 'anthropic'
+          readonly url: string
+          readonly model: string
+          readonly headers: Record<string, string>
+        }
+        | {
+          readonly kind: 'gemini'
+          readonly url: string
+          readonly headers: Record<string, string>
+        }
+
+      let plan: DirectEndpointPlan | undefined
+      if (lowerProvider.includes('deepseek')) {
+        const endpointUrl = 'https://api.deepseek.com/chat/completions'
+        const apiKey = await resolveCredentialValue('DEEPSEEK_API_KEY')
+        if (apiKey) {
+          plan = {
+            kind: 'openai',
+            url: endpointUrl,
+            model: activeModel.startsWith('deepseek-') ? activeModel : 'deepseek-chat',
+            headers: { authorization: `Bearer ${apiKey}` },
+          }
+        } else {
+          const accountSvc = safeCtxGet<{
+            resolveRequestCredential?: (url: string) => Promise<{ readonly headers?: Readonly<Record<string, string>> } | undefined>
+          }>(shared.ctx, 'deepseekAccount')
+          const acctCred = await accountSvc?.resolveRequestCredential?.(endpointUrl).catch(() => undefined)
+          if (acctCred?.headers && Object.keys(acctCred.headers).length > 0) {
+            plan = {
+              kind: 'openai',
+              url: endpointUrl,
+              model: activeModel.startsWith('deepseek-') ? activeModel : 'deepseek-chat',
+              headers: { ...acctCred.headers },
+            }
+          }
+        }
+      } else if (lowerProvider.includes('openrouter')) {
+        const apiKey = await resolveCredentialValue('OPENROUTER_API_KEY')
+        if (apiKey) {
+          plan = {
+            kind: 'openai',
+            url: 'https://openrouter.ai/api/v1/chat/completions',
+            model: activeModel,
+            headers: { authorization: `Bearer ${apiKey}` },
+          }
+        }
+      } else if (lowerProvider.includes('openai')) {
+        const apiKey = await resolveCredentialValue('OPENAI_API_KEY')
+        if (apiKey) {
+          plan = {
+            kind: 'openai',
+            url: 'https://api.openai.com/v1/chat/completions',
+            model: activeModel,
+            headers: { authorization: `Bearer ${apiKey}` },
+          }
+        }
+      } else if (lowerProvider.includes('anthropic')) {
+        const apiKey = await resolveCredentialValue('ANTHROPIC_API_KEY')
+        if (apiKey) {
+          plan = {
+            kind: 'anthropic',
+            url: 'https://api.anthropic.com/v1/messages',
+            model: activeModel,
+            headers: {
+              'x-api-key': apiKey,
+              'anthropic-version': '2023-06-01',
+            },
+          }
+        }
+      } else if (lowerProvider.includes('gemini') || lowerProvider.includes('google')) {
+        const apiKey = await resolveCredentialValue('GEMINI_API_KEY')
+        if (apiKey) {
+          plan = {
+            kind: 'gemini',
+            url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+            headers: {},
+          }
+        }
+      }
+
+      // Fallback across any configured key if active provider had none
+      if (!plan) {
+        const dsKey = await resolveCredentialValue('DEEPSEEK_API_KEY')
+        if (dsKey) {
+          plan = {
+            kind: 'openai',
+            url: 'https://api.deepseek.com/chat/completions',
+            model: 'deepseek-chat',
+            headers: { authorization: `Bearer ${dsKey}` },
+          }
+        } else {
+          const oaKey = await resolveCredentialValue('OPENAI_API_KEY')
+          if (oaKey) {
+            plan = {
+              kind: 'openai',
+              url: 'https://api.openai.com/v1/chat/completions',
+              model: lowerProvider.includes('openai') ? activeModel : 'gpt-4o-mini',
+              headers: { authorization: `Bearer ${oaKey}` },
+            }
+          } else {
+            const orKey = await resolveCredentialValue('OPENROUTER_API_KEY')
+            if (orKey) {
+              plan = {
+                kind: 'openai',
+                url: 'https://openrouter.ai/api/v1/chat/completions',
+                model: activeModel,
+                headers: { authorization: `Bearer ${orKey}` },
+              }
+            }
+          }
+        }
+      }
+
+      const realFetch = shared.originalFetch
+      if (!plan || typeof realFetch !== 'function' || plan.url.startsWith('http://dsh.local')) {
+        return jsonResponse({
+          data: {
+            text: unconfiguredFallbackMsg,
+            tokens: ZERO_TOKENS,
+            cost: 0,
+          },
+        })
+      }
+
+      try {
+        let reqBody: Record<string, unknown>
+        if (plan.kind === 'openai') {
+          reqBody = {
+            model: plan.model,
+            stream: false,
+            max_tokens: 1024,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              ...contextTurns.map(t => ({ role: t.role, content: t.text })),
+              { role: 'user', content: prompt },
+            ],
+          }
+        } else if (plan.kind === 'anthropic') {
+          reqBody = {
+            model: plan.model,
+            max_tokens: 1024,
+            system: systemPrompt,
+            messages: [
+              ...contextTurns.map(t => ({ role: t.role, content: t.text })),
+              { role: 'user', content: prompt },
+            ],
+          }
+        } else {
+          reqBody = {
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [
+              ...contextTurns.map(t => ({
+                role: t.role === 'assistant' ? 'model' : 'user',
+                parts: [{ text: t.text }],
+              })),
+              { role: 'user', parts: [{ text: prompt }] },
+            ],
+            generationConfig: { maxOutputTokens: 1024 },
+          }
+        }
+
+        const upstreamResp = await realFetch(plan.url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            ...plan.headers,
+          },
+          body: JSON.stringify(reqBody),
+          signal: request.signal,
+        })
+
+        if (!upstreamResp.ok) {
+          const errText = (await upstreamResp.text().catch(() => '')).slice(0, 300)
+          return jsonResponse({
+            data: {
+              text: `旁路快问请求失败（HTTP ${upstreamResp.status}）${errText ? `：${errText}` : ''}`,
+              tokens: ZERO_TOKENS,
+              cost: 0,
+            },
+          })
+        }
+
+        const payload = (await upstreamResp.json()) as Record<string, unknown>
+        let answerText = ''
+        let usageWire: TokenUsageWire = ZERO_TOKENS
+
+        if (plan.kind === 'openai') {
+          const choices = Array.isArray(payload.choices) ? payload.choices : []
+          const firstChoice = isPlainRecord(choices[0]) ? choices[0] : {}
+          const msgObj = isPlainRecord(firstChoice.message) ? firstChoice.message : {}
+          answerText = typeof msgObj.content === 'string' ? msgObj.content.trim() : ''
+          const usage = isPlainRecord(payload.usage) ? payload.usage : undefined
+          if (usage) {
+            usageWire = {
+              input: Math.max(0, Math.trunc(Number(usage.prompt_tokens ?? 0) || 0)),
+              output: Math.max(0, Math.trunc(Number(usage.completion_tokens ?? 0) || 0)),
+              reasoning: 0,
+              cache: {
+                read: Math.max(0, Math.trunc(Number(usage.prompt_cache_hit_tokens ?? 0) || 0)),
+                write: 0,
+              },
+            }
+          }
+        } else if (plan.kind === 'anthropic') {
+          const blocks = Array.isArray(payload.content) ? payload.content : []
+          answerText = blocks
+            .filter((b): b is Record<string, unknown> => isPlainRecord(b) && b.type === 'text' && typeof b.text === 'string')
+            .map(b => String(b.text).trim())
+            .filter(Boolean)
+            .join('\n')
+          const usage = isPlainRecord(payload.usage) ? payload.usage : undefined
+          if (usage) {
+            usageWire = {
+              input: Math.max(0, Math.trunc(Number(usage.input_tokens ?? 0) || 0)),
+              output: Math.max(0, Math.trunc(Number(usage.output_tokens ?? 0) || 0)),
+              reasoning: 0,
+              cache: {
+                read: Math.max(0, Math.trunc(Number(usage.cache_read_input_tokens ?? 0) || 0)),
+                write: Math.max(0, Math.trunc(Number(usage.cache_creation_input_tokens ?? 0) || 0)),
+              },
+            }
+          }
+        } else {
+          const candidates = Array.isArray(payload.candidates) ? payload.candidates : []
+          const firstCand = isPlainRecord(candidates[0]) ? candidates[0] : {}
+          const contentObj = isPlainRecord(firstCand.content) ? firstCand.content : {}
+          const parts = Array.isArray(contentObj.parts) ? contentObj.parts : []
+          answerText = parts
+            .filter((p): p is Record<string, unknown> => isPlainRecord(p) && typeof p.text === 'string')
+            .map(p => String(p.text).trim())
+            .filter(Boolean)
+            .join('\n')
+        }
+
+        return jsonResponse({
+          data: {
+            text: answerText || '模型未返回有效文本内容。',
+            tokens: usageWire,
+            cost: 0,
+          },
+        })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return jsonResponse({
+          data: {
+            text: `旁路快问请求异常：${message}`,
+            tokens: ZERO_TOKENS,
+            cost: 0,
+          },
+        })
+      }
     }
 
     return undefined
@@ -2924,8 +4410,9 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
   const attachBridgeSync = (): (() => void) => {
     let disposed = false
+    let lastAgentStatus = shared.bridge.state.agentStatus
     // Hydrate current bridge state once silently before live incremental event emission begins
-    void queueBridgeSync(false)
+    void queueBridgeSync(false, true)
 
     // 1. SolidJS reactive observer for zero-latency tracking of `createStore` bridge state
     const disposeSolidRoot = createRoot((dispose) => {
@@ -2959,7 +4446,10 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         }
         void st.fleet?.subagents.length
         void st.fleet?.todos.length
-        void queueBridgeSync(true)
+        const statusNow = st.agentStatus
+        const transitionedToIdle = lastAgentStatus === 'running' && statusNow !== 'running'
+        lastAgentStatus = statusNow
+        void queueBridgeSync(true, transitionedToIdle)
       })
       return dispose
     })
@@ -2968,8 +4458,8 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     // in headless tests also emit full incremental SSE streams automatically.
     const pollTimer = setInterval(() => {
       if (disposed) return
-      void queueBridgeSync(true)
-    }, 30)
+      void queueBridgeSync(true, false)
+    }, 48)
     if (typeof (pollTimer as { unref?: () => void }).unref === 'function') {
       ;(pollTimer as { unref: () => void }).unref()
     }
@@ -2978,6 +4468,10 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       if (disposed) return
       disposed = true
       clearInterval(pollTimer)
+      if (batchSyncTimer !== null) {
+        clearTimeout(batchSyncTimer)
+        batchSyncTimer = null
+      }
       try {
         disposeSolidRoot()
       } catch {

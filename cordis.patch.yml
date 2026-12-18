@@ -139,7 +139,7 @@
     - id: dsh-opencode-tui
       name: '@local/dsh-opencode-tui'
       config:
-        themeName: opencode
+        themeName: deepseek
         theme: dark
         locale: zh-CN
         sidebarMinColumns: 120

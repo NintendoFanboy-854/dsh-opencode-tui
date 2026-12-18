@@ -20,7 +20,6 @@ export type ToolRef = { messageID: string; part: SessionMessageAssistantTool }
 type Renderers = {
   message: (messageID: string) => SessionMessageInfo | undefined
   entry: (entry: SessionEntry, images?: boolean) => JSX.Element
-  // An accessor, so a strip already shown takes new tools without being built again.
   images: (tools: () => readonly ToolRef[]) => JSX.Element
 }
 
@@ -46,7 +45,6 @@ export function SessionGroupView(props: Renderers & { row: SessionGroup }) {
 }
 
 function Group(props: GroupProps) {
-  // Keep kind-specific hover/title state isolated during reconciliation.
   return (
     <Show when={props.node.kind} keyed>
       {(kind) => (
@@ -61,6 +59,12 @@ function Group(props: GroupProps) {
       )}
     </Show>
   )
+}
+
+const EXPLORE_LABELS: Record<string, (count: number) => string> = {
+  search: (count) => `${count} 次搜索`,
+  read: (count) => `${count} 次读取`,
+  fetch: (count) => `${count} 次网页抓取`,
 }
 
 function GroupContent(props: GroupProps) {
@@ -114,11 +118,8 @@ function GroupContent(props: GroupProps) {
       result[name] = (result[name] ?? 0) + 1
       return result
     }, {})
-    const names = Object.entries(counts).map(
-      ([name, count]) =>
-        `${count} ${count === 1 ? name : name === "search" || name === "fetch" ? `${name}es` : `${name}s`}`,
-    )
-    return `${completed() ? "Explored" : "Exploring"}: ${names.join(", ")}`
+    const names = Object.entries(counts).map(([name, count]) => EXPLORE_LABELS[name]?.(count) ?? `${count} 次 ${name}`)
+    return `${completed() ? "已探索" : "探索中"}：${names.join("，")}`
   })
   const toggle = () => disclosure.toggle()
   const children = (mode: "normal" | "thought" | "tool") => (
@@ -170,15 +171,15 @@ function GroupContent(props: GroupProps) {
                       )
               }
               complete={props.completed}
-              pending={latest() ? `Thinking: ${latest()}` : "Thinking"}
+              pending={latest() ? `思考中：${latest()}` : "思考中"}
               spinner={!props.completed}
               onMouseOver={() => setHover(true)}
               onMouseOut={() => setHover(false)}
               onMouseUp={toggle}
             >
-              {props.completed ? "Thought" : latest() ? `Thinking: ${latest()}` : "Thinking"}
-              <Show when={props.completed && !expanded() && latest()}>: {latest()}</Show>
-              <Show when={props.completed && thoughts().length > 1}> · {thoughts().length} steps</Show>
+              {props.completed ? "已思考" : latest() ? `思考中：${latest()}` : "思考中"}
+              <Show when={props.completed && !expanded() && latest()}>：{latest()}</Show>
+              <Show when={props.completed && thoughts().length > 1}> · {thoughts().length} 段思考</Show>
               <Show when={props.completed && duration()}> · {Locale.duration(duration())}</Show>
             </InlineToolRow>
             <Show when={expanded()}>
@@ -200,7 +201,6 @@ function ActivityGroup(props: GroupProps) {
   const entries = createMemo(() => descendants(props.node))
   const summary = createMemo(() => summarizeActivity(props.node, props.message, props.pending, props.completed))
   const richMedia = useRichMedia()
-  // A collapsed summary shows its tools' media; once expanded, each tool shows its own.
   const tools = createMemo(() =>
     toolRefs(
       entries().flatMap((entry) => (entry.type === "part" && !isPending(entry, props.pending) ? [entry.ref] : [])),
@@ -260,7 +260,7 @@ function InstructionsGroup(props: GroupProps) {
         onMouseOut={() => setHover(false)}
         onMouseUp={() => disclosure.toggle()}
       >
-        Instructions: {files()} {files() === 1 ? "file" : "files"}
+        已加载指令：{files()} 个文件
       </InlineToolRow>
       <Show when={disclosure.expanded()}>
         <Children {...props} nodes={props.node.children} mode="normal" />
@@ -303,7 +303,6 @@ function descendants(node: Extract<SessionNode, { type: "group" }>) {
   return result
 }
 
-/** Permission-blocked tools stay visible below the root group, even when collapsed. */
 function PendingEntries(props: GroupProps & { entries: readonly SessionEntry[] }) {
   return (
     <Show when={!props.pendingOutside}>

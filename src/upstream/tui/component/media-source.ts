@@ -1,30 +1,35 @@
-import { mediaHashFromUri } from "@opencode/client"
 import { createEffect, createSignal, on, onCleanup, useContext, type Accessor } from "solid-js"
 import { ClientContext } from "../context/client"
+import { decodeUniversalImageUri, peekUniversalImageBytes, shouldResolveToBytes } from "../util/media"
 
 /**
- * An `<image>` source for a URI that may be a `media:<hash>` ref. A ref reads its bytes from the server once something
- * shows it, so images nobody looks at fetch nothing; other URIs pass through. `failed` covers a failed read and, through
- * `onError`, a failed decode, until the URI changes.
+ * An `<image>` source for a URI that may be `media:<sha256>`, `http(s)://dsh.local/...`, `file:///...` / local path,
+ * or `data:image/...;base64,...`. Decodes all 4 forms directly to `Uint8Array` so `<image>` never hits OS DNS on
+ * `dsh.local` or fails in sandboxed renderers.
  */
 export function createMediaSource(uri: Accessor<string>) {
-  // Optional: image dialogs also render outside a connected client, where only plain URIs can load.
   const media = useContext(ClientContext)?.media
-  const [bytes, setBytes] = createSignal(media?.peek(uri()))
+  const [bytes, setBytes] = createSignal<Uint8Array | undefined>(peekUniversalImageBytes(uri(), media))
   const [failed, setFailed] = createSignal(false)
 
   createEffect(
     on(uri, (current) => {
+      const trimmed = (current ?? "").trim()
+      if (!trimmed) {
+        setBytes(undefined)
+        setFailed(true)
+        return
+      }
       setFailed(false)
-      const cached = media?.peek(current)
-      setBytes(cached)
-      if (cached || !mediaHashFromUri(current)) return
-      if (!media) return setFailed(true)
+      const immediate = peekUniversalImageBytes(trimmed, media)
+      setBytes(immediate)
+      if (immediate || !shouldResolveToBytes(trimmed)) return
+
       let active = true
       onCleanup(() => {
         active = false
       })
-      media.read(current).then(
+      decodeUniversalImageUri(trimmed, { media }).then(
         (result) => {
           if (active) setBytes(result)
         },
@@ -36,7 +41,11 @@ export function createMediaSource(uri: Accessor<string>) {
   )
 
   return {
-    source: (): string | Uint8Array | undefined => (mediaHashFromUri(uri()) ? bytes() : uri()),
+    source: (): string | Uint8Array | undefined => {
+      const current = (uri() ?? "").trim()
+      if (!current) return undefined
+      return shouldResolveToBytes(current) ? bytes() : current
+    },
     failed,
     onError: () => setFailed(true),
   }

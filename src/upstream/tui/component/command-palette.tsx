@@ -1,7 +1,7 @@
 import path from "path"
 import { createMemo, createResource, createSignal, useContext } from "solid-js"
 import { parseSessionID } from "@opencode/util/session-mention"
-import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
+import { isFallbackTitle } from "@opencode/util/session-title-fallback"
 import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
 import { DIALOG_LIST_INSET, type DialogContext } from "../ui/dialog"
 import { ClientContext } from "../context/client"
@@ -13,6 +13,42 @@ import { useTheme } from "../context/theme"
 import { Locale } from "../util/locale"
 import { projectName } from "../util/project"
 import { DialogConfig, settingID, settings } from "./dialog-config"
+
+const GROUP_TRANSLATIONS: Record<string, string> = {
+  Suggested: "常用推荐",
+  Session: "会话管理",
+  Sessions: "会话管理",
+  Model: "模型与推理",
+  Models: "模型与推理",
+  Agent: "代理模式",
+  Agents: "代理模式",
+  Prompt: "输入与编辑",
+  System: "系统与设置",
+  Settings: "界面与运行设置",
+  Appearance: "外观主题",
+  Media: "媒体预览",
+  Dialog: "对话框",
+  Tabs: "会话标签页",
+  Navigation: "导航与跳转",
+  Workspace: "工作目录",
+  MCP: "MCP 服务",
+  Skills: "技能与自动化",
+  DSH: "DeepSeek 扩展",
+}
+
+// Exclude settings that already have a dedicated top-level command in the palette
+// (`theme.switch` -> "切换主题配色", `dsh.permission` -> "权限审批模式").
+const EXCLUDED_PALETTE_SETTING_IDS = new Set(["theme.name", "session.permissions"])
+
+function localizeGroup(group: string | undefined): string | undefined {
+  if (!group) return undefined
+  return GROUP_TRANSLATIONS[group] ?? group
+}
+
+function formatSessionTitle(session: { title?: string; parentID?: string }) {
+  if (session.title && !isFallbackTitle(session.title)) return session.title
+  return session.parentID ? "子会话" : "新会话"
+}
 
 function isSuggestedPaletteCommand(command: KeymapCommand) {
   const suggested = command.suggested
@@ -70,15 +106,15 @@ export function CommandPaletteDialog() {
         ? `${name} · ${basename}`
         : name || basename
     const searchFooter = [
-      session.time.archived !== undefined ? "Archived session" : "Session",
+      session.time.archived !== undefined ? "已归档会话" : "会话",
       label ? Locale.truncate(label, 30) : undefined,
     ]
       .filter(Boolean)
       .join(" · ")
     return [
       {
-        title: withTimestampedFallback(session),
-        category: "Session",
+        title: formatSessionTitle(session),
+        category: "会话",
         searchText: filter().trim(),
         searchFooter,
         value: `session:${session.id}`,
@@ -91,16 +127,22 @@ export function CommandPaletteDialog() {
     ]
   })
 
-  const options = createMemo(() =>
-    commands().flatMap((command) => {
+  const options = createMemo(() => {
+    const seenTitles = new Set<string>()
+    return commands().flatMap((command) => {
       if (!command.id || !command.palette || command.id === COMMAND_PALETTE_COMMAND) return []
+      const title = command.title ?? command.id
+      if (/opencode/i.test(title) && /zen|update|highlight|pair/i.test(command.id)) return []
+      if (seenTitles.has(title)) return []
+      seenTitles.add(title)
       const footer = shortcuts.all(command.id)
+      const groupLabel = localizeGroup(command.group)
       return {
-        title: command.title ?? command.id,
+        title,
         description: command.description,
-        category: command.group,
-        searchText: [command.id, command.description].filter(Boolean).join(" "),
-        searchFooter: [command.group, footer].filter(Boolean).join(" · "),
+        category: groupLabel,
+        searchText: [command.id, command.group, groupLabel, command.description].filter(Boolean).join(" "),
+        searchFooter: [groupLabel, footer].filter(Boolean).join(" · "),
         footer,
         value: command.id,
         suggested: isSuggestedPaletteCommand(command),
@@ -109,18 +151,21 @@ export function CommandPaletteDialog() {
           command.run()
         },
       }
-    }),
-  )
-  const settingOptions = settings.map((setting) => ({
-    title: setting.title,
-    category: setting.category,
-    searchText: setting.keywords?.join(" "),
-    searchFooter: `Settings · ${setting.category}`,
-    value: `setting:${settingID(setting)}`,
-    onSelect: (dialog: DialogContext) => {
-      dialog.replace(() => <DialogConfig current={settingID(setting)} />)
-    },
-  }))
+    })
+  })
+
+  const settingOptions = settings
+    .filter((setting) => !EXCLUDED_PALETTE_SETTING_IDS.has(settingID(setting)))
+    .map((setting) => ({
+      title: setting.title,
+      category: setting.category,
+      searchText: [setting.title, setting.category, ...(setting.keywords ?? [])].join(" "),
+      searchFooter: `设置 · ${setting.category}`,
+      value: `setting:${settingID(setting)}`,
+      onSelect: (dialog: DialogContext) => {
+        dialog.replace(() => <DialogConfig current={settingID(setting)} />)
+      },
+    }))
 
   let ref: DialogSelectRef<string>
   const list = () => {
@@ -131,24 +176,25 @@ export function CommandPaletteDialog() {
         .map((option) => ({
           ...option,
           value: `suggested:${option.value}`,
-          category: "Suggested",
+          category: "常用推荐",
         })),
-      ...options(),
+      ...options().filter((option) => !option.suggested),
     ]
   }
 
   return (
     <DialogSelect
       ref={(value) => (ref = value)}
-      title="Commands"
+      title="命令面板"
       searchInTitle
-      titlePlaceholder="Search commands"
+      titlePlaceholder="输入命令或功能名称搜索…"
+      placeholder="输入命令或功能名称搜索…"
       options={list()}
       onFilter={setFilter}
       noMatchView={
         sessionID() && matched.loading ? (
           <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
-            <text fg={theme.text.muted}>Searching session…</text>
+            <text fg={theme.text.muted}>正在搜索会话…</text>
           </box>
         ) : undefined
       }

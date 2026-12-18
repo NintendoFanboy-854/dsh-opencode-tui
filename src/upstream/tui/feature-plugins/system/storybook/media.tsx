@@ -42,16 +42,16 @@ function MediaStory(props: { context: Plugin.Context }) {
   const video = items.find(isPlayableVideo)
   const [width, setWidth] = createSignal(0)
   const stripWidth = () => Math.min(widths[width()]!, dimensions().width - 4)
-  const command = (bind: string, title: string, run: () => void) => ({ bind, title, group: "Storybook", run })
+  const command = (bind: string, title: string, run: () => void) => ({ bind, title, group: "组件预览", run })
   const commands = [
-    command("w", "width", () => setWidth((value) => (value + 1) % widths.length)),
-    command("v", "viewer", () => media.openViewer(items, 0)),
-    command("p", "picture-in-picture", () => video && media.openPip(video, { time: 1 })),
-    command("r", "reset", () => {
+    command("w", "切换宽度", () => setWidth((value) => (value + 1) % widths.length)),
+    command("v", "打开预览", () => media.openViewer(items, 0)),
+    command("p", "画中画", () => video && media.openPip(video, { time: 1 })),
+    command("r", "重置", () => {
       setWidth(0)
       media.closePip()
     }),
-    command("escape", "back", () => props.context.ui.router.navigate({ type: "plugin", name: "storybook" })),
+    command("escape", "返回", () => props.context.ui.router.navigate({ type: "plugin", name: "storybook" })),
   ]
   props.context.keymap.layer(() => ({ commands }))
 
@@ -67,9 +67,9 @@ function MediaStory(props: { context: Plugin.Context }) {
       </box>
       <StoryFooter
         context={props.context}
-        title="storybook / media"
-        details={[`${items.length} items`, `${stripWidth()} cols`, `protocol ${media.protocol()}`]}
-        message="Hover a video to play it silently; click a tile or +N more to open the viewer."
+        title="组件预览 / 媒体附件"
+        details={[`${items.length} 项`, `${stripWidth()} 列`, `协议 ${media.protocol()}`]}
+        message="悬停视频可静音预览；点击缩略图或 +N 查看完整媒体预览器。"
         controls={commands.map((entry) => ({ shortcut: entry.bind, label: entry.title }))}
       />
     </box>
@@ -78,6 +78,6 @@ function MediaStory(props: { context: Plugin.Context }) {
 
 export const mediaStory: Story = {
   id: "media",
-  title: "Media: inline tiles, viewer and picture-in-picture",
+  title: "媒体：缩略图、预览器与画中画",
   render: (context) => <MediaStory context={context} />,
 }

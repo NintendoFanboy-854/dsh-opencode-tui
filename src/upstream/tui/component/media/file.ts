@@ -1,8 +1,15 @@
 import { isFileNotFoundError, mediaHashFromUri, type LocationRef } from "@opencode/client"
 import { createHash } from "node:crypto"
-import { mkdir, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { fileURLToPath } from "node:url"
+import {
+  decodeDataUriBytes,
+  decodeUniversalImageUri,
+  extractLocalFilePath,
+  fetchDshInProcessBytes,
+  isDshLocalUrl,
+  shouldResolveToBytes,
+} from "../../util/media"
 import { locationPath, MEDIA_EXTENSIONS, mediaMime, pathFlavor, type MediaItem } from "./model"
 
 /**
@@ -27,7 +34,6 @@ export function createMediaFiles(directory: string, limits = MEDIA_FILE_LIMITS) 
       (async () => {
         await pruned
         if (await fileExists(file)) {
-          // A hit is a use, which pruning goes by.
           const now = new Date()
           await utimes(file, now, now).catch(() => {})
           return file
@@ -61,11 +67,6 @@ export const MEDIA_FILE_LIMITS = {
   temporaryMs: DAY_MS,
 }
 
-/**
- * Removes the files in `directory` unused for `limits.unusedMs`, then the least recently used until the rest fit in
- * `limits.bytes`, and leftover temporary files. Every TUI on this machine shares the directory, so a file another one
- * removes first, or still has open, is skipped.
- */
 export async function pruneMediaFiles(directory: string, limits = MEDIA_FILE_LIMITS) {
   const now = Date.now()
   const names = await readdir(directory).catch(() => [])
@@ -94,7 +95,7 @@ export type MediaSources = Readonly<{
   files: ReturnType<typeof createMediaFiles>
   /** The server runs on this machine, so `file://` uris name local files. */
   localServer: boolean
-  media?: Readonly<{ read: (uri: string) => Promise<Uint8Array> }>
+  media?: Readonly<{ peek?: (uri: string) => Uint8Array | undefined; read: (uri: string) => Promise<Uint8Array> }>
   readFile?: (input: { path: string; location: LocationRef }) => Promise<Uint8Array>
   listFiles?: (input: { path: string; location: LocationRef }) => Promise<readonly { path: string; type: string }[]>
 }>
@@ -107,50 +108,63 @@ export async function resolveVideoFile(item: MediaItem, sources: MediaSources) {
   const extension = find(item.mime.toLowerCase()) ?? find(mediaMime(item.path ?? item.name ?? "")) ?? ".mp4"
   const hash = mediaHashFromUri(item.uri)
   if (hash) return sources.files.ensure(hash, extension, () => readMedia(item, sources))
+  if (isDshLocalUrl(item.uri)) return sources.files.write(await fetchDshInProcessBytes(item.uri), extension)
   if (!item.uri.startsWith("data:")) return sources.files.write(await readServerFile(item, sources), extension)
-  const comma = item.uri.indexOf(",")
-  if (!item.uri.slice(0, comma).endsWith(";base64")) throw new Error("Only base64 data URIs hold video")
-  return sources.files.write(Buffer.from(item.uri.slice(comma + 1), "base64"), extension)
+  return sources.files.write(decodeDataUriBytes(item.uri), extension)
 }
 
 /**
- * What `<image>` can load: its own file, a data URI, or the bytes of a media ref or server file. Rejects other URLs,
- * which `<image>` would fetch or read on this machine.
+ * Decodes `media:<sha256>`, `http(s)://dsh.local/...`, `file:///...` / local paths, and `data:image/...;base64,...`
+ * directly to `Uint8Array` (falling back to remote server file read if not local) for `<image>`.
  */
 export async function resolveImageSource(item: MediaItem, sources: MediaSources): Promise<string | Uint8Array> {
+  if (item.path) {
+    const directBytes = await readLocalBytes(item.path)
+    if (directBytes) return directBytes
+  }
+  if (shouldResolveToBytes(item.uri)) {
+    const decoded = await decodeUniversalImageUri(item.uri, {
+      media: sources.media,
+      pathHint: item.path,
+      sourceUriHint: sources.localServer ? item.source : undefined,
+    }).catch(() => undefined)
+    if (decoded && decoded.byteLength > 0) return decoded
+  }
   const local = await localFile(item, sources.localServer)
-  if (local) return local
-  if (item.uri.startsWith("data:")) return item.uri
-  if (mediaHashFromUri(item.uri)) return readMedia(item, sources)
+  if (local) {
+    const localBytes = await readLocalBytes(local)
+    if (localBytes) return localBytes
+    return local
+  }
   return readServerFile(item, sources)
 }
 
-// A draft's path, or the file a sent attachment was read from, may be gone while its uri still holds the bytes.
-async function localFile(item: MediaItem, localServer: boolean) {
-  if (item.path && (await fileExists(item.path))) return item.path
-  const uri = item.uri.startsWith("file:") ? item.uri : item.source
-  const file = localServer && uri ? filePath(uri) : undefined
-  return file && (await fileExists(file)) ? file : undefined
-}
-
-// Another host's file has no path on a POSIX terminal.
-function filePath(uri: string) {
+async function readLocalBytes(filePath: string): Promise<Uint8Array | undefined> {
   try {
-    return fileURLToPath(uri)
+    const buf = await readFile(filePath)
+    return buf.byteLength > 0 ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : undefined
   } catch {
     return undefined
   }
 }
 
-function readMedia(item: MediaItem, sources: MediaSources) {
-  if (!sources.media) throw new Error(`No client to read ${item.uri}`)
-  return sources.media.read(item.uri)
+async function localFile(item: MediaItem, localServer: boolean) {
+  if (item.path && (await fileExists(item.path))) return item.path
+  const uri = /^file:/i.test(item.uri) || extractLocalFilePath(item.uri) ? item.uri : item.source
+  const file = localServer && uri ? extractLocalFilePath(uri) : undefined
+  return file && (await fileExists(file)) ? file : undefined
 }
 
-/**
- * Whether a file exists at a server path. A remote server is asked for a listing of its directory, and only inside
- * `location`, the only place this terminal could read it from.
- */
+async function readMedia(item: MediaItem, sources: MediaSources) {
+  if (sources.media) {
+    const viaClient = await sources.media.read(item.uri).catch(() => undefined)
+    if (viaClient && viaClient.byteLength > 0) return viaClient
+  }
+  const hash = mediaHashFromUri(item.uri)
+  if (hash) return fetchDshInProcessBytes(hash)
+  throw new Error(`无法读取媒体引用: ${item.uri}`)
+}
+
 export async function serverFileExists(file: string, location: LocationRef, sources: MediaSources) {
   if (sources.localServer)
     return stat(file).then(
@@ -160,7 +174,6 @@ export async function serverFileExists(file: string, location: LocationRef, sour
   const relative = locationPath(file, location.directory)
   if (relative === undefined || !sources.listFiles) return false
   const name = path.posix.basename(relative)
-  // A missing directory holds no file; another failure leaves the answer unknown.
   const entries = await sources
     .listFiles({ path: path.posix.dirname(relative), location })
     .catch((error) => (isFileNotFoundError(error) ? [] : Promise.reject(error)))
@@ -168,12 +181,20 @@ export async function serverFileExists(file: string, location: LocationRef, sour
 }
 
 async function readServerFile(item: MediaItem, sources: MediaSources) {
+  if (isDshLocalUrl(item.uri)) {
+    return fetchDshInProcessBytes(item.uri)
+  }
+  const localPath = sources.localServer ? extractLocalFilePath(item.uri) : undefined
+  if (localPath) {
+    const bytes = await readLocalBytes(localPath)
+    if (bytes) return bytes
+  }
   const url = URL.parse(item.uri)
   const location = item.location
   if (url?.protocol !== "file:" || url.host || !location || !sources.readFile)
-    throw new Error(`Cannot read ${item.uri} from this terminal`)
+    throw new Error(`无法从当前终端读取 ${item.uri}`)
   const pathname = decodeURIComponent(url.pathname)
   const relative = locationPath(/^\/[a-z]:\//i.test(pathname) ? pathname.slice(1) : pathname, location.directory)
-  if (relative === undefined) throw new Error(`${item.uri} lies outside ${location.directory}`)
+  if (relative === undefined) throw new Error(`${item.uri} 超出工作目录 ${location.directory}`)
   return sources.readFile({ path: relative, location })
 }

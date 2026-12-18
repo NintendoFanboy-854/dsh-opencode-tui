@@ -1,19 +1,14 @@
 /**
- * Idiomatic upstream OpenCode TUI builtin feature plugin (`dsh.features`) exposing
- * DeepSeek Harness capabilities that have no native upstream dialog:
- *   - Permission Mode (`dsh.permission`, `/permission`, `/权限`)
- *   - Agent Presets (`dsh.preset`, `/preset`, `/presets`)
- *   - Multi-Agent Team Board (`dsh.team`, `/team`)
- *   - Schedules & Timers (`dsh.schedule`, `/schedule`, `/schedules`)
- *   - Plugin Market (`dsh.market`, `/market`)
- *   - DeepSeek Chat Archive Import (`dsh.import`, `/import`)
- *   - Message Feedback (`dsh.feedback`, `/rate`, `/feedback`, `/反馈`)
- *   - Office & Rendered Images Gallery (`dsh.images`, `/images`)
- *   - Concise `sidebar.content` section matching upstream `SidebarMcp` visual style 1:1
- *
- * Built exclusively from upstream `DialogSelect`, `DialogPrompt`, `DialogConfirm`,
- * `DialogImagePreview`, `useMedia`, `useDialog`, `useToast`, `Plugin.define`,
- * `context.keymap.layer`, and `context.ui.slot` primitives.
+ * DeepSeek Harness TUI 内置功能扩展插件 (`dsh.features`)：
+ *   - 权限审批模式 (`dsh.permission`, `/permission`, `/权限`)
+ *   - 切换代理角色预设 (`dsh.preset`, `/preset`, `/presets`, `/预设`)
+ *   - 多代理协作看板 (`dsh.team`, `/team`, `/团队`)
+ *   - 定时与延时任务 (`dsh.schedule`, `/schedule`, `/schedules`, `/定时`)
+ *   - 插件与扩展市场 (`dsh.market`, `/market`, `/plugins`, `/市场`) — 含已加载 Cordis 扩展包查看标签页
+ *   - 导入历史对话归档 (`dsh.import`, `/import`, `/导入`)
+ *   - 回复质量评价 (`dsh.feedback`, `/rate`, `/feedback`, `/反馈`)
+ *   - 图片与文档画廊 (`dsh.images`, `/images`, `/media`, `/gallery`, `/图片`)
+ *   - 侧边栏状态概览 (`sidebar.content`, 250ms 防抖刷新)
  */
 import { Buffer } from 'node:buffer'
 import { pathToFileURL } from 'node:url'
@@ -32,6 +27,7 @@ import { createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-j
 export const DSH_PLUGIN_ID = 'dsh.features'
 export const DSH_STATE_URL = 'http://dsh.local/api/dsh/state'
 export const DSH_ACTION_URL = 'http://dsh.local/api/dsh/action'
+export const DSH_PLUGINS_URL = 'http://dsh.local/api/plugin'
 export const MAX_FEEDBACK_NOTE_BYTES = 8192
 
 declare global {
@@ -101,6 +97,14 @@ export interface DshMarketIndexEntry {
   readonly error?: string
 }
 
+export interface DshPluginBundleEntry {
+  readonly name: string
+  readonly version?: string
+  readonly official: boolean
+  readonly status: 'active' | 'failed' | 'inactive' | string
+  readonly error?: string
+}
+
 export interface DshRenderedImageEntry {
   readonly id: string
   readonly label: string
@@ -142,6 +146,7 @@ export interface DshStateSnapshot {
   readonly marketPlugins: readonly DshMarketPluginEntry[]
   readonly marketIndexes: readonly DshMarketIndexEntry[]
   readonly marketError: string | null
+  readonly pluginBundles: readonly DshPluginBundleEntry[]
   readonly renderedImages: readonly DshRenderedImageEntry[]
   readonly goal: DshGoalSummary | null
   readonly subagents: readonly DshSubagentSummary[]
@@ -238,8 +243,8 @@ function computeScopeOverlaps(tasks: readonly DshTeamTaskEntry[]): Map<string, s
       for (const leftScope of current.writeScopes) {
         for (const rightScope of peer.writeScopes) {
           if (!scopesOverlap(leftScope, rightScope)) continue
-          const leftMsg = `Overlaps #${peer.id} (${rightScope})`
-          const rightMsg = `Overlaps #${current.id} (${leftScope})`
+          const leftMsg = `与 #${peer.id} 冲突 (${rightScope})`
+          const rightMsg = `与 #${current.id} 冲突 (${leftScope})`
           const leftList = warningsByTask.get(current.id) ?? []
           if (!leftList.includes(leftMsg)) leftList.push(leftMsg)
           warningsByTask.set(current.id, leftList)
@@ -257,22 +262,22 @@ export function formatRenderedImageLabel(raw: Record<string, unknown>, fallbackI
   const sheet = asString(raw.sheet).trim()
   const range = asString(raw.range).trim()
   if (sheet) {
-    return range ? `Sheet "${sheet}" ${range}` : `Sheet "${sheet}"`
+    return range ? `工作表 "${sheet}" ${range}` : `工作表 "${sheet}"`
   }
   const slide = typeof raw.slide === 'number' && Number.isFinite(raw.slide) ? raw.slide : undefined
   const explicitTitle = (asString(raw.label) || asString(raw.title) || asString(raw.name)).trim()
   if (slide !== undefined) {
-    return explicitTitle && !/^slide\s+\d+/i.test(explicitTitle)
-      ? `Slide ${slide} — ${explicitTitle}`
-      : explicitTitle || `Slide ${slide}`
+    return explicitTitle && !/^(?:slide\s+\d+|幻灯片\s*\d+)/i.test(explicitTitle)
+      ? `幻灯片 ${slide} — ${explicitTitle}`
+      : explicitTitle || `幻灯片 ${slide}`
   }
   const page = typeof raw.page === 'number' && Number.isFinite(raw.page) ? raw.page : undefined
   if (page !== undefined) {
-    return explicitTitle && !/^page\s+\d+/i.test(explicitTitle)
-      ? `Page ${page} — ${explicitTitle}`
-      : explicitTitle || `Page ${page}`
+    return explicitTitle && !/^(?:page\s+\d+|第\s*\d+\s*页)/i.test(explicitTitle)
+      ? `第 ${page} 页 — ${explicitTitle}`
+      : explicitTitle || `第 ${page} 页`
   }
-  return explicitTitle || `Rendered Image ${fallbackIndex + 1}`
+  return explicitTitle || `渲染图像 ${fallbackIndex + 1}`
 }
 
 function resolveRenderedImageUri(raw: Record<string, unknown>, mime: string): { uri: string; path?: string } {
@@ -308,6 +313,43 @@ function resolveRenderedImageUri(raw: Record<string, unknown>, mime: string): { 
   return { uri: '' }
 }
 
+function parsePluginBundleRows(rawList: unknown): DshPluginBundleEntry[] {
+  if (!Array.isArray(rawList)) return []
+  return rawList
+    .filter(isRecord)
+    .map((row, idx): DshPluginBundleEntry | undefined => {
+      const sourceRec = isRecord(row.source) ? row.source : undefined
+      const stateRec = isRecord(row.state) ? row.state : undefined
+      const name = (
+        asString(row.name) ||
+        asString(row.id) ||
+        asString(sourceRec?.target) ||
+        `bundle-${idx + 1}`
+      ).trim()
+      if (!name) return undefined
+      const version = (asString(row.version) || asString(sourceRec?.version)).trim() || undefined
+      const official =
+        typeof row.official === 'boolean'
+          ? row.official
+          : sourceRec?.type === 'builtin'
+      const error = (asString(row.error) || asString(stateRec?.error)).trim() || undefined
+      const rawStatus = asString(stateRec?.status) || asString(row.status)
+      const status = error
+        ? 'failed'
+        : row.enabled === false || rawStatus === 'inactive' || rawStatus === 'disabled'
+          ? 'inactive'
+          : rawStatus || 'active'
+      return {
+        name,
+        ...(version ? { version } : {}),
+        official,
+        status,
+        ...(error ? { error } : {}),
+      }
+    })
+    .filter((entry): entry is DshPluginBundleEntry => entry !== undefined)
+}
+
 export function createEmptyDshState(): DshStateSnapshot {
   return {
     permissionMode: 'default',
@@ -322,6 +364,7 @@ export function createEmptyDshState(): DshStateSnapshot {
     marketPlugins: [],
     marketIndexes: [],
     marketError: null,
+    pluginBundles: [],
     renderedImages: [],
     goal: null,
     subagents: [],
@@ -388,7 +431,7 @@ export function normalizeDshState(payload: unknown): DshStateSnapshot {
     .filter(isRecord)
     .map((row, idx): DshTeamTaskEntry => ({
       id: (asString(row.id) || String(idx + 1)).trim(),
-      title: (asString(row.title) || asString(row.subject) || `Task ${idx + 1}`).trim(),
+      title: (asString(row.title) || asString(row.subject) || `任务 ${idx + 1}`).trim(),
       description: asString(row.description).trim(),
       status: (asString(row.status) || 'pending').trim(),
       ready: Boolean(row.ready),
@@ -436,7 +479,7 @@ export function normalizeDshState(payload: unknown): DshStateSnapshot {
       asString(row.scheduledAtLocal).trim() ||
       asString(row.scheduledAt).trim() ||
       asString(row.kind).trim() ||
-      'scheduled'
+      '定时'
     const status = (asString(row.status) || (row.enabled === false ? 'paused' : 'active')).trim()
     const enabled =
       typeof row.enabled === 'boolean'
@@ -510,6 +553,10 @@ export function normalizeDshState(payload: unknown): DshStateSnapshot {
     (asString(unwrapped.marketError) || asString(fleet?.marketError)).trim() || null
   const marketError = explicitMarketError ?? (indexErrors.length > 0 ? indexErrors.join('; ') : null)
 
+  const pluginBundles = parsePluginBundleRows(
+    Array.isArray(unwrapped.pluginBundles) ? unwrapped.pluginBundles : fleet?.pluginBundles,
+  )
+
   const rawImages = Array.isArray(unwrapped.renderedImages)
     ? unwrapped.renderedImages
     : isRecord(unwrapped.imagePreview) && Array.isArray(unwrapped.imagePreview.items)
@@ -523,11 +570,16 @@ export function normalizeDshState(payload: unknown): DshStateSnapshot {
       const resolved = resolveRenderedImageUri(row, mime)
       if (!resolved.uri) return undefined
       const label = formatRenderedImageLabel(row, idx)
+      const rawCat = asString(row.category).trim()
       const category =
-        asString(row.category).trim() ||
-        (row.sheet || row.slide || row.page || asString(row.sourceTool) === 'document_render'
-          ? 'Office & Document Render'
-          : 'Rendered Media')
+        rawCat === 'Office & Document Render'
+          ? '文档与表格页面渲染'
+          : rawCat === 'Rendered Media'
+            ? '会话生成图像'
+            : rawCat ||
+              (row.sheet || row.slide || row.page || asString(row.sourceTool) === 'document_render'
+                ? '文档与表格页面渲染'
+                : '会话生成图像')
       return {
         id: (asString(row.id) || `dsh-img-${idx + 1}`).trim(),
         label,
@@ -579,7 +631,7 @@ export function normalizeDshState(payload: unknown): DshStateSnapshot {
 
   const subagents: DshSubagentSummary[] = rawSubagents.filter(isRecord).map((row, idx) => ({
     id: (asString(row.sessionId) || asString(row.id) || `sub-${idx + 1}`).trim(),
-    name: (asString(row.label) || asString(row.name) || `subagent-${idx + 1}`).trim(),
+    name: (asString(row.label) || asString(row.name) || `子代理-${idx + 1}`).trim(),
     status: (asString(row.status) || 'running').trim(),
     role: asString(row.role).trim() || undefined,
   }))
@@ -597,6 +649,7 @@ export function normalizeDshState(payload: unknown): DshStateSnapshot {
     marketPlugins,
     marketIndexes,
     marketError,
+    pluginBundles,
     renderedImages,
     goal: goal && goal.objective ? goal : null,
     subagents,
@@ -607,10 +660,23 @@ export async function fetchDshState(customFetch?: typeof globalThis.fetch): Prom
   const response = await dshFetch(DSH_STATE_URL, { method: 'GET' }, customFetch)
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
-    throw new Error(detail || `Failed to load DSH state (HTTP ${response.status})`)
+    throw new Error(detail || `加载扩展状态失败 (HTTP ${response.status})`)
   }
   const body = await response.json().catch(() => ({}))
   return normalizeDshState(body)
+}
+
+async function fetchCordisPluginBundles(customFetch?: typeof globalThis.fetch): Promise<DshPluginBundleEntry[]> {
+  try {
+    const response = await dshFetch(DSH_PLUGINS_URL, { method: 'GET' }, customFetch)
+    if (!response.ok) return []
+    const body = await response.json().catch(() => ({}))
+    if (Array.isArray(body)) return parsePluginBundleRows(body)
+    if (isRecord(body) && Array.isArray(body.data)) return parsePluginBundleRows(body.data)
+    return []
+  } catch {
+    return []
+  }
 }
 
 function extractActionError(body: unknown, status: number): string {
@@ -621,7 +687,7 @@ function extractActionError(body: unknown, status: number): string {
     }
     if (typeof body.message === 'string' && body.message.trim()) return body.message.trim()
   }
-  return `Action failed (HTTP ${status})`
+  return `操作失败 (HTTP ${status})`
 }
 
 export async function dispatchDshAction<T = unknown>(
@@ -722,26 +788,26 @@ const PERMISSION_MODES: ReadonlyArray<{
 }> = [
   {
     value: 'default',
-    title: 'Default (Ask on write & shell)',
-    description: 'Prompt for confirmation before workspace edits or shell execution',
+    title: '默认模式（修改与命令均需确认）',
+    description: '在修改工作区文件或执行终端命令前弹出确认提示',
     aliases: ['ask', 'workspace-write'],
   },
   {
     value: 'accept-edits',
-    title: 'Accept Edits',
-    description: 'Auto-approve workspace file edits while still asking on shell commands',
+    title: '自动批准文件编辑',
+    description: '自动允许工作区文件读写修改，执行终端命令时仍需确认',
     aliases: ['auto'],
   },
   {
     value: 'plan-only',
-    title: 'Plan Only (Read-only)',
-    description: 'Read-only inspection and planning with mutating tools blocked',
+    title: '仅规划只读模式',
+    description: '仅允许只读检索与方案规划，拦截所有写入与命令工具',
     aliases: ['read-only', 'readonly'],
   },
   {
     value: 'bypass',
-    title: 'Bypass / Full Access',
-    description: 'Unrestricted tool and shell execution without approval prompts',
+    title: '完全放行模式（跳过审批）',
+    description: '无限制执行文件修改与终端命令，不弹出权限确认',
     aliases: ['full-access', 'danger-full-access'],
   },
 ]
@@ -752,6 +818,17 @@ function canonicalizePermissionValue(mode: string): string {
     if (item.value === clean || item.aliases?.includes(clean)) return item.value
   }
   return clean || 'default'
+}
+
+function formatTaskStatusLabel(status: string): string {
+  const clean = status.toLowerCase()
+  if (clean === 'pending') return '待执行'
+  if (clean === 'in_progress' || clean === 'running') return '进行中'
+  if (clean === 'completed' || clean === 'complete') return '已完成'
+  if (clean === 'paused') return '已暂停'
+  if (clean === 'blocked') return '受阻'
+  if (clean === 'failed' || clean === 'error') return '异常'
+  return status
 }
 
 export function DshPermissionDialog(props: {
@@ -765,23 +842,23 @@ export function DshPermissionDialog(props: {
   const [busy, setBusy] = createSignal(false)
 
   const currentMode = createMemo(() => canonicalizePermissionValue(state().permissionMode))
-  const toolCountLabel = createMemo(() => `${state().registeredToolNames.length} active tools`)
+  const toolCountLabel = createMemo(() => `已加载 ${state().registeredToolNames.length} 个工具`)
 
   const options = createMemo<DialogSelectOption<string>[]>(() =>
     PERMISSION_MODES.map((item) => ({
       title: item.title,
       value: item.value,
       description: item.description,
-      searchText: `${item.value} ${(item.aliases ?? []).join(' ')}`,
-      footer: item.value === currentMode() ? `active · ${toolCountLabel()}` : toolCountLabel(),
+      searchText: `${item.value} ${item.title} ${(item.aliases ?? []).join(' ')}`,
+      footer: item.value === currentMode() ? `当前启用 · ${toolCountLabel()}` : toolCountLabel(),
     })),
   )
 
   return (
     <DialogSelect
-      title={`Permission Mode (${toolCountLabel()})`}
-      description={`${toolCountLabel()} registered on active agent`}
-      placeholder="Filter permission modes"
+      title={`权限审批模式（${toolCountLabel()}）`}
+      description={`当前代理会话共注册 ${state().registeredToolNames.length} 个可用工具`}
+      placeholder="筛选权限审批模式"
       options={options()}
       current={currentMode()}
       locked={busy()}
@@ -796,14 +873,14 @@ export function DshPermissionDialog(props: {
         )
           .then((res) => {
             if (!res.ok) {
-              toast.show({ variant: 'error', title: 'Permission Mode', message: res.error ?? 'Failed to update mode' })
+              toast.show({ variant: 'error', title: '权限模式', message: res.error ?? '更新权限模式失败' })
               return
             }
             if (res.state) setState(res.state)
             toast.show({
               variant: 'success',
-              title: 'Permission Mode',
-              message: res.message ?? `Permission mode set to ${option.value}`,
+              title: '权限模式',
+              message: res.message ?? `已切换权限模式为 ${option.title}`,
             })
             dialog.clear()
           })
@@ -826,14 +903,13 @@ export function DshPresetDialog(props: {
   const options = createMemo<DialogSelectOption<string>[]>(() =>
     state().presets.map((preset) => {
       const isCurrent = state().activePreset === preset.name
-      const lockBadge = state().presetLocked ? '[Locked after Turn 1]' : undefined
+      const lockBadge = state().presetLocked ? '[首轮对话后已锁定]' : undefined
       return {
         title: preset.title,
         value: preset.name,
         description: [preset.description, lockBadge].filter(Boolean).join(' '),
-        searchText: `${preset.name} ${preset.description ?? ''}`,
-        footer:
-          lockBadge ?? (isCurrent ? 'active' : undefined),
+        searchText: `${preset.name} ${preset.title} ${preset.description ?? ''}`,
+        footer: lockBadge ?? (isCurrent ? '当前启用' : undefined),
         footerColor: state().presetLocked ? theme.text.feedback.warning.base : theme.text.muted,
       }
     }),
@@ -841,34 +917,34 @@ export function DshPresetDialog(props: {
 
   return (
     <DialogSelect
-      title={state().presetLocked ? 'Agent Presets [Locked after Turn 1]' : 'Agent Presets'}
+      title={state().presetLocked ? '代理预设 [首轮对话后已锁定]' : '代理预设'}
       description={
         state().presetLocked
-          ? '[Locked after Turn 1] Create a new session to change the agent preset.'
-          : 'Select an agent preset for this session'
+          ? '会话进入首轮对话后已锁定代理预设；如需切换请使用 /new 新建会话。'
+          : '为当前会话选择代理角色预设'
       }
-      placeholder="Search presets"
+      placeholder="搜索代理预设"
       options={options()}
       current={state().activePreset}
       locked={busy()}
       emptyView={
         <box paddingLeft={4} paddingRight={4} paddingTop={1} paddingBottom={1}>
           <text fg={theme.text.muted}>
-            {state().presetLocked ? 'No presets configured [Locked after Turn 1]' : 'No presets configured'}
+            {state().presetLocked ? '暂无可用代理预设 [首轮对话后已锁定]' : '暂无已配置的代理预设'}
           </text>
         </box>
       }
       footer={
         state().presetLocked ? (
-          <text fg={theme.text.feedback.warning.base}>[Locked after Turn 1]</text>
+          <text fg={theme.text.feedback.warning.base}>[首轮对话后已锁定]</text>
         ) : undefined
       }
       onSelect={(option) => {
         if (state().presetLocked) {
           toast.show({
             variant: 'warning',
-            title: 'Agent Presets',
-            message: 'Presets are [Locked after Turn 1]; start a new session to switch presets.',
+            title: '代理预设已锁定',
+            message: '首轮对话开始后无法更改预设，请新建会话后再切换。',
           })
           return
         }
@@ -881,14 +957,14 @@ export function DshPresetDialog(props: {
         )
           .then((res) => {
             if (!res.ok) {
-              toast.show({ variant: 'error', title: 'Agent Presets', message: res.error ?? 'Failed to select preset' })
+              toast.show({ variant: 'error', title: '代理预设', message: res.error ?? '切换代理预设失败' })
               return
             }
             if (res.state) setState(res.state)
             toast.show({
               variant: 'success',
-              title: 'Agent Presets',
-              message: res.message ?? `Activated preset ${option.value}`,
+              title: '代理预设',
+              message: res.message ?? `已启用代理预设 ${option.title}`,
             })
             dialog.clear()
           })
@@ -911,13 +987,14 @@ export function DshTeamDialog(props: {
 
   const options = createMemo<DialogSelectOption<string>[]>(() =>
     state().team.map((task) => {
-      const scopeLabel = task.writeScopes.length > 0 ? `scopes: ${task.writeScopes.join(', ')}` : 'scopes: none'
-      const ownerLabel = task.ownerName ? `owner: ${task.ownerName}` : 'owner: unassigned'
+      const scopeLabel = task.writeScopes.length > 0 ? `写入范围: ${task.writeScopes.join(', ')}` : '写入范围: 未指定'
+      const ownerLabel = task.ownerName ? `负责人: ${task.ownerName}` : '负责人: 未分配'
       const warnLabel =
         task.writeScopeWarnings.length > 0
-          ? `scope overlap: ${task.writeScopeWarnings.join('; ')}`
+          ? `范围冲突: ${task.writeScopeWarnings.join('; ')}`
           : undefined
-      const readyTag = task.ready ? ' [ready]' : ''
+      const readyTag = task.ready ? ' [可就绪]' : ''
+      const statusText = formatTaskStatusLabel(task.status)
       return {
         title: `#${task.id} ${task.title}`,
         value: task.id,
@@ -925,8 +1002,8 @@ export function DshTeamDialog(props: {
         searchText: `${task.id} ${task.title} ${task.ownerName ?? ''} ${task.writeScopes.join(' ')} ${task.status}`,
         footer:
           task.writeScopeWarnings.length > 0
-            ? `${task.status}${readyTag} · overlap warning`
-            : `${task.status}${readyTag}`,
+            ? `${statusText}${readyTag} · 写入范围冲突`
+            : `${statusText}${readyTag}`,
         footerColor:
           task.writeScopeWarnings.length > 0
             ? theme.text.feedback.warning.base
@@ -939,19 +1016,19 @@ export function DshTeamDialog(props: {
 
   const warningSummary = createMemo(() =>
     state().writeScopeWarnings.length > 0
-      ? `Write-scope overlap: ${state().writeScopeWarnings.join(' | ')}`
+      ? `写入范围冲突告警: ${state().writeScopeWarnings.join(' | ')}`
       : undefined,
   )
 
   return (
     <DialogSelect
-      title="Multi-Agent Team Board"
+      title="多代理协作看板"
       description={warningSummary()}
-      placeholder="Filter team tasks by ID, title, owner, or write scope"
+      placeholder="按任务编号、标题、负责人或写入范围筛选"
       options={options()}
       emptyView={
         <box paddingLeft={4} paddingRight={4} paddingTop={1} paddingBottom={1}>
-          <text fg={theme.text.muted}>No multi-agent team tasks recorded</text>
+          <text fg={theme.text.muted}>当前暂无多代理协作任务</text>
         </box>
       }
       footer={
@@ -965,11 +1042,11 @@ export function DshTeamDialog(props: {
         {
           command: 'dsh.team.refresh',
           bind: 'ctrl+r',
-          title: 'refresh',
+          title: '刷新',
           selection: 'none',
           onTrigger: () => {
             void reload().then(() => {
-              toast.show({ variant: 'info', title: 'Team Board', message: 'Refreshed team tasks' })
+              toast.show({ variant: 'info', title: '协作看板', message: '已刷新团队任务状态' })
             })
           },
         },
@@ -979,11 +1056,11 @@ export function DshTeamDialog(props: {
         if (!task) return
         toast.show({
           variant: task.writeScopeWarnings.length > 0 ? 'warning' : 'info',
-          title: `Task #${task.id} (${task.status}${task.ready ? ' [ready]' : ''})`,
+          title: `任务 #${task.id}（${formatTaskStatusLabel(task.status)}${task.ready ? ' · 可就绪' : ''}）`,
           message:
             task.writeScopeWarnings.length > 0
               ? `${task.title} — ${task.writeScopeWarnings.join('; ')}`
-              : `${task.title} (${task.ownerName ?? 'unassigned'})`,
+              : `${task.title}（${task.ownerName ?? '未分配负责人'}）`,
         })
       }}
     />
@@ -1037,15 +1114,15 @@ export function DshScheduleCreatePrompt(props: {
 
   return (
     <DialogPrompt
-      title="Create Schedule"
-      subtitle="Format: <cron or delay> | <prompt>"
-      placeholder="*/15 * * * * | Run test suite"
+      title="新建定时任务"
+      subtitle="格式：<cron 表达式或延时> | <执行指令>"
+      placeholder="*/15 * * * * | 运行测试套件并汇报结果"
       busy={busy()}
-      busyText="Creating schedule…"
+      busyText="正在创建定时任务…"
       description={() => (
         <box>
           <text fg={theme.text.muted}>
-            Enter `&lt;cron|delay&gt; | &lt;prompt&gt;` (for example `10m | Check deployment` or `0 9 * * * | Daily summary`).
+            请输入 `&lt;cron|延时&gt; | &lt;指令&gt;`（例如 `10m | 检查部署状态` 或 `0 9 * * * | 生成每日摘要`）。
           </text>
           <Show when={errorText()}>
             {(err) => <text fg={theme.text.feedback.error.base}>{err()}</text>}
@@ -1056,9 +1133,9 @@ export function DshScheduleCreatePrompt(props: {
       onConfirm={(value) => {
         const parsed = parseScheduleInput(value)
         if (!parsed) {
-          const msg = 'Use "<cron or delay> | <prompt>" (e.g. "10m | Check build").'
+          const msg = '请使用 "<cron 或延时> | <执行指令>" 格式（例如 "10m | 检查构建状态"）。'
           setErrorText(msg)
-          toast.show({ variant: 'error', title: 'Create Schedule', message: msg })
+          toast.show({ variant: 'error', title: '新建定时任务', message: msg })
           return
         }
         setBusy(true)
@@ -1066,15 +1143,15 @@ export function DshScheduleCreatePrompt(props: {
         void dispatchDshAction('createSchedule', parsed, props.customFetch)
           .then((res) => {
             if (!res.ok) {
-              const msg = res.error ?? 'Failed to create schedule'
+              const msg = res.error ?? '创建定时任务失败'
               setErrorText(msg)
-              toast.show({ variant: 'error', title: 'Create Schedule', message: msg })
+              toast.show({ variant: 'error', title: '新建定时任务', message: msg })
               return
             }
             toast.show({
               variant: 'success',
-              title: 'Schedules',
-              message: res.message ?? `Created schedule (${parsed.schedule})`,
+              title: '定时任务',
+              message: res.message ?? `已创建定时任务 (${parsed.schedule})`,
             })
             props.onDone(res.state)
           })
@@ -1125,15 +1202,15 @@ export function DshScheduleDialog(props: {
     )
       .then(async (res) => {
         if (!res.ok) {
-          toast.show({ variant: 'error', title: 'Schedules', message: res.error ?? 'Failed to toggle schedule' })
+          toast.show({ variant: 'error', title: '定时任务', message: res.error ?? '切换定时任务状态失败' })
           return
         }
         if (res.state) setState(res.state)
         else await reload()
         toast.show({
           variant: 'success',
-          title: 'Schedules',
-          message: res.message ?? `${target.enabled ? 'Paused' : 'Enabled'} schedule ${target.id}`,
+          title: '定时任务',
+          message: res.message ?? `已${target.enabled ? '暂停' : '启用'}定时任务 ${target.id}`,
         })
       })
       .finally(() => setBusy(false))
@@ -1145,23 +1222,23 @@ export function DshScheduleDialog(props: {
     const snapshot = state()
     dialog.replace(() => (
       <DialogConfirm
-        title="Delete Schedule"
-        message={`Delete schedule "${target.schedule}" (${target.prompt})?`}
-        label={{ confirm: 'Delete', cancel: 'Cancel' }}
+        title="删除定时任务"
+        message={`确认删除定时任务 "${target.schedule}"（${target.prompt}）？`}
+        label={{ confirm: '删除', cancel: '取消' }}
         onCancel={() => {
           dialog.replace(() => <DshScheduleDialog customFetch={props.customFetch} initialState={snapshot} />)
         }}
         onConfirm={() => {
           void dispatchDshAction('deleteSchedule', { id: target.id }, props.customFetch).then((res) => {
             if (!res.ok) {
-              toast.show({ variant: 'error', title: 'Schedules', message: res.error ?? 'Failed to delete schedule' })
+              toast.show({ variant: 'error', title: '定时任务', message: res.error ?? '删除定时任务失败' })
               dialog.replace(() => <DshScheduleDialog customFetch={props.customFetch} initialState={snapshot} />)
               return
             }
             toast.show({
               variant: 'success',
-              title: 'Schedules',
-              message: res.message ?? `Deleted schedule ${target.id}`,
+              title: '定时任务',
+              message: res.message ?? `已删除定时任务 ${target.id}`,
             })
             dialog.replace(() => <DshScheduleDialog customFetch={props.customFetch} initialState={res.state} />)
           })
@@ -1174,35 +1251,39 @@ export function DshScheduleDialog(props: {
     loading()
       ? []
       : [
-    ...state().schedules.map((sched): DialogSelectOption<string> => ({
-      title: `${sched.schedule} — ${sched.prompt}`,
-      value: sched.id,
-      category: 'Active & Paused Schedules',
-      description: [
-        sched.enabled ? 'enabled' : 'disabled',
-        sched.lastFiredStatus ? `last fired: ${sched.lastFiredStatus}` : undefined,
-      ]
-        .filter(Boolean)
-        .join(' · '),
-      searchText: `${sched.id} ${sched.schedule} ${sched.prompt} ${sched.status}`,
-      footer: [sched.enabled ? 'enabled' : 'paused', sched.lastFiredStatus ? `last: ${sched.lastFiredStatus}` : undefined]
-        .filter(Boolean)
-        .join(' · '),
-      footerColor: sched.enabled ? theme.text.feedback.success.base : theme.text.muted,
-    })),
-    {
-      title: '+ Create new schedule…',
-      value: CREATE_SCHEDULE_SENTINEL,
-      category: 'Actions',
-      description: 'Add a cron expression or delay timer prompt',
-      footer: 'ctrl+a',
-    },
-  ])
+          ...state().schedules.map((sched): DialogSelectOption<string> => ({
+            title: `${sched.schedule} — ${sched.prompt}`,
+            value: sched.id,
+            category: '已配置的定时任务',
+            description: [
+              sched.enabled ? '已启用' : '已暂停',
+              sched.lastFiredStatus ? `上次触发: ${sched.lastFiredStatus}` : undefined,
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            searchText: `${sched.id} ${sched.schedule} ${sched.prompt} ${sched.status}`,
+            footer: [
+              sched.enabled ? '已启用' : '已暂停',
+              sched.lastFiredStatus ? `上次: ${sched.lastFiredStatus}` : undefined,
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            footerColor: sched.enabled ? theme.text.feedback.success.base : theme.text.muted,
+          })),
+          {
+            title: '+ 新建定时或延时任务…',
+            value: CREATE_SCHEDULE_SENTINEL,
+            category: '操作',
+            description: '添加 Cron 周期表达式或延时提醒指令',
+            footer: 'ctrl+a',
+          },
+        ],
+  )
 
   return (
     <DialogSelect
-      title="Schedules & Timers"
-      placeholder="Filter schedules or select + Create new schedule"
+      title="定时与延时任务"
+      placeholder="筛选定时任务，或选择“+ 新建定时或延时任务”"
       options={options()}
       locked={busy()}
       preserveSelection={true}
@@ -1210,21 +1291,21 @@ export function DshScheduleDialog(props: {
         {
           command: 'dsh.schedule.create',
           bind: 'ctrl+a',
-          title: 'new',
+          title: '新建',
           selection: 'none',
           onTrigger: openCreatePrompt,
         },
         {
           command: 'dsh.schedule.toggle',
           bind: 'ctrl+t',
-          title: 'toggle',
+          title: '启用/暂停',
           disabled: (opt) => !opt || opt.value === CREATE_SCHEDULE_SENTINEL,
           onTrigger: (opt) => toggleSchedule(opt.value),
         },
         {
           command: 'dsh.schedule.delete',
           bind: 'ctrl+d',
-          title: 'delete',
+          title: '删除',
           side: 'right',
           disabled: (opt) => !opt || opt.value === CREATE_SCHEDULE_SENTINEL,
           onTrigger: (opt) => confirmDeleteSchedule(opt.value),
@@ -1242,6 +1323,9 @@ export function DshScheduleDialog(props: {
 }
 
 const EDIT_MARKET_INDEXES_SENTINEL = '__edit_market_indexes__'
+const SWITCH_TO_BUNDLES_SENTINEL = '__switch_to_bundles__'
+const SWITCH_TO_MARKET_SENTINEL = '__switch_to_market__'
+const BUNDLE_ITEM_PREFIX = 'bundle::'
 
 export function DshMarketIndexesPrompt(props: {
   initialUrls: readonly string[]
@@ -1255,15 +1339,15 @@ export function DshMarketIndexesPrompt(props: {
 
   return (
     <DialogPrompt
-      title="Plugin Market Indexes"
-      subtitle="Comma-separated index URLs"
+      title="配置插件市场索引地址"
+      subtitle="多个索引 URL 请使用英文逗号分隔"
       value={props.initialUrls.join(', ')}
       placeholder="https://registry.example.com/plugins.json"
       busy={busy()}
-      busyText="Updating market indexes…"
+      busyText="正在保存索引地址…"
       description={() => (
         <box>
-          <text fg={theme.text.muted}>Enter one or more plugin market index URLs separated by commas.</text>
+          <text fg={theme.text.muted}>请输入一个或多个插件市场索引 JSON 地址（以逗号或换行分隔）。</text>
           <Show when={errorText()}>
             {(err) => <text fg={theme.text.feedback.error.base}>{err()}</text>}
           </Show>
@@ -1280,15 +1364,15 @@ export function DshMarketIndexesPrompt(props: {
         void dispatchDshAction('setPluginMarketIndexes', { urls, indexes: urls }, props.customFetch)
           .then((res) => {
             if (!res.ok) {
-              const msg = res.error ?? 'Failed to update market indexes'
+              const msg = res.error ?? '更新市场索引地址失败'
               setErrorText(msg)
-              toast.show({ variant: 'error', title: 'Plugin Market', message: msg })
+              toast.show({ variant: 'error', title: '插件市场', message: msg })
               return
             }
             toast.show({
               variant: 'success',
-              title: 'Plugin Market',
-              message: res.message ?? `Configured ${urls.length} market index URL(s)`,
+              title: '插件市场',
+              message: res.message ?? `已保存 ${urls.length} 个市场索引地址`,
             })
             props.onDone(res.state)
           })
@@ -1301,21 +1385,37 @@ export function DshMarketIndexesPrompt(props: {
 export function DshMarketDialog(props: {
   customFetch?: typeof globalThis.fetch
   initialState?: DshStateSnapshot
+  initialTab?: 'market' | 'bundles'
 }) {
   const dialog = useDialog()
   const toast = useToast()
   const theme = useTheme().surface('dialog')
   const [state, setState] = createSignal<DshStateSnapshot>(props.initialState ?? createEmptyDshState())
+  const [extraBundles, setExtraBundles] = createSignal<readonly DshPluginBundleEntry[]>([])
+  const [activeTab, setActiveTab] = createSignal<'market' | 'bundles'>(props.initialTab ?? 'market')
   const [searching, setSearching] = createSignal(false)
   const [installingKey, setInstallingKey] = createSignal<string | null>(null)
   const [marketErr, setMarketErr] = createSignal<string | null>(props.initialState?.marketError ?? null)
 
+  const mergedBundles = createMemo<readonly DshPluginBundleEntry[]>(() => {
+    const byName = new Map<string, DshPluginBundleEntry>()
+    for (const item of state().pluginBundles) byName.set(item.name, item)
+    for (const item of extraBundles()) {
+      if (!byName.has(item.name)) byName.set(item.name, item)
+    }
+    return [...byName.values()]
+  })
+
   const runSearchOnce = async (query = '') => {
     setSearching(true)
     try {
-      const res = await dispatchDshAction('searchPluginMarket', { query }, props.customFetch)
+      const [res, fetchedBundles] = await Promise.all([
+        dispatchDshAction('searchPluginMarket', { query }, props.customFetch),
+        fetchCordisPluginBundles(props.customFetch),
+      ])
+      setExtraBundles(fetchedBundles)
       if (!res.ok) {
-        setMarketErr(res.error ?? 'Market search failed')
+        setMarketErr(res.error ?? '搜索插件市场失败')
       }
       if (res.state) {
         setState(res.state)
@@ -1351,6 +1451,7 @@ export function DshMarketDialog(props: {
             <DshMarketDialog
               customFetch={props.customFetch}
               initialState={nextState ?? state()}
+              initialTab={activeTab()}
             />
           ))
         }}
@@ -1358,28 +1459,80 @@ export function DshMarketDialog(props: {
     ))
   }
 
-  const options = createMemo<DialogSelectOption<string>[]>(() =>
-    state().marketPlugins.map((row) => ({
+  const options = createMemo<DialogSelectOption<string>[]>(() => {
+    const bundles = mergedBundles()
+    if (activeTab() === 'bundles') {
+      return [
+        {
+          title: '← 返回插件市场列表',
+          value: SWITCH_TO_MARKET_SENTINEL,
+          category: '视图切换',
+          description: '切回在线插件市场搜索与安装列表',
+          footer: 'ctrl+b',
+        },
+        ...bundles.map((bundle): DialogSelectOption<string> => ({
+          title: bundle.version ? `${bundle.name} (${bundle.version})` : bundle.name,
+          value: `${BUNDLE_ITEM_PREFIX}${bundle.name}`,
+          category: bundle.official ? '内置 Cordis 扩展包' : '外部 Cordis 扩展包',
+          description: bundle.error
+            ? `加载异常: ${bundle.error}`
+            : bundle.official
+              ? '运行时官方内置扩展包'
+              : '已挂载扩展包',
+          searchText: `${bundle.name} ${bundle.version ?? ''} ${bundle.official ? '内置 official' : 'package'} ${bundle.status}`,
+          footer: bundle.status === 'failed' ? '异常' : bundle.status === 'inactive' ? '已停用' : '运行中',
+          footerColor:
+            bundle.status === 'failed'
+              ? theme.text.feedback.error.base
+              : bundle.status === 'inactive'
+                ? theme.text.muted
+                : theme.text.feedback.success.base,
+        })),
+      ]
+    }
+
+    const marketItems: DialogSelectOption<string>[] = state().marketPlugins.map((row) => ({
       title: `${row.name} (${row.version})`,
       value: `${row.name}::${row.registry ?? ''}::${row.indexUrl}`,
-      category: row.installed ? 'Installed' : 'Available',
-      description: [row.description, row.registry ? `registry: ${row.registry}` : undefined]
+      category: row.installed ? '已安装插件' : '可安装插件',
+      description: [row.description, row.registry ? `镜像源: ${row.registry}` : undefined]
         .filter(Boolean)
         .join(' · '),
       searchText: `${row.name} ${row.title} ${row.version} ${row.registry ?? ''} ${row.description}`,
       footer:
         installingKey() === row.name
-          ? 'installing…'
-          : [row.installed ? 'installed' : 'install', row.registry].filter(Boolean).join(' · '),
+          ? '正在安装…'
+          : [row.installed ? '已安装' : '回车安装', row.registry].filter(Boolean).join(' · '),
       footerColor: row.installed ? theme.text.feedback.success.base : theme.text.muted,
-    })),
-  )
+    }))
+
+    if (bundles.length > 0) {
+      marketItems.push({
+        title: `查看已加载的 Cordis 扩展包（共 ${bundles.length} 个）…`,
+        value: SWITCH_TO_BUNDLES_SENTINEL,
+        category: '运行时扩展包',
+        description: '检视当前会话已激活的 Cordis 扩展包状态与版本',
+        searchText: 'plugins bundles cordis 扩展包 已加载',
+        footer: 'ctrl+b',
+      })
+    }
+
+    return marketItems
+  })
 
   return (
     <DialogSelect
-      title="Plugin Market"
-      description={marketErr() ?? undefined}
-      placeholder="Search market plugins (ctrl+u to edit index URLs)"
+      title={
+        activeTab() === 'bundles'
+          ? `已加载扩展包（共 ${mergedBundles().length} 个）`
+          : '插件与扩展市场'
+      }
+      description={activeTab() === 'market' ? (marketErr() ?? undefined) : '当前运行时已激活的 Cordis 扩展包清单'}
+      placeholder={
+        activeTab() === 'bundles'
+          ? '搜索已加载扩展包（ctrl+b 返回插件市场）'
+          : '搜索插件（ctrl+b 查看已加载扩展包，ctrl+u 配置索引地址）'
+      }
       options={options()}
       locked={installingKey() !== null}
       preserveSelection={true}
@@ -1387,19 +1540,23 @@ export function DshMarketDialog(props: {
         <box paddingLeft={4} paddingRight={4} paddingTop={1} paddingBottom={1} gap={1}>
           <Show
             when={!searching()}
-            fallback={<text fg={theme.text.muted}>Searching plugin market…</text>}
+            fallback={<text fg={theme.text.muted}>正在检索插件市场与扩展列表…</text>}
           >
             <Show
               when={marketErr()}
-              fallback={<text fg={theme.text.muted}>No market plugins found. Press ctrl+u to configure index URLs.</text>}
+              fallback={
+                <text fg={theme.text.muted}>
+                  暂无可用市场插件。按 ctrl+u 配置市场索引地址，或按 ctrl+b 查看已加载扩展包。
+                </text>
+              }
             >
-              {(err) => <text fg={theme.text.feedback.error.base}>Market error: {err()}</text>}
+              {(err) => <text fg={theme.text.feedback.error.base}>市场索引错误: {err()}</text>}
             </Show>
           </Show>
         </box>
       }
       footer={
-        marketErr() ? (
+        activeTab() === 'market' && marketErr() ? (
           <text fg={theme.text.feedback.error.base} wrapMode="none" truncate>
             {marketErr()}
           </text>
@@ -1407,16 +1564,25 @@ export function DshMarketDialog(props: {
       }
       actions={[
         {
+          command: 'dsh.market.bundles',
+          bind: 'ctrl+b',
+          title: activeTab() === 'bundles' ? '插件市场' : `已加载扩展 (${mergedBundles().length})`,
+          selection: 'none',
+          onTrigger: () => {
+            setActiveTab((tab) => (tab === 'bundles' ? 'market' : 'bundles'))
+          },
+        },
+        {
           command: 'dsh.market.indexes',
           bind: 'ctrl+u',
-          title: 'edit indexes',
+          title: '索引源',
           selection: 'none',
           onTrigger: openIndexesPrompt,
         },
         {
           command: 'dsh.market.refresh',
           bind: 'ctrl+r',
-          title: 'refresh',
+          title: '刷新',
           selection: 'none',
           disabled: searching(),
           onTrigger: () => {
@@ -1425,8 +1591,29 @@ export function DshMarketDialog(props: {
         },
       ]}
       onSelect={(option) => {
+        if (option.value === SWITCH_TO_BUNDLES_SENTINEL) {
+          setActiveTab('bundles')
+          return
+        }
+        if (option.value === SWITCH_TO_MARKET_SENTINEL) {
+          setActiveTab('market')
+          return
+        }
         if (option.value === EDIT_MARKET_INDEXES_SENTINEL) {
           openIndexesPrompt()
+          return
+        }
+        if (option.value.startsWith(BUNDLE_ITEM_PREFIX)) {
+          const bundleName = option.value.slice(BUNDLE_ITEM_PREFIX.length)
+          const bundle = mergedBundles().find((item) => item.name === bundleName)
+          if (!bundle) return
+          toast.show({
+            variant: bundle.status === 'failed' ? 'error' : 'info',
+            title: bundle.name,
+            message: bundle.error
+              ? `状态异常：${bundle.error}`
+              : `${bundle.official ? '官方内置扩展' : '外部扩展包'}${bundle.version ? ` v${bundle.version}` : ''}（${bundle.status === 'inactive' ? '已停用' : '运行正常'}）`,
+          })
           return
         }
         const row = state().marketPlugins.find(
@@ -1448,9 +1635,9 @@ export function DshMarketDialog(props: {
         )
           .then(async (res) => {
             if (!res.ok) {
-              const msg = res.error ?? `Failed to install ${row.name}`
+              const msg = res.error ?? `安装插件 ${row.name} 失败`
               setMarketErr(msg)
-              toast.show({ variant: 'error', title: 'Plugin Market', message: msg })
+              toast.show({ variant: 'error', title: '插件市场', message: msg })
               return
             }
             if (res.state) setState(res.state)
@@ -1460,8 +1647,8 @@ export function DshMarketDialog(props: {
             }
             toast.show({
               variant: 'success',
-              title: 'Plugin Market',
-              message: res.message ?? `Installed ${row.name}@${row.version}`,
+              title: '插件市场',
+              message: res.message ?? `已安装 ${row.name}@${row.version}`,
             })
           })
           .finally(() => setInstallingKey(null))
@@ -1482,15 +1669,15 @@ export function DshImportDialog(props: {
 
   return (
     <DialogPrompt
-      title="Import DeepSeek Chat Archive"
-      subtitle="Provide a DeepSeek chat export .zip archive path"
+      title="导入 DeepSeek 历史对话归档"
+      subtitle="输入 DeepSeek 导出的 .zip 对话归档本地文件路径"
       value={props.initialPath}
       placeholder="/path/to/deepseek-chat-export.zip"
       busy={busy()}
-      busyText="Importing archive…"
+      busyText="正在导入历史对话归档…"
       description={() => (
         <box>
-          <text fg={theme.text.muted}>Enter the local filesystem path to a `.zip` DeepSeek chat archive.</text>
+          <text fg={theme.text.muted}>请输入本地 `.zip` 格式的 DeepSeek 历史对话导出文件路径。</text>
           <Show when={errorText()}>
             {(err) => <text fg={theme.text.feedback.error.base}>{err()}</text>}
           </Show>
@@ -1499,9 +1686,9 @@ export function DshImportDialog(props: {
       onConfirm={(rawPath) => {
         const archivePath = rawPath.trim()
         if (!archivePath) {
-          const msg = 'Archive path is required.'
+          const msg = '请输入有效的归档文件路径。'
           setErrorText(msg)
-          toast.show({ variant: 'error', title: 'Import Archive', message: msg })
+          toast.show({ variant: 'error', title: '导入归档', message: msg })
           return
         }
         setBusy(true)
@@ -1513,16 +1700,16 @@ export function DshImportDialog(props: {
         )
           .then((res) => {
             if (!res.ok) {
-              const msg = res.error ?? 'Failed to import DeepSeek chat archive'
+              const msg = res.error ?? '导入 DeepSeek 历史对话归档失败'
               // Keep prompt open with inline error AND toast visible on invalid .json or corrupt archive.
               setErrorText(msg)
-              toast.show({ variant: 'error', title: 'Import Failed', message: msg })
+              toast.show({ variant: 'error', title: '导入失败', message: msg })
               return
             }
             toast.show({
               variant: 'success',
-              title: 'Import Complete',
-              message: res.message ?? `Imported DeepSeek archive ${archivePath}`,
+              title: '导入完成',
+              message: res.message ?? `已导入历史对话归档 ${archivePath}`,
             })
             dialog.clear()
           })
@@ -1545,15 +1732,15 @@ export function DshFeedbackNotePrompt(props: {
 
   return (
     <DialogPrompt
-      title={`Rate Response: ${props.rating === 'helpful' ? 'Helpful' : 'Unhelpful'}`}
-      subtitle="Optional feedback note (<= 8192 bytes)"
-      placeholder="Optional note — press Enter to submit immediately"
+      title={`评价最近回复：${props.rating === 'helpful' ? '有帮助' : '需改进'}`}
+      subtitle="可选填补充说明（不超过 8192 字节）"
+      placeholder="补充说明（可留空，直接按回车立即提交）"
       busy={busy()}
-      busyText="Submitting feedback…"
+      busyText="正在提交反馈…"
       description={() => (
         <box>
           <text fg={theme.text.muted}>
-            Add an optional note (max {MAX_FEEDBACK_NOTE_BYTES} UTF-8 bytes) or leave blank to submit.
+            可输入不超过 {MAX_FEEDBACK_NOTE_BYTES} 字节（UTF-8）的反馈备注，或直接留空按回车提交。
           </text>
           <Show when={errorText()}>
             {(err) => <text fg={theme.text.feedback.error.base}>{err()}</text>}
@@ -1564,9 +1751,9 @@ export function DshFeedbackNotePrompt(props: {
       onConfirm={(rawNote) => {
         const byteLength = Buffer.byteLength(rawNote, 'utf8')
         if (byteLength > MAX_FEEDBACK_NOTE_BYTES) {
-          const msg = `Feedback note exceeds ${MAX_FEEDBACK_NOTE_BYTES} bytes (${byteLength} bytes).`
+          const msg = `反馈备注超出 ${MAX_FEEDBACK_NOTE_BYTES} 字节上限（当前 ${byteLength} 字节）。`
           setErrorText(msg)
-          toast.show({ variant: 'error', title: 'Feedback Note Too Long', message: msg })
+          toast.show({ variant: 'error', title: '反馈内容过长', message: msg })
           return
         }
         const trimmedNote = rawNote.trim()
@@ -1583,15 +1770,15 @@ export function DshFeedbackNotePrompt(props: {
         )
           .then((res) => {
             if (!res.ok) {
-              const msg = res.error ?? 'Failed to submit message feedback'
+              const msg = res.error ?? '提交回复反馈失败'
               setErrorText(msg)
-              toast.show({ variant: 'error', title: 'Feedback Failed', message: msg })
+              toast.show({ variant: 'error', title: '反馈提交失败', message: msg })
               return
             }
             toast.show({
               variant: 'success',
-              title: 'Feedback Submitted',
-              message: res.message ?? `Recorded ${props.rating} rating`,
+              title: '感谢反馈',
+              message: res.message ?? `已记录“${props.rating === 'helpful' ? '有帮助' : '需改进'}”评价`,
             })
             dialog.clear()
           })
@@ -1606,25 +1793,25 @@ export function DshFeedbackDialog(props: { customFetch?: typeof globalThis.fetch
 
   const options: DialogSelectOption<'helpful' | 'unhelpful'>[] = [
     {
-      title: 'Helpful',
+      title: '有帮助（点赞）',
       value: 'helpful',
-      description: 'Upvote the latest assistant response',
-      searchText: 'helpful upvote good positive',
-      footer: 'upvote',
+      description: '认可最近一条助手回复的质量与准确性',
+      searchText: 'helpful upvote good positive 有帮助 点赞 好评',
+      footer: '好评',
     },
     {
-      title: 'Unhelpful',
+      title: '需改进（点踩）',
       value: 'unhelpful',
-      description: 'Downvote the latest assistant response and attach an optional note',
-      searchText: 'unhelpful downvote bad issue',
-      footer: 'downvote',
+      description: '标记最近一条助手回复存在问题并附带可选说明',
+      searchText: 'unhelpful downvote bad issue 需改进 点踩 反馈',
+      footer: '需改进',
     },
   ]
 
   return (
     <DialogSelect
-      title="Rate Latest Response"
-      placeholder="Choose rating"
+      title="评价最近一条回复"
+      placeholder="选择评价结果"
       renderFilter={false}
       options={options}
       onSelect={(option) => {
@@ -1641,18 +1828,86 @@ export function DshFeedbackDialog(props: { customFetch?: typeof globalThis.fetch
 }
 
 export function DshImagesDialog(props: {
+  context?: Plugin.Context
   customFetch?: typeof globalThis.fetch
   initialState?: DshStateSnapshot
 }) {
   const dialog = useDialog()
+  const toast = useToast()
   const theme = useTheme().surface('dialog')
   const media = tryUseMedia()
-  const { state } = useDshSnapshot(props.customFetch, props.initialState)
+  const { state, reload } = useDshSnapshot(props.customFetch, props.initialState)
 
   onMount(() => dialog.setSize('large'))
 
+  const galleryItems = createMemo<readonly DshRenderedImageEntry[]>(() => {
+    const extractMediaKey = (rawUri: string): string => {
+      const clean = rawUri.trim()
+      if (clean.startsWith('media:')) return `hash:${clean.slice(6).toLowerCase()}`
+      const m = /\/api\/(?:experimental|dsh)\/media\/([^/?#]+)/i.exec(clean)
+      if (m?.[1]) return `hash:${decodeURIComponent(m[1]).toLowerCase()}`
+      return clean
+    }
+    const base = [...state().renderedImages]
+    const seenUris = new Set(base.map((item) => item.uri))
+    const seenMediaKeys = new Set(base.map((item) => extractMediaKey(item.uri)))
+    const ctx = props.context
+    const currentRoute = ctx?.ui.router.current()
+    if (ctx && currentRoute?.type === 'session') {
+      const messages = ctx.data.session.message.list(currentRoute.sessionID)
+      let attachmentIdx = 0
+      const pushFilePart = (rawPart: unknown, role: string) => {
+        if (!isRecord(rawPart)) return
+        const mime = asString(rawPart.mime).trim()
+        const rawUrl = (asString(rawPart.url) || asString(rawPart.uri)).trim()
+        const rawData = asString(rawPart.data).trim()
+        const uri = rawUrl || (rawData ? (rawData.startsWith('data:') ? rawData : `data:${mime || 'image/png'};base64,${rawData}`) : '')
+        const mediaKey = uri ? extractMediaKey(uri) : ''
+        if (!mime.startsWith('image/') || !uri || seenUris.has(uri) || seenMediaKeys.has(mediaKey)) return
+        seenUris.add(uri)
+        seenMediaKeys.add(mediaKey)
+        attachmentIdx += 1
+        const label =
+          (asString(rawPart.filename) || asString(rawPart.name) || asString(rawPart.title)).trim() ||
+          `会话图片附件 ${attachmentIdx}`
+        base.push({
+          id: asString(rawPart.id).trim() || `session-img-${attachmentIdx}`,
+          label,
+          uri,
+          mime,
+          category: '会话图片附件',
+          description: role === 'user' ? '用户输入图片附件' : '工具输出与助手生成图片',
+        })
+      }
+      const sessionDataRec = ctx.data.session as unknown as Record<string, unknown>
+      const partStore = isRecord(sessionDataRec.part) ? sessionDataRec.part : undefined
+      const listPartsFn =
+        partStore && typeof partStore.list === 'function'
+          ? (partStore.list as (messageID: string) => readonly unknown[])
+          : undefined
+      for (const msg of messages) {
+        const msgRec = msg as unknown as Record<string, unknown>
+        const inlineFiles = Array.isArray(msgRec.files) ? msgRec.files : []
+        for (const f of inlineFiles) pushFilePart(f, msg.type)
+        const inlineParts = Array.isArray(msgRec.parts)
+          ? msgRec.parts
+          : listPartsFn
+            ? listPartsFn(msg.id)
+            : []
+        for (const rawPart of inlineParts) {
+          if (isRecord(rawPart) && rawPart.type === 'file') {
+            pushFilePart(rawPart, msg.type)
+          } else if (isRecord(rawPart) && Array.isArray(rawPart.attachments)) {
+            for (const att of rawPart.attachments) pushFilePart(att, msg.type)
+          }
+        }
+      }
+    }
+    return base
+  })
+
   const options = createMemo<DialogSelectOption<number>[]>(() =>
-    state().renderedImages.map((img, idx) => {
+    galleryItems().map((img, idx) => {
       const dims = img.width && img.height ? `${img.width}×${img.height}` : undefined
       return {
         title: img.label,
@@ -1666,7 +1921,7 @@ export function DshImagesDialog(props: {
   )
 
   const openAtIndex = (selectedIndex: number) => {
-    const items = state().renderedImages
+    const items = galleryItems()
     if (items.length === 0) return
     const safeIndex = Math.max(0, Math.min(items.length - 1, selectedIndex))
 
@@ -1684,23 +1939,40 @@ export function DshImagesDialog(props: {
       return
     }
 
-    const previewItems = items.map((entry) => ({
-      uri: entry.uri,
-      mention: { text: entry.label },
-    }))
+    const previewItems = items.map((entry) => {
+      const item = {
+        uri: entry.uri,
+        ...(entry.path ? { path: entry.path } : {}),
+        mention: { text: entry.label },
+      }
+      return item
+    })
     dialog.replace(() => <DialogImagePreview images={previewItems} initial={safeIndex} />)
   }
 
   return (
     <DialogSelect
-      title="Office & Rendered Images"
-      placeholder="Filter slides, sheets, pages, or rendered images"
+      title="图片与文档画廊"
+      placeholder="筛选会话图片、幻灯片、表格页、PDF 页面或渲染图表…"
       options={options()}
       emptyView={
         <box paddingLeft={4} paddingRight={4} paddingTop={1} paddingBottom={1}>
-          <text fg={theme.text.muted}>No rendered Office pages or images in this session</text>
+          <text fg={theme.text.muted}>当前会话暂无已附加的图片或已渲染的文档页面</text>
         </box>
       }
+      actions={[
+        {
+          command: 'dsh.images.refresh',
+          bind: 'ctrl+r',
+          title: '刷新',
+          selection: 'none',
+          onTrigger: () => {
+            void reload().then(() => {
+              toast.show({ variant: 'info', title: '图片与文档画廊', message: '已刷新图像与文档预览列表' })
+            })
+          },
+        },
+      ]}
       onSelect={(option) => openAtIndex(option.value)}
     />
   )
@@ -1751,13 +2023,21 @@ export function DshSidebarSection(props: {
   const { state, reload } = useDshSnapshot(props.customFetch, props.initialState)
 
   onMount(() => {
-    const unsubLocal = subscribeDshStateRefresh(() => {
-      void reload()
-    })
-    const unsubConnected = props.context?.data.on('server.connected', () => {
-      void reload()
-    })
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined
+    const scheduleReload = () => {
+      if (refreshTimer !== undefined) clearTimeout(refreshTimer)
+      refreshTimer = setTimeout(() => {
+        refreshTimer = undefined
+        void reload()
+      }, 250)
+    }
+    const unsubLocal = subscribeDshStateRefresh(scheduleReload)
+    const unsubConnected = props.context?.data.on('server.connected', scheduleReload)
     onCleanup(() => {
+      if (refreshTimer !== undefined) {
+        clearTimeout(refreshTimer)
+        refreshTimer = undefined
+      }
       unsubLocal()
       unsubConnected?.()
     })
@@ -1783,8 +2063,8 @@ export function DshSidebarSection(props: {
           : ''
       rows.push({
         key: `goal:${snap.goal.id}`,
-        label: `Goal: ${snap.goal.objective}`,
-        statusText: `${snap.goal.status}${rounds}`,
+        label: `目标: ${snap.goal.objective}`,
+        statusText: `${formatTaskStatusLabel(snap.goal.status)}${rounds}`,
         tone:
           status === 'paused' || status === 'blocked'
             ? 'warning'
@@ -1800,18 +2080,19 @@ export function DshSidebarSection(props: {
       rows.push({
         key: `team:${task.id}`,
         label: `#${task.id} ${task.title}`,
-        statusText: hasWarn ? 'Overlap' : task.ready ? 'Ready' : task.status,
+        statusText: hasWarn ? '范围冲突' : task.ready ? '可就绪' : formatTaskStatusLabel(task.status),
         tone: hasWarn ? 'warning' : task.status === 'in_progress' || task.ready ? 'success' : 'muted',
         onOpen: () => showDialog(() => <DshTeamDialog customFetch={props.customFetch} />),
       })
     }
 
     for (const sched of snap.schedules.filter((s) => s.enabled)) {
+      const failed = sched.lastFiredStatus === 'error' || sched.lastFiredStatus === 'failed'
       rows.push({
         key: `sched:${sched.id}`,
         label: `${sched.schedule} ${sched.prompt}`,
-        statusText: sched.lastFiredStatus ?? 'Active',
-        tone: sched.lastFiredStatus === 'error' || sched.lastFiredStatus === 'failed' ? 'error' : 'success',
+        statusText: failed ? '触发异常' : (sched.lastFiredStatus ? formatTaskStatusLabel(sched.lastFiredStatus) : '运行中'),
+        tone: failed ? 'error' : 'success',
         onOpen: () => showDialog(() => <DshScheduleDialog customFetch={props.customFetch} />),
       })
     }
@@ -1820,7 +2101,7 @@ export function DshSidebarSection(props: {
       rows.push({
         key: `sub:${sub.id}`,
         label: sub.role ? `${sub.name} (${sub.role})` : sub.name,
-        statusText: sub.status === 'running' ? 'Running' : 'Error',
+        statusText: sub.status === 'running' ? '运行中' : '异常',
         tone: sub.status === 'failed' ? 'error' : 'success',
         onOpen: () => showDialog(() => <DshTeamDialog customFetch={props.customFetch} />),
       })
@@ -1853,9 +2134,9 @@ export function DshSidebarSection(props: {
             <text fg={theme().text.base}>{isOpen() ? '▼' : '▶'}</text>
           </Show>
           <text fg={theme().text.base}>
-            <b>DSH</b>
+            <b>协作与任务</b>
             <Show when={!isOpen()}>
-              <span style={{ fg: theme().text.muted }}> ({entries().length} active)</span>
+              <span style={{ fg: theme().text.muted }}> ({entries().length} 项进行中)</span>
             </Show>
           </text>
         </box>
@@ -1891,9 +2172,9 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
     commands: [
       {
         id: 'dsh.permission',
-        title: 'Permission mode',
-        description: 'Switch DeepSeek Harness tool & shell approval policy',
-        group: 'DeepSeek Harness',
+        title: '权限审批模式',
+        description: '切换文件编辑与终端命令执行审批策略',
+        group: '扩展与协作',
         slash: { name: 'permission', aliases: ['权限'] },
         palette: true,
         run() {
@@ -1902,10 +2183,10 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
       },
       {
         id: 'dsh.preset',
-        title: 'Agent presets',
-        description: 'Select an agent preset before Turn 1',
-        group: 'DeepSeek Harness',
-        slash: { name: 'preset', aliases: ['presets'] },
+        title: '切换代理角色预设',
+        description: '在会话首轮对话前选择代理角色预设',
+        group: '扩展与协作',
+        slash: { name: 'preset', aliases: ['presets', '预设'] },
         palette: true,
         run() {
           props.context.ui.dialog.show(() => <DshPresetDialog />)
@@ -1913,10 +2194,10 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
       },
       {
         id: 'dsh.team',
-        title: 'Multi-agent team board',
-        description: 'Inspect shared team tasks, owners, and write-scope overlap warnings',
-        group: 'DeepSeek Harness',
-        slash: { name: 'team' },
+        title: '多代理协作看板',
+        description: '查看共享团队任务、负责人与写入范围冲突告警',
+        group: '扩展与协作',
+        slash: { name: 'team', aliases: ['团队'] },
         palette: true,
         run() {
           props.context.ui.dialog.show(() => <DshTeamDialog />)
@@ -1924,10 +2205,10 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
       },
       {
         id: 'dsh.schedule',
-        title: 'Schedules & timers',
-        description: 'Create, toggle, or delete recurring cron and delay schedules',
-        group: 'DeepSeek Harness',
-        slash: { name: 'schedule', aliases: ['schedules'] },
+        title: '定时与延时任务',
+        description: '创建、暂停、启用或删除 Cron 周期与延时任务',
+        group: '扩展与协作',
+        slash: { name: 'schedule', aliases: ['schedules', '定时'] },
         palette: true,
         run() {
           props.context.ui.dialog.show(() => <DshScheduleDialog />)
@@ -1935,10 +2216,10 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
       },
       {
         id: 'dsh.market',
-        title: 'Plugin market',
-        description: 'Search and install DeepSeek Harness plugins and configure market indexes',
-        group: 'DeepSeek Harness',
-        slash: { name: 'market' },
+        title: '插件与扩展市场',
+        description: '查看已加载的 Cordis 扩展包、搜索安装插件或配置市场索引',
+        group: '扩展与协作',
+        slash: { name: 'market', aliases: ['plugins', '市场'] },
         palette: true,
         run() {
           props.context.ui.dialog.show(() => <DshMarketDialog />)
@@ -1946,10 +2227,10 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
       },
       {
         id: 'dsh.import',
-        title: 'Import DeepSeek chat archive',
-        description: 'Import a DeepSeek chat export .zip archive',
-        group: 'DeepSeek Harness',
-        slash: { name: 'import' },
+        title: '导入 DeepSeek 对话归档',
+        description: '从本地 .zip 导出文件导入 DeepSeek 历史对话',
+        group: '扩展与协作',
+        slash: { name: 'import', aliases: ['导入'] },
         palette: true,
         run(input) {
           const initialPath = typeof input === 'string' && input.trim() ? input.trim() : undefined
@@ -1958,9 +2239,9 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
       },
       {
         id: 'dsh.feedback',
-        title: 'Rate latest response',
-        description: 'Submit helpful/unhelpful feedback and an optional note on the latest reply',
-        group: 'DeepSeek Harness',
+        title: '评价最近回复',
+        description: '对最近一条助手回复提交评价与补充备注',
+        group: '扩展与协作',
         slash: { name: 'rate', aliases: ['feedback', '反馈'] },
         palette: true,
         run() {
@@ -1969,24 +2250,13 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
       },
       {
         id: 'dsh.images',
-        title: 'Office & rendered images',
-        description: 'Preview rendered Office slides, sheets, PDF pages, and session media',
-        group: 'DeepSeek Harness',
-        slash: { name: 'images' },
+        title: '图片与文档画廊',
+        description: '预览会话图片附件、已渲染的幻灯片、表格页、PDF 页面与图表',
+        group: '扩展与协作',
+        slash: { name: 'images', aliases: ['media', 'gallery', '图片'] },
         palette: true,
         run() {
-          props.context.ui.dialog.show(() => <DshImagesDialog />)
-        },
-      },
-      {
-        id: 'dsh.account',
-        title: 'DeepSeek account & API keys',
-        description: 'Connect DeepSeek Account OAuth or manage provider API keys',
-        group: 'DeepSeek Harness',
-        slash: { name: 'account', aliases: ['apikey'] },
-        palette: true,
-        run() {
-          props.context.keymap.dispatch('provider.connect')
+          props.context.ui.dialog.show(() => <DshImagesDialog context={props.context} />)
         },
       },
     ],

@@ -1,9 +1,10 @@
 /**
  * Content-addressed SHA-256 binary cache backing `media:<sha256>` URIs and
- * `GET /api/experimental/media/:hash` (`Envelope E6` raw `Uint8Array` responses)
- * for `document_render`, `view_image`, `present` raster deliverables, and user attachments.
+ * `GET /api/experimental/media/:hash` + `GET /api/dsh/media/:hash` (`Uint8Array` responses)
+ * for `document_render`, `read`, `present` raster deliverables, and `@image` user attachments.
  */
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import mimeTypes from 'mime-types'
@@ -14,9 +15,12 @@ export interface MediaStoreEntry {
   readonly bytes: Uint8Array
   readonly mime: string
   readonly path?: string
+  readonly name?: string
 }
 
 export interface ExtendedDshMediaStore extends DshMediaStore {
+  registerFilePathSync(absPath: string, mime?: string): string | undefined
+  listEntries(): ReadonlyArray<MediaStoreEntry>
   evict(hashOrPath: string): boolean
   clear(): void
   size(): number
@@ -36,19 +40,23 @@ export function createDshMediaStore(): ExtendedDshMediaStore {
   const entriesByHash = new Map<string, MediaStoreEntry>()
   const hashByPath = new Map<string, string>()
 
-  const registerBuffer = (bytes: Uint8Array, mime: string, pathHint?: string): string => {
+  const registerBuffer = (bytes: Uint8Array, mime: string, pathHint?: string, nameHint?: string): string => {
     const normalizedBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
     const hash = computeSha256Hex(normalizedBytes)
-    const resolvedMime = mime.trim().length > 0
+    const hintForMime = pathHint || nameHint
+    const resolvedMime = mime.trim().length > 0 && mime.trim() !== 'application/octet-stream'
       ? mime.trim()
-      : (pathHint ? inferMimeFromPath(pathHint) : 'application/octet-stream')
-    const normalizedPath = pathHint ? path.resolve(pathHint) : undefined
+      : (hintForMime ? inferMimeFromPath(hintForMime, mime.trim() || 'application/octet-stream') : 'application/octet-stream')
+    const isFilesystemHint = Boolean(pathHint && (path.isAbsolute(pathHint) || pathHint.includes('/') || pathHint.includes(path.sep)))
+    const normalizedPath = isFilesystemHint && pathHint ? path.resolve(pathHint) : undefined
+    const derivedName = (nameHint?.trim() || (pathHint ? path.basename(pathHint) : '')) || undefined
     const existing = entriesByHash.get(hash)
     entriesByHash.set(hash, {
       hash,
       bytes: normalizedBytes,
       mime: resolvedMime,
       path: normalizedPath ?? existing?.path,
+      name: derivedName ?? existing?.name,
     })
     if (normalizedPath) {
       hashByPath.set(normalizedPath, hash)
@@ -57,7 +65,12 @@ export function createDshMediaStore(): ExtendedDshMediaStore {
   }
 
   const registerFilePath = async (absPath: string, mime?: string): Promise<string | undefined> => {
+    if (!absPath || !absPath.trim()) return undefined
     const resolvedPath = path.resolve(absPath)
+    const cachedHash = hashByPath.get(resolvedPath)
+    if (cachedHash && entriesByHash.has(cachedHash)) {
+      return cachedHash
+    }
     try {
       const buf = await readFile(resolvedPath)
       const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
@@ -67,7 +80,23 @@ export function createDshMediaStore(): ExtendedDshMediaStore {
     }
   }
 
-  const get = (rawHash: string): { readonly bytes: Uint8Array; readonly mime: string; readonly path?: string } | undefined => {
+  const registerFilePathSync = (absPath: string, mime?: string): string | undefined => {
+    if (!absPath || !absPath.trim()) return undefined
+    const resolvedPath = path.resolve(absPath)
+    const cachedHash = hashByPath.get(resolvedPath)
+    if (cachedHash && entriesByHash.has(cachedHash)) {
+      return cachedHash
+    }
+    try {
+      const buf = readFileSync(resolvedPath)
+      const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+      return registerBuffer(bytes, mime ?? inferMimeFromPath(resolvedPath), resolvedPath)
+    } catch {
+      return undefined
+    }
+  }
+
+  const get = (rawHash: string): { readonly bytes: Uint8Array; readonly mime: string; readonly path?: string; readonly name?: string } | undefined => {
     const cleanHash = rawHash.startsWith('media:') ? rawHash.slice('media:'.length) : rawHash
     const hit = entriesByHash.get(cleanHash.toLowerCase())
     if (!hit) return undefined
@@ -75,6 +104,7 @@ export function createDshMediaStore(): ExtendedDshMediaStore {
       bytes: hit.bytes,
       mime: hit.mime,
       ...(hit.path !== undefined ? { path: hit.path } : {}),
+      ...(hit.name !== undefined ? { name: hit.name } : {}),
     }
   }
 
@@ -113,13 +143,13 @@ export function createDshMediaStore(): ExtendedDshMediaStore {
 
   const handleMediaRoute: RouteHandler = (url, request) => {
     if (request.method !== 'GET') return undefined
-    const match = /^\/api\/experimental\/media\/([^/]+)$/u.exec(url.pathname)
+    const match = /^\/api\/(?:experimental|dsh)\/media\/([^/]+)$/u.exec(url.pathname)
     if (!match) return undefined
     const hash = decodeURIComponent(match[1] ?? '').toLowerCase()
     const entry = get(hash)
     if (!entry) {
       return jsonResponse(
-        { error: { type: 'media_not_found', message: `Media blob not found: ${hash}` } },
+        { error: { type: 'media_not_found', message: `未找到媒体资源: ${hash}` } },
         { status: 404 },
       )
     }
@@ -136,7 +166,9 @@ export function createDshMediaStore(): ExtendedDshMediaStore {
   return {
     registerBuffer,
     registerFilePath,
+    registerFilePathSync,
     get,
+    listEntries: () => [...entriesByHash.values()],
     evict,
     clear,
     size: () => entriesByHash.size,

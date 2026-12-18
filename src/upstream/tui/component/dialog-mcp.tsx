@@ -3,7 +3,7 @@ import { useData } from "../context/data"
 import { useClient } from "../context/client"
 import { pipe, sortBy } from "remeda"
 import { DialogSelect } from "../ui/dialog-select"
-import { useDialog } from "../ui/dialog"
+import { DIALOG_LIST_INSET, useDialog } from "../ui/dialog"
 import { useTheme } from "../context/theme"
 import { TextAttributes } from "@opentui/core"
 import type { McpServer } from "@opencode/client"
@@ -19,18 +19,18 @@ function statusError(status: McpServer["status"]) {
 
 function Status(props: { status: McpServer["status"]; loading: boolean }) {
   if (props.loading || props.status.status === "pending") {
-    return <>Connecting …</>
+    return <>连接中…</>
   }
   if (props.status.status === "connected") {
-    return <span style={{ attributes: TextAttributes.BOLD }}>Connected ✓</span>
+    return <span style={{ attributes: TextAttributes.BOLD }}>已连接 ✓</span>
   }
   if (props.status.status === "failed") {
-    return <>Failed !</>
+    return <>连接失败</>
   }
   if (props.status.status === "needs_auth") {
-    return <>Sign in required →</>
+    return <>需登录授权 →</>
   }
-  return <>Disabled ○</>
+  return <>未连接 ○</>
 }
 
 export function DialogMcp(props: { initialServer?: string; details?: boolean } = {}) {
@@ -84,15 +84,13 @@ export function DialogMcp(props: { initialServer?: string; details?: boolean } =
 
   const toggleTitle = createMemo(() => {
     const status = focusedServer()?.status.status
-    if (status === "connected") return "disconnect"
-    if (status === "failed") return "retry"
-    if (status === "needs_auth") return "sign in"
-    return "connect"
+    if (status === "failed") return "重新连接"
+    if (status === "needs_auth") return "登录授权"
+    return "开启/关闭"
   })
 
   const focusedError = createMemo(() => {
     const server = focusedServer()
-    // Enter starts sign-in for auth-gated integrations instead of showing the auth reason
     if (server?.status.status === "needs_auth" && server.integrationID) return undefined
     return server ? statusError(server.status) : undefined
   })
@@ -114,8 +112,6 @@ export function DialogMcp(props: { initialServer?: string; details?: boolean } =
     setDetail(server)
   }
 
-  // Auth-gated servers enter the integration flow; other inactive states retry the connection.
-  // The mcp.status.changed event refreshes the list, so no manual sync is needed.
   const toggle = (name: string) => {
     if (loading().has(name)) return
     const server = servers().find((entry) => entry.name === name)
@@ -127,7 +123,10 @@ export function DialogMcp(props: { initialServer?: string; details?: boolean } =
     setLoading((prev) => new Set(prev).add(name))
     const target = current()
     const input = { server: name, location: { directory: target.directory } }
-    const call = server.status.status === "connected" ? client.api.experimental.mcp.disconnect(input) : client.api.experimental.mcp.connect(input)
+    const call =
+      server.status.status === "connected"
+        ? client.api.experimental.mcp.disconnect(input)
+        : client.api.experimental.mcp.connect(input)
     void call.catch(toast.error).finally(() =>
       setLoading((prev) => {
         const next = new Set(prev)
@@ -143,14 +142,20 @@ export function DialogMcp(props: { initialServer?: string; details?: boolean } =
         when={detail()}
         fallback={
           <DialogSelect
-            title="MCP servers"
+            title="MCP 服务管理"
             searchInTitle
-            titlePlaceholder="Search MCP servers"
+            titlePlaceholder="搜索 MCP 服务…"
+            placeholder="搜索 MCP 服务…"
             options={options()}
             preserveSelection
             focusTarget={props.initialServer}
             onMove={(option) => setFocused(option.value as string)}
             onSelect={(option) => select(option.value as string)}
+            emptyView={
+              <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
+                <text fg={theme.text.muted}>暂未配置 MCP 服务</text>
+              </box>
+            }
             actions={[
               {
                 title: toggleTitle(),
@@ -161,16 +166,16 @@ export function DialogMcp(props: { initialServer?: string; details?: boolean } =
                 },
               },
             ]}
-            footerHints={focusedError() ? [{ title: "view error", label: "enter", group: "primary" }] : []}
+            footerHints={focusedError() ? [{ title: "查看错误详情", label: "enter", group: "primary" }] : []}
           />
         }
       >
         {(server) => (
           <DialogErrorDetails
-            title={`MCP server: ${server().name}`}
-            error={statusError(server().status) ?? "Unknown MCP connection error"}
-            context={`Status: ${server().status.status}\nConfiguration: mcp.servers.${server().name}${
-              server().integrationID ? `\nIntegration: ${server().integrationID}` : ""
+            title={`MCP 服务: ${server().name}`}
+            error={statusError(server().status) ?? "未知 MCP 连接错误"}
+            context={`状态: ${server().status.status}\n配置项: mcp.servers.${server().name}${
+              server().integrationID ? `\n授权绑定: ${server().integrationID}` : ""
             }`}
             onBack={() => {
               setDetail(undefined)

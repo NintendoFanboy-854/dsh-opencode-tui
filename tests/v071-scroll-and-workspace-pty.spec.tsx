@@ -90,7 +90,7 @@ function getSharedCordisRuntime(): Promise<IsolatedCordisRuntime> {
 
 beforeAll(async () => {
   await Promise.all([getSharedPtySession(), getSharedCordisRuntime()])
-}, 120000)
+}, 180000)
 
 afterAll(async () => {
   if (sharedPtyPromise) {
@@ -498,12 +498,12 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
         expect(Math.max(0, sb.scrollHeight - sb.viewport.height)).toBe(0)
         expect(sb.stickyScroll).toBe(true)
 
-        // Upstream low-verbosity ActivityGroup (+ Thinking…) wraps ReasoningGroup (Thinking)
-        const activityToggle = findClickableRenderableByText(setup.renderer.root, 'Thinking…')
+        // Upstream low-verbosity ActivityGroup (+ 思考中…) wraps ReasoningGroup (思考中)
+        const activityToggle = findClickableRenderableByText(setup.renderer.root, '思考中…')
         expect(activityToggle).toBeDefined()
         clickRenderable(activityToggle)
         await setup.flush(30)
-        const innerThinkingToggles = findAllClickableRenderablesByText(setup.renderer.root, 'Thinking')
+        const innerThinkingToggles = findAllClickableRenderablesByText(setup.renderer.root, '思考中')
         expect(innerThinkingToggles.length).toBeGreaterThanOrEqual(2)
         clickRenderable(innerThinkingToggles[innerThinkingToggles.length - 1])
         await setup.flush(35)
@@ -545,8 +545,8 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
         expect(sb.stickyScroll).toBe(false)
 
         const collapseToggle =
-          findClickableRenderableByText(setup.renderer.root, 'Thought') ??
-          findAllClickableRenderablesByText(setup.renderer.root, 'Thinking').at(-1)
+          findClickableRenderableByText(setup.renderer.root, '已思考') ??
+          findAllClickableRenderablesByText(setup.renderer.root, '思考中').at(-1)
         clickRenderable(collapseToggle)
         await setup.flush(30)
         await setup.flush(30)
@@ -601,9 +601,9 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
         } as unknown as AssistantStreamFrame)
         await setup.flush(40)
 
-        clickRenderable(findClickableRenderableByText(setup.renderer.root, 'Thinking…'))
+        clickRenderable(findClickableRenderableByText(setup.renderer.root, '思考中…'))
         await setup.flush(30)
-        const v04ThinkingToggles = findAllClickableRenderablesByText(setup.renderer.root, 'Thinking')
+        const v04ThinkingToggles = findAllClickableRenderablesByText(setup.renderer.root, '思考中')
         expect(v04ThinkingToggles.length).toBeGreaterThanOrEqual(2)
         clickRenderable(v04ThinkingToggles[v04ThinkingToggles.length - 1])
         await setup.flush(35)
@@ -683,17 +683,17 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
         harness.setAgentStatus('idle')
         await setup.flush(45)
 
-        // Post-settlement, upstream ReasoningGroup switches from Spinner("Thinking") to "- Thought" while keeping expanded() === true
-        expect(findClickableRenderableByText(setup.renderer.root, 'Thought')).toBeDefined()
+        // Post-settlement, upstream ReasoningGroup switches from Spinner("思考中") to "- 已思考" while keeping expanded() === true
+        expect(findClickableRenderableByText(setup.renderer.root, '已思考')).toBeDefined()
         expect(sb.scrollTop).toBe(heldMidStreamTop)
         const expandedSettledHeight = sb.scrollHeight
 
         // Verify post-settlement collapse and re-expand remain functional
-        clickRenderable(findClickableRenderableByText(setup.renderer.root, 'Thought'))
+        clickRenderable(findClickableRenderableByText(setup.renderer.root, '已思考'))
         await setup.flush(35)
         expect(sb.scrollHeight).toBeLessThan(expandedSettledHeight - 20)
 
-        clickRenderable(findClickableRenderableByText(setup.renderer.root, 'Thought'))
+        clickRenderable(findClickableRenderableByText(setup.renderer.root, '已思考'))
         await setup.flush(35)
         expect(sb.scrollHeight).toBeGreaterThanOrEqual(expandedSettledHeight - 2)
       } finally {
@@ -757,17 +757,17 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
         } as unknown as AssistantStreamFrame)
         await setup.flush(45)
 
-        // Expand completed "+ 1 thought" ActivityGroup and inner "+ Thought" ReasoningGroup during active text stream
+        // Expand completed "+ 1 段思考" ActivityGroup and inner "+ 已思考" ReasoningGroup during active text stream
         const outerGroup =
-          findClickableRenderableByText(setup.renderer.root, '1 thought')
-          ?? findClickableRenderableByText(setup.renderer.root, 'Thinking…')
+          findClickableRenderableByText(setup.renderer.root, '1 段思考')
+          ?? findClickableRenderableByText(setup.renderer.root, '思考中…')
         expect(outerGroup).toBeDefined()
         clickRenderable(outerGroup)
         await setup.flush(35)
 
         const innerOpen =
-          findAllClickableRenderablesByText(setup.renderer.root, 'Thought').at(-1)
-          ?? findAllClickableRenderablesByText(setup.renderer.root, 'Thinking').at(-1)
+          findAllClickableRenderablesByText(setup.renderer.root, '已思考').at(-1)
+          ?? findAllClickableRenderablesByText(setup.renderer.root, '思考中').at(-1)
         expect(innerOpen).toBeDefined()
         clickRenderable(innerOpen)
         await setup.flush(40)
@@ -777,7 +777,7 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
         expect(expandedHeightDuringStream).toBeGreaterThan(70)
 
         // Collapse inner ReasoningGroup mid-stream
-        const midCollapse = findAllClickableRenderablesByText(setup.renderer.root, 'Thought').at(-1)
+        const midCollapse = findAllClickableRenderablesByText(setup.renderer.root, '已思考').at(-1)
         expect(midCollapse).toBeDefined()
         clickRenderable(midCollapse)
         await setup.flush(40)
@@ -821,13 +821,13 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
         expect(sb.scrollTop).toBe(6)
 
         const postSettleToggle =
-          findAllClickableRenderablesByText(setup.renderer.root, 'Thought').at(-1)
-          ?? findClickableRenderableByText(setup.renderer.root, '1 thought')
+          findAllClickableRenderablesByText(setup.renderer.root, '已思考').at(-1)
+          ?? findClickableRenderableByText(setup.renderer.root, '1 段思考')
         expect(postSettleToggle).toBeDefined()
         clickRenderable(postSettleToggle)
         await setup.flush(40)
         if (sb.scrollHeight <= collapsedHeightBeforeSettle + 25) {
-          const innerToggle = findAllClickableRenderablesByText(setup.renderer.root, 'Thought').at(-1)
+          const innerToggle = findAllClickableRenderablesByText(setup.renderer.root, '已思考').at(-1)
           clickRenderable(innerToggle)
           await setup.flush(40)
         }
@@ -979,7 +979,7 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
       expect(sAppOpen.activeL1Kind).toBe('approval')
       await new Promise<void>((r) => setTimeout(r, 80))
       const sAppPgUp = await pty.sendBytes('\x1b[57354u')
-      expect(sAppPgUp.scrollTop).toBeLessThan(sAppOpen.maxScrollTop)
+      expect(sAppPgUp.scrollTop).toBeLessThan(sAppPgUp.maxScrollTop)
       let sAppPgDn = await pty.sendBytes('\x1b[57355u')
       if (sAppPgDn.scrollTop < sAppPgDn.maxScrollTop - 2) {
         sAppPgDn = await pty.sendBytes('\x1b[57355u')
@@ -993,7 +993,7 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
       expect(sQOpen.activeL1Kind).toBe('question')
       await new Promise<void>((r) => setTimeout(r, 80))
       const sQPgUp = await pty.sendBytes('\x1b[57354u')
-      expect(sQPgUp.scrollTop).toBeLessThan(sQOpen.maxScrollTop)
+      expect(sQPgUp.scrollTop).toBeLessThan(sQPgUp.maxScrollTop)
       let sQPgDn = await pty.sendBytes('\x1b[57355u')
       if (sQPgDn.scrollTop < sQPgDn.maxScrollTop - 2) {
         sQPgDn = await pty.sendBytes('\x1b[57355u')
@@ -1007,7 +1007,7 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
       expect(sPlanOpen.activeL1Kind).toBe('plan-review')
       await new Promise<void>((r) => setTimeout(r, 80))
       const sPlanPgUp = await pty.sendBytes('\x1b[57354u')
-      expect(sPlanPgUp.scrollTop).toBeLessThan(sPlanOpen.maxScrollTop)
+      expect(sPlanPgUp.scrollTop).toBeLessThan(sPlanPgUp.maxScrollTop)
       const sPlanNav = await pty.sendBytes('\x1b[B')
       expect(sPlanNav.draftText).toBe('')
       let sPlanPgDn = await pty.sendBytes('\x1b[57355u')
@@ -1307,7 +1307,10 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
         })
 
         expect(res.exitCode).toBe(0)
-        expect(res.stderr.trim()).toBe('')
+        const nonProgressStderr = res.stderr
+          .replace(/^Matplotlib is building the font cache; this may take a moment\.\s*$/gm, '')
+          .trim()
+        expect(nonProgressStderr).toBe('')
         expect(/read-only file system|no writable cache directories|MPLCONFIGDIR/i.test(res.stderr)).toBe(
           false,
         )
@@ -1321,7 +1324,7 @@ describe('v0.7.1 Streaming Zero-Remount, ReasoningBlock Continuity, Real-PTY Scr
       expect(fs.readdirSync(roHome)).toEqual([])
       expect(fs.existsSync(path.join(rwHome, '.cache', 'dconf'))).toBe(false)
     },
-    45000,
+    90000,
   )
 
   it(

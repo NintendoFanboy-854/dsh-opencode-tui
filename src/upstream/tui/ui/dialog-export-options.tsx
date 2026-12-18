@@ -35,7 +35,6 @@ export function DialogExportOptions(props: DialogExportOptionsProps) {
 
 type Row = "format" | "location" | "thinking" | "tools" | "sanitize"
 
-/** Export options as a list of values, under the "new-designs" experiment: ↑/↓ moves, ←/→ or space changes. */
 function DialogExportOptionsList(props: DialogExportOptionsProps) {
   const [store, setStore] = createStore({
     format: "markdown" as ExportFormat,
@@ -62,75 +61,76 @@ function DialogExportOptionsList(props: DialogExportOptionsProps) {
     setStore(row, !store[row])
   }
 
-  const include = (value: boolean) => (value ? "include" : "exclude")
+  const include = (value: boolean) => (value ? "包含" : "不包含")
+  const locationLabel = (value: ExportLocation) => (value === "project" ? "项目目录" : "临时目录")
   const options = createMemo(() => [
     {
-      title: "Format",
+      title: "导出格式",
       value: "format" as Row,
       onSelect: () => change("format"),
       footerOverhang: 2,
-      footer: <DialogSelectChoice value={store.format} active={selected() === "format"} />,
+      footer: <DialogSelectChoice value={store.format === "markdown" ? "Markdown" : "JSON"} active={selected() === "format"} />,
     },
     {
-      title: "Location",
+      title: "保存位置",
       value: "location" as Row,
       onSelect: () => change("location"),
       footerOverhang: 2,
-      footer: <DialogSelectChoice value={store.location} active={selected() === "location"} />,
+      footer: <DialogSelectChoice value={locationLabel(store.location)} active={selected() === "location"} />,
     },
     ...(store.format === "markdown"
       ? [
           {
-            title: "Thinking",
+            title: "思考推理过程",
             value: "thinking" as Row,
             onSelect: () => change("thinking"),
-            category: "Options",
+            category: "导出选项",
             footerOverhang: 2,
             footer: <DialogSelectChoice value={include(store.thinking)} active={selected() === "thinking"} />,
           },
           {
-            title: "Tools",
+            title: "工具调用记录",
             value: "tools" as Row,
             onSelect: () => change("tools"),
-            category: "Options",
+            category: "导出选项",
             footerOverhang: 2,
             footer: <DialogSelectChoice value={include(store.tools)} active={selected() === "tools"} />,
           },
         ]
       : [
           {
-            title: "Sanitize",
+            title: "脱敏敏感字段",
             value: "sanitize" as Row,
             onSelect: () => change("sanitize"),
-            category: "Options",
+            category: "导出选项",
             footerOverhang: 2,
-            footer: <DialogSelectChoice value={store.sanitize ? "on" : "off"} active={selected() === "sanitize"} />,
+            footer: <DialogSelectChoice value={store.sanitize ? "开启" : "关闭"} active={selected() === "sanitize"} />,
           },
         ]),
   ])
 
   return (
     <DialogSelect
-      title="Export session"
+      title="导出会话记录"
       renderFilter={false}
       options={options()}
       onMove={(option) => setSelected(option.value)}
       actions={[
         {
           command: "dialog.export.copy",
-          title: "copy",
+          title: "复制内容",
           bind: "c",
           selection: "none",
           group: "primary",
           onTrigger: () => confirm("copy"),
         },
       ]}
-      footerHints={[{ title: "save to file", label: "enter", group: "primary" }]}
+      footerHints={[{ title: "保存到文件", label: "enter", group: "primary" }]}
       bindings={[
-        { bind: "left", title: "Previous value", group: "Dialog", run: () => change(selected()) },
-        { bind: "right", title: "Next value", group: "Dialog", run: () => change(selected()) },
-        { bind: "space", title: "Change export option", group: "Dialog", run: () => change(selected()) },
-        { bind: "return", title: "Save to file", group: "Dialog", run: () => confirm("export") },
+        { bind: "left", title: "切换选项", group: "对话框", run: () => change(selected()) },
+        { bind: "right", title: "切换选项", group: "对话框", run: () => change(selected()) },
+        { bind: "space", title: "切换选项", group: "对话框", run: () => change(selected()) },
+        { bind: "return", title: "保存到文件", group: "对话框", run: () => confirm("export") },
       ]}
     />
   )
@@ -138,8 +138,6 @@ function DialogExportOptionsList(props: DialogExportOptionsProps) {
 
 function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
   const theme = useTheme().surface("dialog")
-  // Same field styling as the question form: only the focused row is highlighted, and the
-  // mark alone shows what's checked.
   const markColor = (active: boolean, checked: boolean) =>
     active ? theme.text.formfield.focused : checked ? theme.text.formfield.selected : theme.text.muted
   const labelColor = (active: boolean) => (active ? theme.text.formfield.focused : theme.text.formfield.base)
@@ -181,12 +179,12 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
   Keymap.createLayer(() => ({
     mode: "modal",
     commands: [
-      { bind: "tab", title: "Next export option", group: "Dialog", run: () => move(1) },
-      { bind: "shift+tab", title: "Previous export option", group: "Dialog", run: () => move(-1) },
+      { bind: "tab", title: "下一导出选项", group: "对话框", run: () => move(1) },
+      { bind: "shift+tab", title: "上一导出选项", group: "对话框", run: () => move(-1) },
       {
         bind: "return",
-        title: "Select export option",
-        group: "Dialog",
+        title: "确认导出选项",
+        group: "对话框",
         run: activate,
       },
     ],
@@ -199,7 +197,7 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
 
   return (
     <DialogLayout
-      header={<DialogHeader title="Export session" />}
+      header={<DialogHeader title="导出会话记录" />}
       legacyFooter={
         <box flexDirection="row" justifyContent="flex-end" gap={1}>
           <box
@@ -211,7 +209,7 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
             onMouseUp={() => confirm("copy")}
           >
             <text fg={store.active === "copy" ? theme.text.action.primary.focused : theme.text.action.primary.base}>
-              Copy
+              复制
             </text>
           </box>
           <box
@@ -223,7 +221,7 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
             onMouseUp={() => confirm("export")}
           >
             <text fg={store.active === "export" ? theme.text.action.primary.focused : theme.text.action.primary.base}>
-              Export
+              导出
             </text>
           </box>
         </box>
@@ -231,7 +229,7 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
     >
       <box gap={1}>
         <box flexDirection="row" gap={1}>
-          <text fg={theme.text.base}>Export as:</text>
+          <text fg={theme.text.base}>导出格式：</text>
           <box flexDirection="row" gap={1}>
             <For each={["markdown", "json"] as const}>
               {(format) => (
@@ -261,7 +259,7 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
             }}
           >
             <text fg={markColor(store.active === "thinking", store.thinking)}>{store.thinking ? "[x]" : "[ ]"}</text>
-            <text fg={labelColor(store.active === "thinking")}>Include thinking</text>
+            <text fg={labelColor(store.active === "thinking")}>包含思考推理过程</text>
           </box>
           <box
             flexDirection="row"
@@ -272,7 +270,7 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
             }}
           >
             <text fg={markColor(store.active === "tools", store.tools)}>{store.tools ? "[x]" : "[ ]"}</text>
-            <text fg={labelColor(store.active === "tools")}>Include tools</text>
+            <text fg={labelColor(store.active === "tools")}>包含工具调用记录</text>
           </box>
         </Show>
         <Show when={store.format === "json"}>
@@ -285,7 +283,7 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
             }}
           >
             <text fg={markColor(store.active === "sanitize", store.sanitize)}>{store.sanitize ? "[x]" : "[ ]"}</text>
-            <text fg={labelColor(store.active === "sanitize")}>Sanitize sensitive data</text>
+            <text fg={labelColor(store.active === "sanitize")}>脱敏敏感信息</text>
           </box>
         </Show>
       </box>

@@ -9,9 +9,7 @@ import { useRenderer } from "@opentui/solid"
 
 export type DialogPromptAction = {
   title: string
-  /** Keymap command id, bound while the prompt input is focused and shown in the footer. */
   command: string
-  /** Keymap command title, e.g. for help listings. Defaults to `title`. */
   commandTitle?: string
   onTrigger: (prompt: { setValue: (value: string) => void }) => void
 }
@@ -19,11 +17,12 @@ export type DialogPromptAction = {
 export type DialogPromptProps = {
   title: string
   size?: DialogSize
-  /** Muted line below the title, under the "new-designs" experiment. */
   subtitle?: string
   description?: () => JSX.Element
   placeholder?: string
+  masked?: boolean
   value?: string
+  submitLabel?: string
   busy?: boolean
   busyText?: string
   actions?: DialogPromptAction[]
@@ -38,11 +37,16 @@ export function DialogPrompt(props: DialogPromptProps) {
   const cursorStyle = useCursorStyle()
   const newDesigns = useNewDesigns()
   const [textareaTarget, setTextareaTarget] = createSignal<TextareaRenderable>()
+  const [maskedLen, setMaskedLen] = createSignal((props.value ?? "").length)
   let textarea: TextareaRenderable
 
   function confirm() {
     if (props.busy) return
     props.onConfirm?.(textarea.plainText)
+  }
+
+  const cancel = () => {
+    if (!props.busy) (props.onCancel ?? dialog.clear)()
   }
 
   const handle = {
@@ -64,19 +68,18 @@ export function DialogPrompt(props: DialogPromptProps) {
     mode: "modal",
     target: textareaTarget,
     enabled: textareaTarget() !== undefined && !props.busy,
-    // Dialog form semantics must win over the global managed textarea input layer.
     priority: 1,
     commands: [
       {
         id: "dialog.prompt.submit",
-        title: "Submit dialog prompt",
-        group: "Dialog",
+        title: "提交输入",
+        group: "对话框",
         run: confirm,
       },
       ...(props.actions ?? []).map((action) => ({
         id: action.command,
         title: action.commandTitle ?? action.title,
-        group: "Dialog",
+        group: "对话框",
         run: () => action.onTrigger(handle),
       })),
     ],
@@ -89,8 +92,8 @@ export function DialogPrompt(props: DialogPromptProps) {
     commands: [
       {
         bind: "escape",
-        title: "Back",
-        group: "Dialog",
+        title: "取消",
+        group: "对话框",
         run: () => {
           if (renderer.getSelection()) {
             renderer.clearSelection()
@@ -101,6 +104,16 @@ export function DialogPrompt(props: DialogPromptProps) {
       },
     ],
   }))
+
+  createEffect(() => {
+    if (!props.masked) return
+    const timer = setInterval(() => {
+      if (textarea && !textarea.isDestroyed) {
+        setMaskedLen(textarea.plainText.length)
+      }
+    }, 30)
+    return () => clearInterval(timer)
+  })
 
   onMount(() => {
     dialog.setSize(props.size ?? "medium")
@@ -130,25 +143,25 @@ export function DialogPrompt(props: DialogPromptProps) {
 
   return (
     <DialogLayout
-      header={
-        <DialogHeader
-          title={props.title}
-          description={props.subtitle}
-          onClose={() => {
-            if (!props.busy) (props.onCancel ?? dialog.clear)()
-          }}
-        />
-      }
+      header={<DialogHeader title={props.title} description={props.subtitle} onClose={cancel} />}
       buttons={
         newDesigns() ? (
-          <DialogButtons buttons={[{ label: "Submit", run: confirm }]} active={0} hints={extraActions()} />
+          <DialogButtons
+            buttons={[{ label: props.submitLabel ?? "确认", run: confirm }]}
+            active={0}
+            hints={[...extraActions(), { title: "关闭", key: "esc", disabled: props.busy, onTrigger: cancel }]}
+          />
         ) : undefined
       }
       legacyFooter={
-        <Show when={!props.busy} fallback={<text fg={theme.text.muted}>processing…</text>}>
+        <Show when={!props.busy} fallback={<text fg={theme.text.muted}>正在处理…</text>}>
           <DialogFooter
             actions={{
-              secondary: [{ title: "submit", command: "dialog.prompt.submit", onTrigger: confirm }, ...extraActions()],
+              secondary: [
+                { title: props.submitLabel ?? "确认", command: "dialog.prompt.submit", onTrigger: confirm },
+                ...extraActions(),
+                { title: "关闭", key: "esc", onTrigger: cancel },
+              ],
             }}
           />
         </Show>
@@ -156,23 +169,37 @@ export function DialogPrompt(props: DialogPromptProps) {
     >
       <box gap={1}>
         {props.description?.()}
-        <textarea
-          height={1}
-          wrapMode="none"
-          ref={(val: TextareaRenderable) => {
-            textarea = val
-            setTextareaTarget(val)
-          }}
-          initialValue={props.value}
-          placeholder={props.placeholder ?? "Enter text"}
-          placeholderColor={theme.text.muted}
-          textColor={props.busy ? theme.text.formfield.disabled : theme.text.formfield.base}
-          focusedTextColor={props.busy ? theme.text.formfield.disabled : theme.text.formfield.base}
-          cursorColor={props.busy ? theme.background.formfield.disabled : theme.text.base}
-          cursorStyle={cursorStyle()}
-        />
+        <box position="relative" height={1} width="100%">
+          <textarea
+            height={1}
+            wrapMode="none"
+            onContentChange={() => {
+              if (props.masked && textarea && !textarea.isDestroyed) {
+                setMaskedLen(textarea.plainText.length)
+              }
+            }}
+            ref={(val: TextareaRenderable) => {
+              textarea = val
+              setTextareaTarget(val)
+            }}
+            initialValue={props.value}
+            placeholder={props.placeholder ?? "请输入内容…"}
+            placeholderColor={props.masked ? theme.background.base : theme.text.muted}
+            textColor={props.masked ? theme.background.base : (props.busy ? theme.text.formfield.disabled : theme.text.formfield.base)}
+            focusedTextColor={props.masked ? theme.background.base : (props.busy ? theme.text.formfield.disabled : theme.text.formfield.base)}
+            cursorColor={props.busy ? theme.background.formfield.disabled : theme.text.base}
+            cursorStyle={cursorStyle()}
+          />
+          <Show when={props.masked}>
+            <box position="absolute" left={0} right={0} top={0} height={1} zIndex={5} backgroundColor={theme.background.base}>
+              <text fg={maskedLen() > 0 ? theme.text.formfield.base : theme.text.muted} wrapMode="none">
+                {maskedLen() > 0 ? "•".repeat(Math.min(56, maskedLen())) : (props.placeholder ?? "输入 API 密钥")}
+              </text>
+            </box>
+          </Show>
+        </box>
         <Show when={props.busy}>
-          <Spinner color={theme.text.muted}>{props.busyText ?? "Working…"}</Spinner>
+          <Spinner color={theme.text.muted}>{props.busyText ?? "正在处理…"}</Spinner>
         </Show>
       </box>
     </DialogLayout>

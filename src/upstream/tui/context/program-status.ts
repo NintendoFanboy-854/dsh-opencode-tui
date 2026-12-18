@@ -7,13 +7,11 @@ export type PendingSession = { id: string; title?: string } & (
   | { state: "working" }
 )
 
-const APP = "opencode"
+const APP = "deepseek"
 const ROOT = ""
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
-// Mirrors pending session state into OSC 7501 records: one root summary plus one child record per
-// pending session. Terminals drop working and blocked records when the process exits.
 export function createProgramStatus(input: {
   renderer: { setProgramStatus(status: ProgramStatus): boolean }
   sessions: () => PendingSession[]
@@ -61,10 +59,10 @@ function root(sessions: PendingSession[]): ProgramStatus {
       state: "blocked",
       kind: blocked.every((session) => session.kind === blocked[0].kind) ? blocked[0].kind : undefined,
       app: APP,
-      message: `${blocked.length} sessions need input`,
+      message: `${blocked.length} 个会话等待确认`,
     }
   if (working.length === 1) return record(working[0])
-  if (working.length > 1) return { state: "working", app: APP, message: `${working.length} sessions working` }
+  if (working.length > 1) return { state: "working", app: APP, message: `${working.length} 个会话运行中` }
   return { state: "idle", app: APP }
 }
 
@@ -74,13 +72,11 @@ function record(session: PendingSession, id?: string): ProgramStatus {
   return { state: "blocked", kind: session.kind, id, app: APP, title, message: clip(session.message, 2048) }
 }
 
-// Record IDs must be 1-32 bytes of [A-Za-z0-9_.+-], but Session IDs only need a "ses" prefix.
 function recordID(id: string) {
   if (/^[\w.+-]{1,32}$/.test(id)) return id
   return `ses_${createHash("sha256").update(id).digest("hex").slice(0, 16)}`
 }
 
-// Records reject control characters and oversized fields, so normalize to one line within the byte limit.
 function clip(input: string | undefined, bytes: number) {
   const text = (input ?? "")
     .replace(/[\u0000-\u001F\u007F-\u009F]+/g, " ")
@@ -89,6 +85,5 @@ function clip(input: string | undefined, bytes: number) {
   if (!text) return
   const encoded = encoder.encode(text)
   if (encoded.byteLength <= bytes) return text
-  // Leave room for the 3-byte ellipsis and drop a code point the byte cut split.
   return decoder.decode(encoded.subarray(0, bytes - 3)).replace(/\uFFFD+$/, "") + "…"
 }

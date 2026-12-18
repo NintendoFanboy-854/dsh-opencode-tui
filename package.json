@@ -1,7 +1,7 @@
 {
   "name": "@local/dsh-opencode-tui",
-  "description": "Full-host-parity terminal user interface profile bundle for deepseek-harness",
-  "version": "0.7.0",
+  "description": "DeepSeek Harness 交互式终端界面",
+  "version": "0.9.0",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",

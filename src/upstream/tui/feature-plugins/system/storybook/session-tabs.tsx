@@ -30,18 +30,18 @@ import type { Story } from "./index"
 type FixtureStatus = ReturnType<SessionTabsController["status"]>
 
 const FIXTURE_TABS = [
-  { sessionID: "fixture-1", title: "Implement session tabs", project: "opencode" },
-  { sessionID: "fixture-2", title: "Investigate rendering", project: "opencode" },
-  { sessionID: "fixture-3", title: "A deliberately long session title for truncation", project: "opencode-slack" },
-  { sessionID: "fixture-4", title: "Fix provider state", project: "opencode" },
-  { sessionID: "fixture-5", title: "Review animation", project: "opencode-slack" },
-  { sessionID: "fixture-6", title: "Untitled behavior", project: "opencode-drive" },
-  { sessionID: "fixture-7", title: "Queue follow-up work", project: "opencode" },
-  { sessionID: "fixture-8", title: "Check narrow layout", project: "opencode-drive" },
-  { sessionID: "fixture-9", title: "Profile terminal output", project: "opencode" },
-  { sessionID: "fixture-10", title: "Handle permission", project: "opencode-slack" },
-  { sessionID: "fixture-11", title: "Run focused tests", project: "opencode" },
-  { sessionID: "fixture-12", title: "Prepare review", project: "opencode-drive" },
+  { sessionID: "fixture-1", title: "实现多会话标签栏", project: "deepseek" },
+  { sessionID: "fixture-2", title: "排查终端图像渲染", project: "deepseek" },
+  { sessionID: "fixture-3", title: "用于测试截断省略效果的超长会话标题示例", project: "deepseek-cli" },
+  { sessionID: "fixture-4", title: "修复模型服务商连接状态", project: "deepseek" },
+  { sessionID: "fixture-5", title: "审阅过渡动画性能", project: "deepseek-cli" },
+  { sessionID: "fixture-6", title: "未命名会话自动生成标题", project: "deepseek-harness" },
+  { sessionID: "fixture-7", title: "编排后续子任务队列", project: "deepseek" },
+  { sessionID: "fixture-8", title: "检查窄屏终端自适应布局", project: "deepseek-harness" },
+  { sessionID: "fixture-9", title: "分析流式输出延迟", project: "deepseek" },
+  { sessionID: "fixture-10", title: "处理工具执行权限审批", project: "deepseek-cli" },
+  { sessionID: "fixture-11", title: "运行压力测试套件", project: "deepseek" },
+  { sessionID: "fixture-12", title: "整理代码评审摘要", project: "deepseek-harness" },
 ]
 
 const FIXTURE_STATUSES: Record<string, FixtureStatus> = {
@@ -53,21 +53,19 @@ const FIXTURE_STATUSES: Record<string, FixtureStatus> = {
 }
 const FIXTURE_OUTCOMES = { "fixture-5": "completed", "fixture-6": "failed" } as const
 
-// Plausible targets for the fake transcript's tool calls, picked per fixture index.
 const TRANSCRIPT_FILES = [
-  "packages/tui/src/component/session-tabs.tsx",
-  "packages/tui/src/component/tab-pulse.tsx",
-  "packages/tui/src/context/session-tabs-model.ts",
-  "packages/core/src/session/runner.ts",
-  "packages/server/src/routes/session.ts",
-  "packages/tui/src/ui/animation.ts",
+  "src/upstream/tui/component/session-tabs.tsx",
+  "src/upstream/tui/component/tab-pulse.tsx",
+  "src/upstream/tui/context/session-tabs-model.ts",
+  "src/bridge/cordis-store.ts",
+  "src/dsh-adapter/session-routes.ts",
+  "src/upstream/tui/ui/animation.ts",
 ]
 
 function SessionTabsStory(props: { context: Plugin.Context }) {
   const dimensions = useTerminalDimensions()
   const theme = props.context.theme
   const dialog = useDialog()
-  // A keyed store mirrors production: retitles mutate rows in place instead of remounting them.
   const [tabStore, setTabStore] = createStore<{ items: { sessionID: string; title?: string }[] }>({
     items: FIXTURE_TABS.slice(0, 6).map((tab) => ({ ...tab })),
   })
@@ -75,7 +73,7 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
   const setItems = (next: { sessionID: string; title?: string }[]) =>
     setTabStore("items", reconcile(next, { key: "sessionID" }))
   const [active, setActive] = createSignal<string | undefined>("fixture-1")
-  const [lastEvent, setLastEvent] = createSignal("idle / working / question / permission / complete / error")
+  const [lastEvent, setLastEvent] = createSignal("空闲 / 运行中 / 提问 / 权限确认 / 完成 / 异常")
   const [statuses, setStatuses] = createSignal<Record<string, FixtureStatus>>(FIXTURE_STATUSES)
   const [orientation, setOrientation] = createSignal<"horizontal" | "vertical">("vertical")
   const [width, setWidth] = createSignal(SESSION_SIDEBAR_WIDTH)
@@ -95,7 +93,6 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
   const markers = Object.keys(TAB_UNREAD_MARKERS) as TabUnreadMarker[]
   const [marker, setMarker] = createSignal<TabUnreadMarker>("small-dot")
   const [animations, setAnimations] = createSignal(true)
-  // Unread clears on select, so the transcript remembers how each session's last run ended.
   const [outcomes, setOutcomes] = createSignal<Record<string, "completed" | "failed">>(FIXTURE_OUTCOMES)
   const number = (sessionID: string) => tabs().findIndex((tab) => tab.sessionID === sessionID) + 1
 
@@ -108,14 +105,11 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
         ...current,
         [sessionID]: { ...(current[sessionID] ?? EMPTY_SESSION_TAB_STATUS), busy: false, attention: false, unread },
       }))
-      // An untitled session earns its title after its first completed run, like a real summarization.
       const index = number(sessionID) - 1
       const fixture = FIXTURE_TABS.find((tab) => tab.sessionID === sessionID)
       if (!failed && fixture && tabs()[index]?.title === undefined) setTabStore("items", index, "title", fixture.title)
     })
-    setLastEvent(
-      `tab ${number(sessionID)} ${failed ? "failed" : "completed"}${unread ? " (unread)" : " while selected"}`,
-    )
+    setLastEvent(`标签 ${number(sessionID)} ${failed ? "执行失败" : "已完成"}${unread ? "（未读）" : ""}`)
   }
 
   const select = (sessionID: string) => {
@@ -129,12 +123,12 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
   const addTab = () => {
     const next = FIXTURE_TABS.find((fixture) => !tabs().some((tab) => tab.sessionID === fixture.sessionID))
     if (!next) {
-      setLastEvent("all fixture tabs are open")
+      setLastEvent("所有示例标签页均已打开")
       return
     }
     setItems([...tabs().map((tab) => ({ ...tab })), { sessionID: next.sessionID }])
     select(next.sessionID)
-    setLastEvent(`tab ${number(next.sessionID)} opened untitled; run it to earn its title`)
+    setLastEvent(`标签 ${number(next.sessionID)} 已新建`)
   }
 
   const controller = {
@@ -144,7 +138,7 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
     search() {
       dialog.replace(() => (
         <DialogSelect
-          title="Sessions (fixture)"
+          title="示例会话列表"
           current={active()}
           options={FIXTURE_TABS.map((tab) => ({ title: tab.title, value: tab.sessionID, description: tab.project }))}
           onSelect={(option) => {
@@ -167,7 +161,7 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
     rename(sessionID: string) {
       dialog.replace(() => (
         <DialogPrompt
-          title="Rename fixture tab"
+          title="重命名示例标签页"
           value={tabs().find((tab) => tab.sessionID === sessionID)?.title}
           onConfirm={(title) => {
             if (!title.trim()) return
@@ -219,7 +213,7 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
       delete next[sessionID]
       return next
     })
-    setLastEvent(`tab ${number(sessionID)} running`)
+    setLastEvent(`标签 ${number(sessionID)} 运行中`)
   }
   const prompt = (sessionID: string) => {
     const wasBusy = controller.status(sessionID).busy
@@ -235,14 +229,13 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
         },
       }
     })
-    setLastEvent(`prompt sent to tab ${number(sessionID)}${wasBusy ? " while running" : ""}`)
+    setLastEvent(`已向标签 ${number(sessionID)} 发送消息${wasBusy ? "（运行中排队）" : ""}`)
   }
   const randomInactiveTab = () => {
     const candidates = tabs().filter((tab) => {
       const status = controller.status(tab.sessionID)
       return !status.busy && !status.unread && !status.attention
     })
-    // Untitled sessions run first so their title arrival is easy to trigger.
     const untitled = candidates.filter((tab) => tab.title === undefined)
     const pool = untitled.length > 0 ? untitled : candidates
     return pool[Math.floor(Math.random() * pool.length)]
@@ -254,11 +247,9 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
     })
     return candidates[Math.floor(Math.random() * candidates.length)]
   }
-  // A fake transcript for the selected session so tab switches feel like moving between real
-  // sessions; the tail line tracks the live status of the current run.
   const transcript = () => {
     const current = active()
-    if (!current) return [{ text: "no session selected", color: theme.text.muted }]
+    if (!current) return [{ text: "未选中任何会话", color: theme.text.muted }]
     const index = Math.max(
       0,
       FIXTURE_TABS.findIndex((fixture) => fixture.sessionID === current),
@@ -272,30 +263,30 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
       { text: "", color: theme.text.base },
     ]
     if (!status.busy && !status.attention && outcome === undefined) {
-      lines.push({ text: "no activity yet — press s to run this session", color: theme.text.muted })
+      lines.push({ text: "暂无执行记录 — 按 s 启动此会话", color: theme.text.muted })
       return lines
     }
     lines.push(
-      { text: "● Taking a look — reading the relevant code first.", color: theme.text.base },
+      { text: "● 正在检查相关代码文件。", color: theme.text.base },
       { text: "", color: theme.text.base },
-      { text: `  ✱ Read ${file}`, color: theme.text.muted },
-      { text: `  ✱ Edit ${file}`, color: theme.text.muted },
-      { text: `  ✱ Bash bun run test`, color: theme.text.muted },
+      { text: `  ✱ 读取 ${file}`, color: theme.text.muted },
+      { text: `  ✱ 编辑 ${file}`, color: theme.text.muted },
+      { text: `  ✱ 执行 npm test`, color: theme.text.muted },
       { text: "", color: theme.text.base },
     )
     if (status.attention === "question")
-      lines.push({ text: "? Which approach should I take?", color: theme.hue.accent[200] })
+      lines.push({ text: "? 请选择实施方案", color: theme.hue.accent[200] })
     else if (status.attention === "permission")
-      lines.push({ text: "! Waiting for permission to run the command", color: theme.hue.accent[200] })
-    else if (status.busy) lines.push({ text: "● Working…", color: theme.hue.interactive[200] })
+      lines.push({ text: "! 等待命令执行权限确认", color: theme.hue.accent[200] })
+    else if (status.busy) lines.push({ text: "● 执行中…", color: theme.hue.interactive[200] })
     else if (outcome === "failed")
       lines.push({
-        text: `✗ bun run test failed — 3 tests failing in ${file}`,
+        text: `✗ npm test 失败 — ${file} 中有 3 项用例未通过`,
         color: theme.text.feedback.error.base,
       })
     else
       lines.push({
-        text: `✓ Done — updated ${file} and the tests pass.`,
+        text: `✓ 已完成 — 已更新 ${file} 且测试全部通过。`,
         color: theme.text.feedback.success.base,
       })
     return lines
@@ -306,9 +297,7 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
     const running = values.filter((status) => status.busy && !status.attention).length
     const waiting = values.filter((status) => status.attention).length
     const unread = values.filter((status) => status.unread !== undefined).length
-    return [`selected ${number(active() ?? "")}`, `${running} running`, `${waiting} waiting`, `${unread} unread`].join(
-      "  ·  ",
-    )
+    return [`当前 ${number(active() ?? "")}`, `${running} 运行中`, `${waiting} 待处理`, `${unread} 未读`].join("  ·  ")
   }
 
   const reset = (showcase = false) => {
@@ -324,25 +313,25 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
       setWidth(SESSION_SIDEBAR_WIDTH)
       setIndicators("status")
     })
-    setLastEvent(showcase ? "all six states are visible" : "reset; all tabs idle")
+    setLastEvent(showcase ? "展示全部六种状态" : "已重置为空闲状态")
   }
 
   props.context.keymap.layer(() => ({
     commands: [
       {
         bind: "escape",
-        title: "Back to storybook",
-        group: "Storybook",
+        title: "返回组件预览",
+        group: "组件预览",
         run() {
           props.context.ui.router.navigate({ type: "plugin", name: "storybook" })
         },
       },
-      { bind: "up,k,left,h", title: "Previous tab", group: "Storybook", run: () => cycle(-1) },
-      { bind: "down,j,right,l", title: "Next tab", group: "Storybook", run: () => cycle(1) },
+      { bind: "up,k,left,h", title: "上一个标签页", group: "组件预览", run: () => cycle(-1) },
+      { bind: "down,j,right,l", title: "下一个标签页", group: "组件预览", run: () => cycle(1) },
       ...Array.from({ length: 10 }, (_, index) => ({
         bind: `${(index + 1) % 10},ctrl+${(index + 1) % 10}`,
-        title: `Select tab ${index + 1}`,
-        group: "Storybook",
+        title: `选择标签页 ${index + 1}`,
+        group: "组件预览",
         run() {
           const tab = tabs()[index]
           if (tab) select(tab.sessionID)
@@ -350,12 +339,12 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
       })),
       {
         bind: "space",
-        title: "Start a random tab",
-        group: "Storybook",
+        title: "随机启动空闲标签页",
+        group: "组件预览",
         run() {
           const tab = randomInactiveTab()
           if (!tab) {
-            setLastEvent("every tab is busy or unread; select tabs to read them, or press r")
+            setLastEvent("所有标签页均在运行或未读；请切换阅读或按 r 重置")
             return
           }
           startRun(tab.sessionID)
@@ -363,12 +352,12 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
       },
       {
         bind: "e",
-        title: "End a random running tab",
-        group: "Storybook",
+        title: "随机结束运行中标签页",
+        group: "组件预览",
         run() {
           const tab = randomRunningTab()
           if (!tab) {
-            setLastEvent("no tabs are running; press space to start one")
+            setLastEvent("当前无运行中标签页；按空格启动")
             return
           }
           finishRun(tab.sessionID)
@@ -376,8 +365,8 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
       },
       {
         bind: "p",
-        title: "Prompt selected tab",
-        group: "Storybook",
+        title: "向当前标签页发送消息",
+        group: "组件预览",
         run() {
           const current = active()
           if (!current) return
@@ -385,16 +374,14 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
         },
       },
       {
-        // Random runs may select any eligible tab; this command guarantees the edge flash
-        // and running sweep can be watched under the cursor.
         bind: "s",
-        title: "Run selected tab",
-        group: "Storybook",
+        title: "运行当前标签页",
+        group: "组件预览",
         run() {
           const current = active()
           if (!current) return
           if (controller.status(current).busy && !controller.status(current).attention) {
-            setLastEvent(`tab ${number(current)} is already running`)
+            setLastEvent(`标签 ${number(current)} 已在运行中`)
             return
           }
           startRun(current)
@@ -402,14 +389,14 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
       },
       ...(
         [
-          { bind: "q", title: "Ask a question", attention: "question" },
-          { bind: "a", title: "Request permission", attention: "permission" },
-          { bind: "i", title: "Set idle", attention: false },
+          { bind: "q", title: "模拟提问", attention: "question" },
+          { bind: "a", title: "模拟权限确认", attention: "permission" },
+          { bind: "i", title: "设为空闲", attention: false },
         ] as const
       ).map((state) => ({
         bind: state.bind,
         title: state.title,
-        group: "Storybook",
+        group: "组件预览",
         run() {
           const current = active()
           if (!current) return
@@ -418,57 +405,56 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
             ...statuses,
             [current]: { ...EMPTY_SESSION_TAB_STATUS, busy: Boolean(state.attention), attention: state.attention },
           }))
-          setLastEvent(`tab ${number(current)} ${state.attention || "idle"}`)
+          setLastEvent(`标签 ${number(current)} ${state.attention || "空闲"}`)
         },
       })),
       ...(
         [
-          { bind: "f", title: "Complete selected tab", failed: false },
-          { bind: "x", title: "Fail selected tab", failed: true },
+          { bind: "f", title: "完成当前标签页", failed: false },
+          { bind: "x", title: "使当前标签页失败", failed: true },
         ] as const
       ).map((state) => ({
         bind: state.bind,
         title: state.title,
-        group: "Storybook",
+        group: "组件预览",
         run() {
           const current = active()
           if (!current) return
-          // Leave the result unread so its indicator can be inspected before selecting it again.
           cycle(1)
           finishRun(current, state.failed)
         },
       })),
       {
         bind: "c",
-        title: "Cycle spinner shape",
-        group: "Storybook",
+        title: "切换加载图标样式",
+        group: "组件预览",
         run: () => setSpinner((value) => spinners[(spinners.indexOf(value) + 1) % spinners.length]),
       },
       {
         bind: "u",
-        title: "Cycle unread marker",
-        group: "Storybook",
+        title: "切换未读标记样式",
+        group: "组件预览",
         run: () => setMarker((value) => markers[(markers.indexOf(value) + 1) % markers.length]),
       },
-      { bind: "m", title: "Toggle animations", group: "Storybook", run: () => setAnimations((value) => !value) },
+      { bind: "m", title: "开关动画", group: "组件预览", run: () => setAnimations((value) => !value) },
       {
         bind: "g",
-        title: "Toggle status icons or numbers",
-        group: "Storybook",
+        title: "切换状态图标或序号",
+        group: "组件预览",
         run: () => setIndicators((value) => (value === "status" ? "numbers" : "status")),
       },
-      { bind: "t", title: "Add tab", group: "Storybook", run: addTab },
-      { bind: "d", title: "Close tab", group: "Storybook", run: () => controller.close() },
+      { bind: "t", title: "新建标签页", group: "组件预览", run: addTab },
+      { bind: "d", title: "关闭标签页", group: "组件预览", run: () => controller.close() },
       {
         bind: "b",
-        title: "Switch minimum or default width",
-        group: "Storybook",
+        title: "切换紧凑或默认宽度",
+        group: "组件预览",
         run: () => setWidth(railCompact() ? SESSION_SIDEBAR_WIDTH : SESSION_TABS_COMPACT_WIDTH),
       },
       {
         bind: "n",
-        title: "Cycle tab count",
-        group: "Storybook",
+        title: "切换标签页数量",
+        group: "组件预览",
         run() {
           const count = tabs().length < 6 ? 6 : tabs().length < 12 ? 12 : 3
           setItems(FIXTURE_TABS.slice(0, count).map((tab) => ({ ...tab })))
@@ -477,14 +463,14 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
       },
       {
         bind: "o",
-        title: "Toggle tab orientation",
-        group: "Storybook",
+        title: "切换横向或纵向布局",
+        group: "组件预览",
         run() {
           setOrientation((value) => (value === "vertical" ? "horizontal" : "vertical"))
         },
       },
-      { bind: "r,shift+r", title: "Reset to idle", group: "Storybook", run: () => reset() },
-      { bind: "v", title: "Show all states", group: "Storybook", run: () => reset(true) },
+      { bind: "r,shift+r", title: "重置为空闲", group: "组件预览", run: () => reset() },
+      { bind: "v", title: "展示全部状态", group: "组件预览", run: () => reset(true) },
     ],
   }))
 
@@ -527,37 +513,37 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
       </box>
       <StoryFooter
         context={props.context}
-        title="storybook / tabs"
+        title="组件预览 / 会话标签栏"
         details={[
-          vertical() ? `${railCompact() ? "compact rail" : "expanded rail"} · ${resize.size()} cols` : "top strip",
+          vertical() ? `${railCompact() ? "紧凑侧栏" : "展开侧栏"} · ${resize.size()} 列` : "顶部横条",
           spinner(),
           indicators(),
           `${TAB_UNREAD_MARKERS[marker()]} ${marker()}`,
-          animations() ? "animated" : "still",
+          animations() ? "动画开启" : "静态",
         ]}
         status={stateSummary()}
         message={lastEvent()}
         controls={[
-          { shortcut: "b", label: "min/default width" },
-          { shortcut: "n", label: "3/6/12 tabs" },
-          { shortcut: "s", label: "work" },
-          { shortcut: "space/e", label: "random work" },
-          { shortcut: "p", label: "prompt" },
-          { shortcut: "q", label: "question" },
-          { shortcut: "a", label: "permission" },
-          { shortcut: "i", label: "idle" },
-          { shortcut: "f/x", label: "complete/fail" },
-          { shortcut: "t/d", label: "add/close" },
-          { shortcut: "c", label: "spinner" },
-          { shortcut: "g", label: "status/numbers" },
-          { shortcut: "u", label: "unread marker" },
-          { shortcut: "m", label: "motion" },
-          { shortcut: "↑/↓", label: "select" },
-          { shortcut: "o", label: "layout" },
-          { shortcut: "drag edge", label: "resize / double-click reset" },
-          { shortcut: "r", label: "reset idle" },
-          { shortcut: "v", label: "all states" },
-          { shortcut: "esc", label: "back" },
+          { shortcut: "b", label: "紧凑/默认宽度" },
+          { shortcut: "n", label: "3/6/12 标签" },
+          { shortcut: "s", label: "运行" },
+          { shortcut: "space/e", label: "随机运行" },
+          { shortcut: "p", label: "发送" },
+          { shortcut: "q", label: "提问" },
+          { shortcut: "a", label: "权限" },
+          { shortcut: "i", label: "空闲" },
+          { shortcut: "f/x", label: "完成/失败" },
+          { shortcut: "t/d", label: "新增/关闭" },
+          { shortcut: "c", label: "加载样式" },
+          { shortcut: "g", label: "图标/序号" },
+          { shortcut: "u", label: "未读样式" },
+          { shortcut: "m", label: "动画" },
+          { shortcut: "↑/↓", label: "选择" },
+          { shortcut: "o", label: "布局" },
+          { shortcut: "拖拽边缘", label: "调整宽度" },
+          { shortcut: "r", label: "重置" },
+          { shortcut: "v", label: "全部状态" },
+          { shortcut: "esc", label: "返回" },
         ]}
       />
     </box>
@@ -566,6 +552,6 @@ function SessionTabsStory(props: { context: Plugin.Context }) {
 
 export const sessionTabsStory: Story = {
   id: "session-tabs",
-  title: "Tabs",
+  title: "多会话标签栏",
   render: (context) => <SessionTabsStory context={context} />,
 }

@@ -16,13 +16,11 @@ export function ScriptsTab(props: { sessionID: string }) {
   const composer = useComposerTab()
   const shortcuts = Keymap.useShortcuts()
 
-  // Scripts show for the main session only, like desktop.
   const runningScripts = createMemo(() =>
     data.session.get(props.sessionID)?.parentID
       ? []
       : data.job.list(props.sessionID).filter((job) => job.kind === "codemode" && job.sessionID === props.sessionID),
   )
-  // Labels scan the transcript, so only while the tab shows.
   const entries = createMemo(() => {
     if (!composer.active("scripts")) return []
     const messages = data.session.message.list(props.sessionID)
@@ -68,10 +66,10 @@ export function ScriptsTab(props: { sessionID: string }) {
         onCleanup(
           composer.register({
             id: "scripts",
-            label: "Scripts",
+            label: "脚本",
             hints: () =>
               runningScripts()[store.selected]
-                ? [{ label: "cancel", shortcut: shortcuts.get("composer.script.cancel") ?? "" }]
+                ? [{ label: "取消", shortcut: shortcuts.get("composer.script.cancel") ?? "" }]
                 : [],
           }),
         )
@@ -86,8 +84,8 @@ export function ScriptsTab(props: { sessionID: string }) {
     commands: [
       {
         id: "composer.script.up",
-        title: "Previous script",
-        group: "Composer",
+        title: "上一脚本任务",
+        group: "面板",
         run() {
           if (store.selected === 0) {
             composer.close()
@@ -98,8 +96,8 @@ export function ScriptsTab(props: { sessionID: string }) {
       },
       {
         id: "composer.script.down",
-        title: "Next script",
-        group: "Composer",
+        title: "下一脚本任务",
+        group: "面板",
         run() {
           const count = runningScripts().length
           if (count === 0) return
@@ -108,8 +106,8 @@ export function ScriptsTab(props: { sessionID: string }) {
       },
       {
         id: "composer.script.cancel",
-        title: "Cancel script",
-        group: "Composer",
+        title: "取消脚本任务",
+        group: "面板",
         run() {
           const job = runningScripts()[store.selected]
           if (job) void client.api.experimental.job.cancel({ id: job.id })

@@ -22,26 +22,25 @@ export function cliErrorMessage(input: unknown): string | undefined {
       ? model.suggestions.filter((item): item is string => typeof item === "string")
       : []
     return [
-      `Model not found: ${field(model, "providerID")}/${field(model, "modelID")}`,
-      ...(suggestions.length ? ["Did you mean: " + suggestions.join(", ")] : []),
-      "Try: `opencode models` to list available models",
-      "Or check your config (opencode.json) provider/model names",
+      `未找到指定模型: ${field(model, "providerID")}/${field(model, "modelID")}`,
+      ...(suggestions.length ? ["相近可用模型: " + suggestions.join(", ")] : []),
+      "提示: 在终端界面输入 `/models` 可查看可用模型列表，或输入 `/account` 检查提供商与 API 密钥配置",
     ].join("\n")
   }
 
   const provider = configData(input, "ProviderInitError")
   if (provider)
-    return `Failed to initialize provider "${field(provider, "providerID")}". Check credentials and configuration.`
+    return `初始化提供商「${field(provider, "providerID")}」失败，请检查账号登录状态与 API 密钥配置。`
 
   const json = configData(input, "ConfigJsonError")
   if (json) {
     const message = field(json, "message")
-    return `Config file at ${field(json, "path")} is not valid JSON(C)` + (message ? `: ${message}` : "")
+    return `配置文件 ${field(json, "path")} 不是有效的 JSON(C) 格式` + (message ? `: ${message}` : "")
   }
 
   const directory = configData(input, "ConfigDirectoryTypoError")
   if (directory) {
-    return `Directory "${field(directory, "dir")}" in ${field(directory, "path")} is not valid. Rename the directory to "${field(directory, "suggestion")}" or remove it. This is a common typo.`
+    return `${field(directory, "path")} 中的目录名「${field(directory, "dir")}」无效，请重命名为「${field(directory, "suggestion")}」或将其移除。`
   }
 
   const frontmatter = configData(input, "ConfigFrontmatterError")
@@ -62,7 +61,7 @@ export function cliErrorMessage(input: unknown): string | undefined {
         })
       : []
     return [
-      `Configuration is invalid${path && path !== "config" ? ` at ${path}` : ""}` + (message ? `: ${message}` : ""),
+      `配置项无效${path && path !== "config" ? ` (${path})` : ""}` + (message ? `: ${message}` : ""),
       ...issues.map((issue) => "↳ " + issue.message + " " + issue.path.join(".")),
     ].join("\n")
   }
@@ -98,20 +97,17 @@ export function errorFormat(error: unknown): string {
   if (typeof error === "object" && error !== null) {
     try {
       const json = JSON.stringify(error, null, 2)
-      // Plain objects whose own properties are all non-enumerable (or empty)
-      // serialize to "{}", which prints as a useless bare `{}` on stderr.
-      // Fall back to a custom toString first, then to ctor name + own prop names.
       if (json === "{}") {
         const str = String(error)
         if (str && str !== "[object Object]") return str
         const ctor = error.constructor?.name
-        const prefix = ctor && ctor !== "Object" ? ctor : "Error"
+        const prefix = ctor && ctor !== "Object" ? ctor : "错误"
         const names = Object.getOwnPropertyNames(error)
-        return names.length === 0 ? `${prefix} (no message)` : `${prefix} { ${names.join(", ")} }`
+        return names.length === 0 ? `${prefix} (无详细信息)` : `${prefix} { ${names.join(", ")} }`
       }
       return json
     } catch {
-      return "Unexpected error (unserializable)"
+      return "未知异常 (无法序列化)"
     }
   }
 
@@ -137,5 +133,5 @@ export function errorMessage(error: unknown): string {
 
   const formatted = errorFormat(error)
   if (formatted) return formatted
-  return "unknown error"
+  return "未知错误"
 }

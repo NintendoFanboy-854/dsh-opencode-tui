@@ -13,16 +13,16 @@ const text = `Click, double-click, drag, right-click, or Ctrl/Shift+click the li
 
 **Long bare URL:** https://www.rockauto.com/en/catalog/dodge,2004,ram+1500,4.7l+v8,1432463,brake+&+wheel+hub,brake+pad,1684
 
-**Named link:** read [the OpenTUI terminal capabilities guide](https://github.com/anomalyco/opentui/blob/main/packages/core/docs/terminal-capabilities.mdx) for details.
+**Named link:** read [the DeepSeek API documentation](https://api-docs.deepseek.com/) for details.
 
-**URL in inline code (not linked):** \`https://github.com/anomalyco/opencode/issues/51727#issuecomment-wrapped-link\`
+**URL in inline code (not linked):** \`https://github.com/deepseek-ai/DeepSeek-V3/issues/1#issuecomment-wrapped-link\`
 
-**Relative link (not http):** see [link.tsx](packages/tui/src/ui/link.tsx).
+**Relative link (not http):** see [link.tsx](src/upstream/tui/ui/link.tsx).
 
 | Issue | Link |
 | --- | --- |
-| Wrapped links | https://github.com/anomalyco/opencode/issues/51727 |
-| Ctrl+click | https://github.com/anomalyco/opencode/issues/44442 |
+| Wrapped links | https://github.com/deepseek-ai/DeepSeek-V3/issues/1 |
+| Ctrl+click | https://github.com/deepseek-ai/DeepSeek-R1/issues/2 |
 
 - A list item ending in https://example.com/a/very/long/path/that/keeps/going/until/it/wraps/around`
 
@@ -48,20 +48,20 @@ function LinkClicksStory(props: { context: Plugin.Context }) {
     commands: [
       {
         bind: "escape",
-        title: "Back to storybook",
-        group: "Storybook",
+        title: "返回组件预览",
+        group: "组件预览",
         run: () => props.context.ui.router.navigate({ type: "plugin", name: "storybook" }),
       },
       {
         bind: "w",
-        title: "Toggle narrow width",
-        group: "Storybook",
+        title: "切换窄屏宽度",
+        group: "组件预览",
         run: () => setNarrow((value) => !value),
       },
       {
         bind: "m",
-        title: "Toggle markdown mode",
-        group: "Storybook",
+        title: "切换 Markdown 模式",
+        group: "组件预览",
         run: () => setMarkdownMode((mode) => (mode === "rendered" ? "source" : "rendered")),
       },
     ],
@@ -107,12 +107,12 @@ function LinkClicksStory(props: { context: Plugin.Context }) {
       </context.Provider>
       <StoryFooter
         context={props.context}
-        title="storybook / Link clicks"
-        details={[`${width()} cols`, markdownMode()]}
+        title="组件预览 / 链接点击"
+        details={[`${width()} 列`, markdownMode()]}
         controls={[
-          { shortcut: "w", label: "narrow/full width" },
-          { shortcut: "m", label: "rendered/source" },
-          { shortcut: "esc", label: "back" },
+          { shortcut: "w", label: "窄屏/全宽" },
+          { shortcut: "m", label: "渲染/源码" },
+          { shortcut: "esc", label: "返回" },
         ]}
       />
     </box>
@@ -121,6 +121,6 @@ function LinkClicksStory(props: { context: Plugin.Context }) {
 
 export const linkClicksStory: Story = {
   id: "link-clicks",
-  title: "Link clicks",
+  title: "链接点击",
   render: (context) => <LinkClicksStory context={context} />,
 }

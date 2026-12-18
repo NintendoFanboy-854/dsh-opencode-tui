@@ -6,14 +6,14 @@ import { useTheme } from "../../context/theme"
 import { isPlayableVideo, mediaName, type MediaItem } from "./model"
 import { createImageSource, createVideoFile } from "./source"
 
-/** A hovered video tile plays once the pointer rests this long, so sweeping across tiles opens no players. */
 const HOVER_REST_MS = 300
 
-/**
- * A thumbnail for an image or video. A video shows a poster frame while the media context lets it keep a player, and
- * plays silently in a loop as the one active tile once the pointer rests on it; leaving it pauses and returns to the
- * poster. A click calls `onOpen`. A video over the limit shows only its name, keeping no decoder open.
- */
+const KIND_LABELS: Record<MediaItem["kind"], string> = {
+  image: "图片",
+  video: "视频",
+  other: "文件",
+}
+
 export function MediaTile(props: { item: MediaItem; width: number; height: number; onOpen?: () => void }) {
   const media = useMedia()
   const theme = useTheme()
@@ -22,6 +22,8 @@ export function MediaTile(props: { item: MediaItem; width: number; height: numbe
   const click = createMediaClick(() => props.onOpen?.())
   const poster = () => isPlayableVideo(props.item)
   const active = () => media.activeTile() === key
+  const tileWidth = () => Math.max(4, Math.floor(props.width || 16))
+  const tileHeight = () => Math.max(2, Math.floor(props.height || 6))
   let box: BoxRenderable | undefined
   let hovered = false
   let rest: TimerHandle | undefined
@@ -39,15 +41,15 @@ export function MediaTile(props: { item: MediaItem; width: number; height: numbe
   }
 
   createEffect(() => {
-    if (poster()) onCleanup(media.trackPoster(key, box!))
+    if (poster() && box) onCleanup(media.trackPoster(key, box))
   })
   onCleanup(release)
 
   return (
     <box
       ref={(element: BoxRenderable) => (box = element)}
-      width={props.width}
-      height={props.height}
+      width={tileWidth()}
+      height={tileHeight()}
       flexShrink={0}
       position="relative"
       backgroundColor={theme.background.raised.base}
@@ -58,22 +60,20 @@ export function MediaTile(props: { item: MediaItem; width: number; height: numbe
       onMouseMove={() => rest && arm()}
       onMouseOut={() => {
         hovered = false
-        // Moving between the tile's own children fires out and then over; only leaving the tile releases it.
         queueMicrotask(() => !hovered && release())
       }}
       {...click}
     >
       <Switch fallback={<TileLabel item={props.item} />}>
         <Match when={props.item.kind === "image"}>
-          <TileImage item={props.item} />
+          <TileImage item={props.item} width={tileWidth()} height={tileHeight()} />
         </Match>
         <Match when={poster() && (active() || media.posterOpen(key))}>
-          <TileVideo item={props.item} active={active()} />
+          <TileVideo item={props.item} active={active()} width={tileWidth()} height={tileHeight()} />
         </Match>
         <Match when={poster() && media.posterShown(key)}>
           <TileLabel item={props.item} text={`▶ ${mediaName(props.item)}`} />
         </Match>
-        {/* Further off screen, a video tile draws nothing. */}
         <Match when={poster()}>{null}</Match>
       </Switch>
     </box>
@@ -82,34 +82,40 @@ export function MediaTile(props: { item: MediaItem; width: number; height: numbe
 
 function TileLabel(props: { item: MediaItem; text?: string }) {
   const theme = useTheme()
+  const kindLabel = () => KIND_LABELS[props.item.kind] ?? "文件"
   return (
     <box width="100%" height="100%" alignItems="center" justifyContent="center">
       <text fg={theme.text.muted} wrapMode="none" truncate selectable={false}>
-        {props.text ?? (props.item.name ? `${props.item.kind} · ${mediaName(props.item)}` : props.item.kind)}
+        {props.text ?? (props.item.name ? `${kindLabel()} · ${mediaName(props.item)}` : kindLabel())}
       </text>
     </box>
   )
 }
 
-export function TileImage(props: { item: MediaItem }) {
+export function TileImage(props: { item: MediaItem; width?: number; height?: number }) {
   const source = createImageSource(() => props.item)
   return (
-    <Show when={!source.failed()} fallback={<TileLabel item={props.item} />}>
-      <image source={source.source()} fit="cover" protocol="auto" width="100%" height="100%" onError={source.onError} />
+    <Show when={!source.failed()} fallback={<TileLabel item={props.item} text="无法加载图片预览" />}>
+      <image
+        source={source.source()}
+        fit="cover"
+        protocol="auto"
+        width={props.width && props.width > 0 ? props.width : "100%"}
+        height={props.height && props.height > 0 ? props.height : "100%"}
+        onError={source.onError}
+      />
     </Show>
   )
 }
 
-function TileVideo(props: { item: MediaItem; active: boolean }) {
+function TileVideo(props: { item: MediaItem; active: boolean; width?: number; height?: number }) {
   const media = useMedia()
   const theme = useTheme()
   const file = createVideoFile(() => props.item)
   const [video, setVideo] = createSignal<VideoRenderable>()
   const [duration, setDuration] = createSignal<number>()
-  // The file that failed to open, so a new file for a changed item gets its own try. While loading, the tile is empty.
   const [broken, setBroken] = createSignal<string>()
 
-  // Seeking before the player is ready does nothing; the duration arrives with readiness and seeks it to the poster.
   createEffect(() => {
     const player = video()
     if (!player) return
@@ -137,8 +143,8 @@ function TileVideo(props: { item: MediaItem; active: boolean }) {
                 loop
                 fit="cover"
                 maxFps={media.thumbnailFps()}
-                width="100%"
-                height="100%"
+                width={props.width && props.width > 0 ? props.width : "100%"}
+                height={props.height && props.height > 0 ? props.height : "100%"}
                 onReady={(metadata) => {
                   setDuration(metadata.duration)
                   media.noteDuration(props.item, metadata.duration)
@@ -158,10 +164,6 @@ function TileVideo(props: { item: MediaItem; active: boolean }) {
   )
 }
 
-/**
- * Mouse handlers that call `run` on a left press and release over the same element. A release that ends a text
- * selection reaches copy-on-select instead, and a drag that started elsewhere, or left the element, clicks nothing.
- */
 export function createMediaClick(run: () => void) {
   const renderer = useRenderer()
   let pressed = false
@@ -171,7 +173,6 @@ export function createMediaClick(run: () => void) {
       const press = pressed
       pressed = false
       if (!press || event.button !== 0 || event.isDragging || renderer.getSelection()?.getSelectedText()) return
-      // The element that a drag started on gets its release wherever it ends.
       const element = event.currentTarget!
       if (event.x < element.x || event.x >= element.x + element.width) return
       if (event.y < element.y || event.y >= element.y + element.height) return
@@ -181,7 +182,6 @@ export function createMediaClick(run: () => void) {
   }
 }
 
-/** Where a paused tile shows its poster: 10% in, past the fade most clips open with, and at most 30 s. */
 export function posterTime(duration: number) {
   return duration < 3 ? 0 : Math.min(duration * 0.1, 30)
 }

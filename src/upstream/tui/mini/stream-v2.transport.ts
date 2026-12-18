@@ -359,13 +359,13 @@ function shellTerminal(
   output: { output: string; cursor: number; size: number; truncated: boolean },
 ) {
   const incomplete = output.truncated || output.cursor < output.size
-  const text = `${output.output}${incomplete ? `${output.output.endsWith("\n") || !output.output ? "" : "\n"}[output truncated]` : ""}`
+  const text = `${output.output}${incomplete ? `${output.output.endsWith("\n") || !output.output ? "" : "\n"}[输出已截断]` : ""}`
   const error =
     shell.status === "exited" && shell.exit === 0
       ? undefined
       : shell.status === "exited"
-        ? `Shell exited with code ${shell.exit ?? "unknown"}`
-        : `Shell ${shell.status}`
+        ? `终端命令已退出（退出码 ${shell.exit ?? "未知"}）`
+        : `终端命令 ${shell.status}`
   if (!error) return [shellCommit(id, command, { text, phase: "progress", toolState: "completed" })]
   return [
     ...(text ? [shellCommit(id, command, { text, phase: "progress", toolState: "running" })] : []),
@@ -406,7 +406,7 @@ function skillCommit(messageID: string, name: string, skillID = messageID): Stre
     source: "system",
     messageID,
     partID: `skill:${skillID}`,
-    text: `→ Skill "${name}"`,
+    text: `→ 技能 "${name}"`,
     phase: "start",
   }
 }
@@ -423,7 +423,7 @@ function compactionCommit(messageID: string): StreamCommit {
     source: "system",
     messageID,
     partID: "compaction:header",
-    text: "Compaction",
+    text: "上下文已压缩",
     phase: "start",
     compaction: true,
   }

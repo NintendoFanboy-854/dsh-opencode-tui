@@ -15,8 +15,6 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
   const app = useTuiApp()
   const [copyState, setCopyState] = createSignal<"idle" | "copied" | "failed">("idle")
 
-  // Safe fallback palette per mode (mirrors theme/assets/opencode.json) since the
-  // theme context may be the thing that crashed.
   const isLight = props.mode === "light"
   const colors = isLight
     ? {
@@ -36,19 +34,19 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
         borderSubtle: "#3c3c3c",
         text: "#eeeeee",
         muted: "#808080",
-        primary: "#fab283",
+        primary: "#4d9fff",
         onPrimary: "#0a0a0a",
         error: "#e06c75",
         success: "#7fd88f",
       }
 
-  const message = props.error.message || "An unknown error occurred."
-  const stack = props.error.stack || "No stack trace available."
-  const issueURL = buildIssueURL(message, stack, app.version)
+  const message = props.error.message || "发生未知错误。"
+  const stack = props.error.stack || "暂无可用的堆栈跟踪信息。"
+  const reportText = buildCrashReport(message, stack, app.version)
 
   const copyReport = () => {
     void clipboard
-      .write(issueURL.toString())
+      .write(reportText)
       .then(() => setCopyState("copied"))
       .catch(() => setCopyState("failed"))
   }
@@ -56,12 +54,12 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
   const actions = [
     {
       key: "c",
-      label: () => ({ idle: "Copy report", copied: "✓ Copied", failed: "Copy failed" })[copyState()],
+      label: () => ({ idle: "复制错误报告", copied: "✓ 已复制", failed: "复制失败" })[copyState()],
       copy: true,
       onUse: copyReport,
     },
-    { key: "r", label: () => "Restart", onUse: props.reset },
-    { key: "q", label: () => "Quit", onUse: () => exit() },
+    { key: "r", label: () => "重新加载", onUse: props.reset },
+    { key: "q", label: () => "退出程序", onUse: () => exit() },
   ]
   const [selected, setSelected] = createSignal(0)
   const move = (delta: number) => setSelected((prev) => (prev + delta + actions.length) % actions.length)
@@ -89,7 +87,6 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
       evt.stopPropagation()
       return move(evt.shift ? -1 : 1)
     }
-    // Vertical keys scroll the stack trace; buttons navigate horizontally.
     if (evt.name === "up") return scroll?.scrollBy(-1)
     if (evt.name === "down") return scroll?.scrollBy(1)
     if (evt.name === "pageup" && scroll) return scroll.scrollBy(-scroll.height)
@@ -101,7 +98,6 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
     if (evt.name === "r") return props.reset()
   })
 
-  // Responsive thresholds.
   const contentWidth = () => Math.min(84, Math.max(24, term().width - 4))
   const showSubtext = () => term().height >= 18
   const showFooter = () => term().height >= 20
@@ -115,23 +111,21 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
       alignItems="center"
     >
       <box width={contentWidth()} flexGrow={1} flexDirection="column" paddingTop={1} paddingBottom={1} gap={1}>
-        {/* Headline */}
         <box flexDirection="column" alignItems="center" flexShrink={0}>
           <text attributes={TextAttributes.BOLD} fg={colors.text}>
-            OpenCode crashed
+            DeepSeek Harness 发生异常中断
           </text>
           <Show when={showSubtext()}>
-            <text fg={colors.muted}>An unexpected error stopped the session.</text>
+            <text fg={colors.muted}>未预期的运行异常导致当前界面暂停。</text>
           </Show>
         </box>
 
-        {/* Error message panel */}
         <box
           flexShrink={0}
           border
           borderStyle="rounded"
           borderColor={colors.error}
-          title=" Error "
+          title=" 错误摘要 "
           titleColor={colors.error}
           paddingLeft={2}
           paddingRight={2}
@@ -139,7 +133,6 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
           <text fg={colors.text}>{message}</text>
         </box>
 
-        {/* Actions */}
         <box flexDirection="row" flexWrap="wrap" justifyContent="center" gap={2} rowGap={1} flexShrink={0}>
           <For each={actions}>
             {(action, index) => {
@@ -158,7 +151,7 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
                     onMouseDown={() => setSelected(index())}
                     onMouseUp={() => action.onUse()}
                     backgroundColor={copyColor() ?? (isSelected() ? colors.primary : colors.element)}
-                    minWidth={15}
+                    minWidth={16}
                     alignItems="center"
                     paddingLeft={2}
                     paddingRight={2}
@@ -177,7 +170,6 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
           </For>
         </box>
 
-        {/* Stack trace */}
         <box
           flexGrow={1}
           flexBasis={0}
@@ -185,9 +177,9 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
           border
           borderStyle="rounded"
           borderColor={colors.borderSubtle}
-          title=" Stack trace "
+          title=" 堆栈详情 "
           titleColor={colors.muted}
-          bottomTitle=" ↑↓ scroll "
+          bottomTitle=" ↑↓ 滚动 "
           bottomTitleAlignment="right"
           paddingLeft={1}
           paddingRight={1}
@@ -201,17 +193,16 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
           </scrollbox>
         </box>
 
-        {/* Footer */}
         <Show when={showFooter()}>
           <box flexDirection="column" alignItems="center" flexShrink={0}>
             <text fg={colors.muted}>
               {copyState() === "copied"
-                ? "Report copied — paste it into a new GitHub issue."
+                ? "错误报告已复制到剪贴板，可直接粘贴至问题反馈单。"
                 : copyState() === "failed"
-                  ? "Clipboard write failed. Try again or report the crash manually."
-                  : "Copy the report and open a GitHub issue to help us fix this."}
+                  ? "剪贴板写入失败，请手动复制上方错误信息进行反馈。"
+                  : "可复制错误报告并提交反馈以协助排查此问题。"}
             </text>
-            <text fg={colors.muted}>OpenCode {app.version}</text>
+            <text fg={colors.muted}>DeepSeek Harness {app.version}</text>
           </box>
         </Show>
       </box>
@@ -219,41 +210,15 @@ export function ErrorComponent(props: { error: Error; reset: () => void; mode?: 
   )
 }
 
-function buildIssueURL(message: string, stack: string, version: string) {
-  // Field keys match the ids in .github/ISSUE_TEMPLATE/bug-report.yml so the issue
-  // form opens pre-filled. Populating os/terminal/reproduce keeps the report past
-  // the contributing-guidelines compliance check, which pushes for system info.
-  const url = new URL("https://github.com/anomalyco/opencode/issues/new?template=bug-report.yml")
-  url.searchParams.set("title", `TUI crash: ${message}`)
-  url.searchParams.set("opencode-version", version)
-  url.searchParams.set("os", describeOS())
-  url.searchParams.set("terminal", describeTerminal())
-  url.searchParams.set(
-    "reproduce",
-    "Reported automatically from the OpenCode crash screen. If you can, describe what you were doing when it crashed.",
-  )
-
-  // Budget the stack against the fully URL-encoded length (not the raw length) so
-  // the final link stays under GitHub's practical limit; flag truncation so a
-  // clipped trace is obvious. searchParams.set handles encoding without throwing,
-  // so measuring url.toString() is both correct and safe on any input.
-  const MAX_URL_LENGTH = 6000
-  const marker = "\n… (truncated)"
-  const head = `The OpenCode TUI crashed with an unexpected error.\n\n**Error:** ${message}\n\n**Stack trace:**\n`
-  const setBody = (body: string) => url.searchParams.set("description", head + "```\n" + body + "\n```")
-
-  setBody(stack)
-  if (url.toString().length <= MAX_URL_LENGTH) return url
-
-  // Largest raw stack prefix whose encoded URL (with the marker) still fits.
-  let lo = 0
-  let hi = stack.length
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2)
-    setBody(stack.slice(0, mid) + marker)
-    if (url.toString().length <= MAX_URL_LENGTH) lo = mid
-    else hi = mid - 1
-  }
-  setBody(stack.slice(0, lo) + marker)
-  return url
+function buildCrashReport(message: string, stack: string, version: string) {
+  return [
+    `DeepSeek Harness TUI 异常报告`,
+    `版本: ${version}`,
+    `操作系统: ${describeOS()}`,
+    `终端: ${describeTerminal()}`,
+    `错误信息: ${message}`,
+    ``,
+    `堆栈跟踪:`,
+    stack,
+  ].join("\n")
 }

@@ -5,43 +5,42 @@ import { DialogHighlights } from "../../../component/dialog-highlights"
 import type { Story } from "./index"
 import { StoryFooter } from "./footer"
 
-// The v2.0.27 release highlights, as a release build embeds them.
 const items = [
   {
-    title: "Built-In Worktree Tools",
-    body: "Ask OpenCode to use `worktree_create`, `worktree_list`, and `worktree_remove` in Code Mode. You can create isolated worktrees, move sessions into them, and remove them with normal edit approval.",
+    title: "内置多代理协作看板",
+    body: "在编码模式中调用多代理协作与写入范围冲突检测，安全隔离各任务分支与文件目录。",
   },
   {
-    title: "Safer Remote Pairing",
-    body: "The first `opencode pair --remote` now warns that it will expose your server and asks for confirmation. For non-interactive use, pass `opencode pair --remote --yes`.",
+    title: "统一账号与多模型密钥接入",
+    body: "通过 `/account` 一站式管理 DeepSeek 官方账号登录与各主流模型提供商 API 密钥。",
   },
   {
-    title: "Installable Web App",
-    body: "Use Chrome or Edge’s Install button to install the OpenCode web app, including when it runs behind an authenticating proxy.",
+    title: "终端原生图像与文档预览",
+    body: "默认开启会话流内联图像与 `/images` 文档渲染画廊预览，兼容 Kitty、Sixel 与真彩色半块终端。",
   },
   {
-    title: "Clear Session Failures",
-    body: "Desktop and TUI timelines now show execution errors that happen before or between model steps instead of ending without an explanation.",
+    title: "清晰的会话异常诊断",
+    body: "会话时间线直接展示模型步骤前后的详细执行错误信息，便于快速定位与恢复。",
   },
   {
-    title: "Automatic Project Cleanup",
-    body: "Projects whose directories no longer exist are automatically hidden from the project list. Opening the directory again restores the project.",
+    title: "自动清理失效项目目录",
+    body: "已不存在的历史项目目录会自动从项目列表中隐藏，重新打开目录后即自动恢复。",
   },
 ]
 
 function HighlightsStory(props: { context: Plugin.Context }) {
   const dimensions = useTerminalDimensions()
   const open = (count: number) =>
-    props.context.ui.dialog.show(() => <DialogHighlights version="2.0.27" items={items.slice(0, count)} />)
+    props.context.ui.dialog.show(() => <DialogHighlights version="0.9.0" items={items.slice(0, count)} />)
 
   props.context.keymap.layer(() => ({
     commands: [
-      { bind: "o", title: "Open five highlights", group: "Storybook", run: () => open(5) },
-      { bind: "t", title: "Open two highlights", group: "Storybook", run: () => open(2) },
+      { bind: "o", title: "打开五条更新亮点", group: "组件预览", run: () => open(5) },
+      { bind: "t", title: "打开两条更新亮点", group: "组件预览", run: () => open(2) },
       {
         bind: "escape",
-        title: "Back to storybook",
-        group: "Storybook",
+        title: "返回组件预览",
+        group: "组件预览",
         run: () => props.context.ui.router.navigate({ type: "plugin", name: "storybook" }),
       },
     ],
@@ -53,11 +52,11 @@ function HighlightsStory(props: { context: Plugin.Context }) {
       <box flexGrow={1} />
       <StoryFooter
         context={props.context}
-        title="storybook / release highlights"
+        title="组件预览 / 版本更新亮点"
         controls={[
-          { shortcut: "o", label: "five highlights" },
-          { shortcut: "t", label: "two highlights" },
-          { shortcut: "esc", label: "back" },
+          { shortcut: "o", label: "5 条亮点" },
+          { shortcut: "t", label: "2 条亮点" },
+          { shortcut: "esc", label: "返回" },
         ]}
       />
     </box>
@@ -66,6 +65,6 @@ function HighlightsStory(props: { context: Plugin.Context }) {
 
 export const highlightsStory: Story = {
   id: "highlights",
-  title: "Release highlights",
+  title: "版本更新亮点",
   render: (context) => <HighlightsStory context={context} />,
 }

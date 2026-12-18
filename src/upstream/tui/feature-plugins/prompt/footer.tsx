@@ -28,9 +28,9 @@ export function PromptFooter(props: {
       ? busyCounts({ data: props.context.data, sessionID: props.sessionID, location: props.context.location })
       : { scripts: 0, subagents: 0, shells: 0 },
   )
-  const scripts = createMemo(() => label(counts().scripts, "script"))
-  const subagents = createMemo(() => label(counts().subagents, "subagent"))
-  const shells = createMemo(() => label(counts().shells, "shell"))
+  const scripts = createMemo(() => label(counts().scripts, "个脚本"))
+  const subagents = createMemo(() => label(counts().subagents, "个子代理"))
+  const shells = createMemo(() => label(counts().shells, "个终端任务"))
   const status = createMemo(() => {
     if (!props.sessionID) return []
     const session = props.context.data.session.get(props.sessionID)
@@ -58,7 +58,7 @@ export function PromptFooter(props: {
     return promptFooterLayout({
       width: Math.max(0, dimensions().width - 8),
       usage: status(),
-      shortcuts: command ? [`${command} commands`] : [],
+      shortcuts: command ? [`${command} 命令面板`] : [],
     })
   })
 
@@ -109,7 +109,7 @@ export function PromptFooter(props: {
               flexShrink={0}
             >
               {shortcut("agent.cycle")}{" "}
-              <span style={interactive() ? { fg: props.context.theme.text.muted } : {}}>agents</span>
+              <span style={interactive() ? { fg: props.context.theme.text.muted } : {}}>切换代理</span>
             </text>
           </Match>
         </Switch>
@@ -121,7 +121,7 @@ export function PromptFooter(props: {
             flexShrink={0}
           >
             {shortcut("command.palette.show")}{" "}
-            <span style={interactive() ? { fg: props.context.theme.text.muted } : {}}>commands</span>
+            <span style={interactive() ? { fg: props.context.theme.text.muted } : {}}>命令面板</span>
           </text>
         </Show>
       </Match>
@@ -129,7 +129,7 @@ export function PromptFooter(props: {
         <text fg={props.context.theme.text.base} flexShrink={0}>
           esc{" "}
           <span style={{ fg: props.context.theme.text.muted }}>
-            {dimensions().width < 44 ? "shell" : "exit shell mode"}
+            {dimensions().width < 44 ? "命令模式" : "退出终端命令模式"}
           </span>
         </text>
       </Match>
@@ -170,6 +170,6 @@ function promptFooterLayout(input: { width: number; usage: string[]; shortcuts: 
   return { usage: false, shortcuts: false }
 }
 
-function label(count: number, noun: string) {
-  return count ? `${count} ${noun}${count === 1 ? "" : "s"}` : undefined
+function label(count: number, unit: string) {
+  return count ? `${count} ${unit}` : undefined
 }

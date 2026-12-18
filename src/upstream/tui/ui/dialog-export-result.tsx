@@ -31,8 +31,8 @@ export function DialogExportResult(props: { path: string; onClose?: () => void }
     commands: [
       {
         bind: "return",
-        title: "Close export result",
-        group: "Dialog",
+        title: "关闭导出结果",
+        group: "对话框",
         run: close,
       },
     ],
@@ -41,18 +41,19 @@ export function DialogExportResult(props: { path: string; onClose?: () => void }
   Keymap.createLayer(() => ({
     mode: "modal",
     enabled: newDesigns(),
-    commands: [{ bind: "c", title: "Copy export path", group: "Dialog", run: copy }],
+    commands: [{ bind: "c", title: "复制导出文件路径", group: "对话框", run: copy }],
   }))
 
   return (
     <DialogLayout
-      header={<DialogHeader title="Session exported" onClose={close} />}
+      header={<DialogHeader title="会话记录已导出" onClose={close} />}
       footer={{
         actions: {
           primary: [
             copied()
-              ? { title: "copied", key: "✓", color: theme.text.feedback.success.base, onTrigger: copy }
-              : { title: "copy path", key: "c", onTrigger: copy },
+              ? { title: "已复制", key: "✓", color: theme.text.feedback.success.base, onTrigger: copy }
+              : { title: "复制路径", key: "c", onTrigger: copy },
+            { title: "关闭", key: "enter", onTrigger: close },
           ],
         },
       }}
@@ -64,14 +65,14 @@ export function DialogExportResult(props: { path: string; onClose?: () => void }
             backgroundColor={theme.background.action.primary.focused}
             onMouseUp={close}
           >
-            <text fg={theme.text.action.primary.focused}>Close</text>
+            <text fg={theme.text.action.primary.focused}>关闭</text>
           </box>
         </box>
       }
     >
       <Show when={newDesigns()} fallback={<text fg={theme.text.base}>{props.path}</text>}>
         <text fg={theme.text.base}>
-          Saved to <span style={{ fg: theme.text.muted, underline: true }}>{props.path}</span>
+          已保存至 <span style={{ fg: theme.text.muted, underline: true }}>{props.path}</span>
         </text>
       </Show>
     </DialogLayout>

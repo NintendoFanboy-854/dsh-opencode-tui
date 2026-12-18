@@ -55,10 +55,9 @@ export function copy(renderer: Renderer, toast: Toast, clipboard: ClipboardServi
 
   clipboard
     .write(clipboardText)
-    .then(() => toast.show({ message: "Copied to clipboard", variant: "info" }))
+    .then(() => toast.show({ message: "已复制到剪贴板", variant: "info" }))
     .catch(toast.error)
 
-  // Copy never clears selection, including empty releases: clearing also resets multi-click history.
   return true
 }
 
@@ -74,7 +73,6 @@ export function handleSelectionKey(
   const focus = renderer.currentFocusedEditor
   const editing = focus?.hasSelection() && selection.selectedRenderables.includes(focus)
 
-  // Kitty can report a non-Latin key name with a Latin base-layout C.
   if (event.ctrl && (event.name === "c" || event.baseCode === 99 || event.baseCode === 67)) {
     if ((copyOnSelect && !editing) || !copy(renderer, toast, clipboard)) {
       renderer.clearSelection()

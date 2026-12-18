@@ -3,18 +3,34 @@ import { createMemo, Show } from "solid-js"
 import { useTheme } from "../../context/theme"
 import { useConfig } from "../../config"
 import { Slot } from "../../plugin/render"
-import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
+import { isFallbackTitle, withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { TextAttributes } from "@opentui/core"
 import "../../component/title-shimmer"
 
 import { getScrollAcceleration } from "../../util/scroll"
 import { SESSION_SIDEBAR_WIDTH } from "../../ui/layout"
 
+export function localizeSessionTitle(
+  session: { readonly title?: string; readonly parentID?: string; readonly time: { readonly created: number } } | undefined,
+) {
+  if (!session) return "新会话"
+  const raw = session.title?.trim()
+  if (!raw || raw === "Untitled" || raw === "New session" || isFallbackTitle(raw)) {
+    return session.parentID ? "子会话" : "新会话"
+  }
+  const fallback = withTimestampedFallback(session)
+  if (isFallbackTitle(fallback)) {
+    return session.parentID ? "子会话" : "新会话"
+  }
+  return fallback
+}
+
 export function Sidebar(props: { sessionID: string }) {
   const data = useData()
   const theme = useTheme()
   const config = useConfig().data
   const session = createMemo(() => data.session.get(props.sessionID))
+  const title = createMemo(() => localizeSessionTitle(session()))
   const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
 
   return (
@@ -34,7 +50,7 @@ export function Sidebar(props: { sessionID: string }) {
             fg={theme.text.base}
             rename={{
               pending: data.session.title.pending(props.sessionID),
-              title: withTimestampedFallback(session()),
+              title: title(),
             }}
             enabled={config.animations ?? true}
             backdrop={theme.background.raised.base}
@@ -44,7 +60,7 @@ export function Sidebar(props: { sessionID: string }) {
                 : TextAttributes.BOLD
             }
           >
-            {withTimestampedFallback(session())}
+            {title()}
           </title_shimmer>
         </box>
         <scrollbox

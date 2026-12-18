@@ -46,7 +46,7 @@ import {
 } from './adaptive-schema.ts'
 import {
   applyCollaborationModeToHost, archiveSessionAction, authorizeMcpServerAction, buildLiveDefaultAgentOptions,
-  buildMergedCommands, collectFleetSnapshot, collectModelCatalogResult, collectPermissionPresetOptions,
+  buildMergedCommands, collectFleetSnapshot, collectModelCatalogResult, collectPermissionPresetOptions, invalidateFleetSnapshotCache,
   collectRecentSessions, computeContextMeterView, createEmptyFleetSnapshot, cycleModelReasoningEffort,
   discoverAgentPresets, filterAndRankModels, forkSessionAction, formatCanonicalSessionMention,
   importDeepseekChatArchiveAction, inspectModelCapabilities, installMarketPluginAction, installPluginBundleAction,
@@ -80,6 +80,18 @@ const [DEFAULT_MAX_TRANSCRIPT_ITEMS, DEFAULT_TOAST_DURATION_MS, MAX_PROMPT_HISTO
 const VALID_THEME_NAMES: ReadonlySet<ThemeName> = new Set<ThemeName>([
   'opencode', 'tokyonight', 'catppuccin', 'dracula', 'gruvbox', 'nord',
 ])
+
+const FILE_MUTATING_TOOLS: ReadonlySet<string> = new Set([
+  'write', 'edit', 'multi_edit', 'edit_file', 'write_file', 'write_to_file',
+  'create_file', 'delete_file', 'move_file', 'apply_patch', 'patch', 'notebook_edit',
+  'bash', 'shell', 'sh', 'exec_command', 'run_command', 'execute_command',
+  'document_create', 'document_edit', 'document_render', 'present',
+])
+
+function toLegacyBridgeTheme(raw: string | undefined): ThemeName {
+  if (!raw || raw === 'deepseek') return 'opencode'
+  return VALID_THEME_NAMES.has(raw as ThemeName) ? (raw as ThemeName) : 'opencode'
+}
 const DIALOG_SLASH_ROUTES: Readonly<Record<string, ActiveDialogKind>> = {
   login: 'account', account: 'account', plugins: 'plugins', market: 'plugins', settings: 'settings',
   skills: 'skills', jobs: 'tasks', tasks: 'tasks', team: 'tasks', schedule: 'tasks',
@@ -251,7 +263,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     lspAvailable: initialLsp.available, lspLabel: initialLsp.label, activeDialog: 'none',
     activeModalSubview: undefined, activeModalItemId: undefined, activeModalRoute: null, leaderPending: false,
     showReasoning: typeof config?.showReasoning === 'boolean' ? config.showReasoning : false,
-    sidebarPinnedOpen: true, themeName: startup.themeName ?? config?.themeName ?? 'opencode',
+    sidebarPinnedOpen: true, themeName: toLegacyBridgeTheme(startup.themeName ?? config?.themeName),
     themeMode: startup.theme ?? config?.theme ?? 'dark', statusMessage: '', locale: initialLocale,
     sessionTitle: initialLocale === 'zh-CN' ? '新会话' : 'New session', collaborationMode: initialCollabMode,
     reasoningEffort: null, supportedEfforts: [], permissionPreset: 'workspace-write', activePreset: 'default',
@@ -454,6 +466,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
   const dismissToast = (id?: string): void => {
     if (id !== undefined && state.activeToast?.id !== id) return
     if (toastTimer !== undefined) { clearTimeout(toastTimer); toastTimer = undefined }
+      if (fleetDebounceTimer !== null) { clearTimeout(fleetDebounceTimer); fleetDebounceTimer = null }
+      if (resolveFleetDebounce !== null) { const r = resolveFleetDebounce; resolveFleetDebounce = null; fleetDebouncePromise = null; r() }
     if (!disposed) setState('activeToast', null)
   }
   const pushToast = (message: string, durationMs = DEFAULT_TOAST_DURATION_MS): void => {
@@ -684,7 +698,15 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     }
     return catalogResult.models
   }
-  const refreshFleet = async (): Promise<void> => {
+  const FLEET_STREAMING_DEBOUNCE_MS = 300
+  let fleetInFlight: Promise<void> | null = null
+  let fleetPendingRerun = false
+  let fleetDebounceTimer: ReturnType<typeof setTimeout> | null = null
+  let fleetDebouncePromise: Promise<void> | null = null
+  let resolveFleetDebounce: (() => void) | null = null
+  let lastFleetRefreshAt = 0
+
+  const executeFleetRefreshOnce = async (): Promise<void> => {
     if (disposed) return
     const agent = activeHandle?.agent
     const locale = state.locale ?? 'zh-CN'
@@ -744,6 +766,69 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     })
     if (agent !== undefined) syncDerivedSessionViews(agent, latestProjections)
   }
+
+  const runFleetRefreshSingleFlight = (): Promise<void> => {
+    if (disposed) return Promise.resolve()
+    if (fleetInFlight !== null) {
+      fleetPendingRerun = true
+      return fleetInFlight
+    }
+    const task = executeFleetRefreshOnce()
+      .catch(() => undefined)
+      .finally(() => {
+        lastFleetRefreshAt = Date.now()
+        fleetInFlight = null
+        if (fleetPendingRerun && !disposed) {
+          fleetPendingRerun = false
+          if (state.agentStatus === 'running') {
+            void refreshFleet()
+          } else {
+            void runFleetRefreshSingleFlight()
+          }
+        }
+      })
+    fleetInFlight = task
+    return task
+  }
+
+  const triggerFleetRefresh = (immediate: boolean): Promise<void> => {
+    if (disposed) return Promise.resolve()
+    const shouldDebounce =
+      !immediate
+      && state.agentStatus === 'running'
+      && lastFleetRefreshAt > 0
+    if (!shouldDebounce) {
+      if (fleetDebounceTimer !== null) {
+        clearTimeout(fleetDebounceTimer)
+        fleetDebounceTimer = null
+      }
+      const pendingResolve = resolveFleetDebounce
+      resolveFleetDebounce = null
+      fleetDebouncePromise = null
+      return runFleetRefreshSingleFlight().finally(() => {
+        pendingResolve?.()
+      })
+    }
+    if (fleetDebouncePromise !== null) {
+      return fleetDebouncePromise
+    }
+    fleetDebouncePromise = new Promise<void>((resolve) => {
+      resolveFleetDebounce = resolve
+    })
+    fleetDebounceTimer = setTimeout(() => {
+      fleetDebounceTimer = null
+      const pendingResolve = resolveFleetDebounce
+      resolveFleetDebounce = null
+      fleetDebouncePromise = null
+      void runFleetRefreshSingleFlight().finally(() => {
+        pendingResolve?.()
+      })
+    }, FLEET_STREAMING_DEBOUNCE_MS)
+    fleetDebounceTimer.unref?.()
+    return fleetDebouncePromise
+  }
+
+  const refreshFleet = (): Promise<void> => triggerFleetRefresh(false)
 
   const initialCallbackPort = startup.port ?? config?.callbackPort
   const hostServices: HostServicesController = createHostServicesController({
@@ -1184,6 +1269,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         setState({ activeTurn: event.data.turn, activeStep: event.data.step }); break
       case 'turn/end': {
         hasOpenSessionTurn = false
+        invalidateFleetSnapshotCache()
         const boundaryTurn = safeReadLastTurn(ctx, agent.session)
         if (boundaryTurn > 0) setState('activeTurn', boundaryTurn)
         if (event.data?.reason?.kind === 'error') {
@@ -1353,6 +1439,10 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
             ...(images.length > 0 ? { images } : {}),
           })
         })
+        if (FILE_MUTATING_TOOLS.has(completedToolName.trim().toLowerCase())) {
+          invalidateFleetSnapshotCache()
+          if (isLiveEvent) void refreshFleet()
+        }
         if (!isError && completedToolName === 'skill') {
           refreshRegisteredToolNames(agent)
         }
@@ -1375,6 +1465,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       case 'request/header':
         syncModelSelectionFromAgent(agent); break
       case 'workspace/changes':
+        invalidateFleetSnapshotCache()
+        void refreshFleet(); break
       case 'goal/change':
       case 'plan/mode':
       case 'permission/preset':
@@ -1461,6 +1553,9 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
               ...(images.length > 0 ? { images } : {}),
             })
           })
+          if (FILE_MUTATING_TOOLS.has(subToolName.trim().toLowerCase())) {
+            invalidateFleetSnapshotCache()
+          }
           hydrateToolImagesAsync(agent.session.id, subCallId, projectedContent, images)
         } else if (dyn.type === 'image/offload' && isPlainRecord(dyn.data) && Array.isArray(dyn.data.targets)) {
           const offloadedIds = new Set<string>()
@@ -1512,6 +1607,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
                 : [...items, { kind: 'deliverables', id: delivId, turn, callId, files, timestamp: dyn.time }]
             ))
           }
+          invalidateFleetSnapshotCache()
           void refreshFleet()
         } else if ((dyn.type === 'tool-workflow/run-start' || dyn.type === 'tool-workflow/run-started') && isPlainRecord(dyn.data) && typeof dyn.data.runId === 'string') {
           const runId = dyn.data.runId
@@ -1768,7 +1864,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         listener: (...args: unknown[]) => void,
       ) => () => void
       perAgentDisposers.push(
-        agent.ctx.on('agent/status', ({ status }) => { setState('agentStatus', status); if (status === 'idle') void refreshFleet() }),
+        agent.ctx.on('agent/status', ({ status }) => { setState('agentStatus', status); if (status === 'idle') { invalidateFleetSnapshotCache(); void triggerFleetRefresh(true) } }),
         agent.ctx.on('agent/assistant-stream', ({ frame }) => { if (state.inspectingSubagentId === null) handleStreamFrame(agent, frame) }),
         agent.ctx.on('agent/error', ({ error }) => {
           recordTurnErrorNotice(errorMessageText(error))
@@ -2160,7 +2256,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         }
         onFleetReload()
       }),
-      ctx.on('plugin-manager/changed', () => { if (!disposed) { void refreshFleet(); void refreshPluginConfigs() } }),
+      ctx.on('plugin-manager/changed', () => { if (!disposed) { invalidateFleetSnapshotCache(); void triggerFleetRefresh(true); void refreshPluginConfigs() } }),
       onDynamicEvent('plugin-market/changed', onFleetReload),
       ctx.on('permission-presets/catalog-changed', () => {
         if (!disposed && activeHandle !== undefined) syncDerivedSessionViews(activeHandle.agent, state.projections)
@@ -2698,17 +2794,17 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
           pushToast(isEn ? `Theme mode switched to ${tok}` : `界面模式已切换为${tok === 'dark' ? '深色' : '浅色'} (${tok})`)
           return
         }
-        if (VALID_THEME_NAMES.has(tok as ThemeName)) {
+        if (tok === 'deepseek' || VALID_THEME_NAMES.has(tok as ThemeName)) {
           clearInlineError('prompt')
-          applyTheme(tok as ThemeName, state.themeMode)
+          applyTheme(toLegacyBridgeTheme(tok), state.themeMode)
           pushToast(isEn ? `Theme switched to ${tok}` : `主题已切换为 ${tok}`)
           return
         }
       } else if (tokens.length === 2) {
         const [first = '', second = ''] = tokens
-        if (VALID_THEME_NAMES.has(first as ThemeName) && (second === 'dark' || second === 'light')) {
+        if ((first === 'deepseek' || VALID_THEME_NAMES.has(first as ThemeName)) && (second === 'dark' || second === 'light')) {
           clearInlineError('prompt')
-          applyTheme(first as ThemeName, second)
+          applyTheme(toLegacyBridgeTheme(first), second)
           pushToast(isEn ? `Theme switched to ${first} (${second})` : `主题已切换为 ${first} (${second})`)
           return
         }
@@ -3045,7 +3141,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
 
   const refreshPluginsAndFleet = async (): Promise<void> => { await Promise.all([refreshFleet(), refreshPluginConfigs()]) }
 
-  return {
+  const bridgeInstance: CordisTuiBridge & { setWorkingDirectory(nextCwd: string): Promise<void> | void } = {
     state, submitInput, selectModel, refreshAvailableModels, refreshSessions, refreshPluginConfigs,
     setActiveDialog, openModalWithRoute, setCollaborationMode, togglePlanMode, cycleReasoningEffort, setReasoningEffort,
     refreshFleet, pushToast, dismissToast, setInlineError, clearInlineError, switchSession,
@@ -3260,6 +3356,45 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       if (disposed || !isPlainRecord(caps)) return
       setState('terminalCapabilities', thawForStore({ ...(state.terminalCapabilities ?? {}), ...caps }))
     },
+    async setWorkingDirectory(nextCwd: string): Promise<void> {
+      if (disposed) return
+      const clean = typeof nextCwd === 'string' ? nextCwd.trim() : ''
+      if (!clean) return
+      const resolved = path.resolve(state.cwd || startup.cwd, clean)
+      if (resolved !== state.cwd) {
+        setState('cwd', resolved)
+      }
+      try {
+        const ctxRec = ctx as unknown as Record<string, unknown>
+        if ('baseDir' in ctxRec) {
+          ctxRec.baseDir = resolved
+        }
+      } catch {
+        // Ignore non-writable baseDir getter on frozen Context instances.
+      }
+      const agent = activeHandle?.agent
+      if (agent !== undefined) {
+        const wdSvc = safeCtxGet<{
+          set?: (targetAgent: Agent, targetPath: string, signal?: AbortSignal) => Promise<string>
+        }>(ctx, 'workingDirectory')
+        if (wdSvc !== undefined && typeof wdSvc.set === 'function') {
+          await wdSvc.set(agent, resolved).catch(() => resolved)
+        }
+        // Existing persistent PTY shells keep their spawn cwd; close idle shells so subsequent `bash` calls spawn in `resolved`.
+        const termSvc = safeCtxGet<{
+          list?: (owner: Agent) => ReadonlyArray<{ readonly id: unknown }>
+          kill?: (owner: Agent, id: never, reason?: string) => Promise<boolean>
+        }>(ctx, 'terminals')
+        if (termSvc !== undefined && typeof termSvc.list === 'function' && typeof termSvc.kill === 'function') {
+          const ownedSessions = safeTry(() => termSvc.list!(agent), [])
+          for (const term of ownedSessions) {
+            await termSvc.kill(agent, term.id as never, 'Working directory updated via /cd').catch(() => false)
+          }
+        }
+      }
+      invalidateFleetSnapshotCache()
+      void refreshFleet()
+    },
     async dispose(): Promise<void> {
       if (disposed) return
       disposed = true
@@ -3287,4 +3422,5 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       scheduledAgentHandles.clear()
     },
   }
+  return bridgeInstance
 }

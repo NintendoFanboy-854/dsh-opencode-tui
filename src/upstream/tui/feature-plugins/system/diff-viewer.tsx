@@ -25,6 +25,7 @@ import { SESSION_PANEL_SPLIT_MIN_WIDTH } from "../../ui/layout"
 import { FilePath } from "../../ui/file-path"
 import { getScrollAcceleration } from "../../util/scroll"
 import { createDebouncedSignal } from "../../util/signal"
+import { stringWidth } from "../../util/string-width"
 import { type DiffSource, useConfig } from "../../config"
 import { locationKey } from "../../context/data"
 import { useTheme, useThemes } from "../../context/theme"
@@ -78,11 +79,16 @@ function storedView(value: unknown): DiffView | undefined {
   if (value === "split" || value === "unified") return value
 }
 
+function padDisplayEnd(label: string, targetCols: number): string {
+  const gap = Math.max(1, targetCols - stringWidth(label))
+  return `${label}${" ".repeat(gap)}`
+}
+
 const DIFF_SOURCES = {
-  branch: { label: "All", description: "Branch + local changes" },
-  committed: { label: "Committed", description: "Branch commits only" },
-  working: { label: "Uncommitted", description: "Local changes only" },
-  turn: { label: "Last turn", description: "Latest session turn" },
+  branch: { label: "全部改动", description: "当前分支提交 + 本地未提交改动" },
+  committed: { label: "已提交", description: "仅当前分支已提交改动" },
+  working: { label: "未提交", description: "仅工作区本地未提交改动" },
+  turn: { label: "最近一轮", description: "当前会话最近一轮改动" },
 } satisfies Record<DiffMode, { label: string; description: string }>
 
 const VCS_SOURCES = ["branch", "committed", "working"] as const
@@ -183,13 +189,13 @@ function DiffViewer(props: {
   }
   const result = () => (diff.error || diff.loading ? undefined : diff())
   const sourceDetail = () => {
-    if (mode() === "turn") return diff.error ? "Diff unavailable" : undefined
-    if (mode() === "working") return "vs HEAD"
-    if (diff.error) return "Base or diff unavailable"
-    if (!result()) return "Resolving diff…"
+    if (mode() === "turn") return diff.error ? "差异暂不可用" : undefined
+    if (mode() === "working") return "对比 HEAD"
+    if (diff.error) return "基准分支或差异不可用"
+    if (!result()) return "正在解析差异…"
     const base = result()?.base
-    if (!base) return "Base not reported"
-    return `vs ${base.name}`
+    if (!base) return "未检测到基准分支"
+    return `对比 ${base.name}`
   }
   return (
     <DiffViewerContent
@@ -272,24 +278,24 @@ function DiffBaseDialog(props: {
     <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
       <text fg={branches.error ? theme.text.feedback.error.base : theme.text.muted}>
         {branches.loading
-          ? "Loading branches…"
+          ? "正在加载分支…"
           : branches.error
-            ? "Could not load branches. Reopen the picker to try again."
-            : "No branches found"}
+            ? "无法加载分支列表，请重新打开选择器重试。"
+            : "未找到匹配的分支"}
       </text>
     </box>
   )
 
   return (
     <DialogSelect
-      title="Base branch"
-      placeholder="Search local and remote branches"
+      title="选择基准分支"
+      placeholder="搜索本地或远程分支"
       skipFilter
       current={props.current?.replace(/^refs\/(heads|remotes)\//, "")}
       onFilter={setSearch}
       emptyView={<Empty />}
       noMatchView={<Empty />}
-      footer={<text fg={theme.text.muted}>Remembered until the TUI exits</text>}
+      footer={<text fg={theme.text.muted}>在当前终端运行期间保持有效</text>}
       options={(branches.loading || branches.error ? [] : (branches()?.data ?? [])).map((name) => ({
         title: name,
         value: name,
@@ -589,14 +595,14 @@ export function DiffViewerContent(props: {
   const commands: KeymapCommand[] = [
     {
       id: "diff.close",
-      title: "Close diff viewer",
-      group: "VCS",
+      title: "关闭代码差异视图",
+      group: "版本控制",
       run: close,
     },
     {
       id: "diff.down",
-      title: "Move diff viewer down",
-      group: "VCS",
+      title: "向下滚动差异视图",
+      group: "版本控制",
       run() {
         clearPatchSelection()
         scroll?.scrollBy(1)
@@ -604,8 +610,8 @@ export function DiffViewerContent(props: {
     },
     {
       id: "diff.up",
-      title: "Move diff viewer up",
-      group: "VCS",
+      title: "向上滚动差异视图",
+      group: "版本控制",
       run() {
         clearPatchSelection()
         scroll?.scrollBy(-1)
@@ -613,32 +619,32 @@ export function DiffViewerContent(props: {
     },
     {
       id: "diff.page.down",
-      title: "Page diff viewer down",
-      group: "VCS",
+      title: "差异视图向下翻页",
+      group: "版本控制",
       run: () => scrollPage(1, 1),
     },
     {
       id: "diff.page.up",
-      title: "Page diff viewer up",
-      group: "VCS",
+      title: "差异视图向上翻页",
+      group: "版本控制",
       run: () => scrollPage(-1, 1),
     },
     {
       id: "diff.half_page.down",
-      title: "Scroll down half a page",
-      group: "VCS",
+      title: "差异视图向下翻半页",
+      group: "版本控制",
       run: () => scrollPage(1, 2),
     },
     {
       id: "diff.half_page.up",
-      title: "Scroll up half a page",
-      group: "VCS",
+      title: "差异视图向上翻半页",
+      group: "版本控制",
       run: () => scrollPage(-1, 2),
     },
     {
       id: "diff.first",
-      title: "Go to the start of the diff",
-      group: "VCS",
+      title: "跳至差异视图顶部",
+      group: "版本控制",
       run() {
         clearPatchSelection()
         scroll?.scrollTo(0)
@@ -646,8 +652,8 @@ export function DiffViewerContent(props: {
     },
     {
       id: "diff.last",
-      title: "Go to the end of the diff",
-      group: "VCS",
+      title: "跳至差异视图底部",
+      group: "版本控制",
       run() {
         clearPatchSelection()
         if (scroll) scroll.scrollTo(scroll.scrollHeight)
@@ -655,40 +661,40 @@ export function DiffViewerContent(props: {
     },
     {
       id: "diff.next_hunk",
-      title: "Jump to next diff hunk",
-      group: "VCS",
+      title: "跳至下一处改动块",
+      group: "版本控制",
       run() {
         jumpRelativeHunk(1)
       },
     },
     {
       id: "diff.previous_hunk",
-      title: "Jump to previous diff hunk",
-      group: "VCS",
+      title: "跳至上一处改动块",
+      group: "版本控制",
       run() {
         jumpRelativeHunk(-1)
       },
     },
     {
       id: "diff.next_file",
-      title: "Jump to next diff file",
-      group: "VCS",
+      title: "跳至下一个变更文件",
+      group: "版本控制",
       run() {
         jumpRelativePatchFile(1)
       },
     },
     {
       id: "diff.previous_file",
-      title: "Jump to previous diff file",
-      group: "VCS",
+      title: "跳至上一个变更文件",
+      group: "版本控制",
       run() {
         jumpRelativePatchFile(-1)
       },
     },
     {
       id: "diff.mark_reviewed",
-      title: "Toggle selected diff file reviewed",
-      group: "VCS",
+      title: "标记或取消标记当前文件已审阅",
+      group: "版本控制",
       run() {
         const fileIndex = selectedFileIndex() ?? currentPatchFileIndex()
         if (fileIndex !== undefined && fileIndex === exhaustedFileIndex()) return
@@ -697,8 +703,8 @@ export function DiffViewerContent(props: {
     },
     {
       id: "diff.toggle_file_tree",
-      title: "Toggle diff viewer file tree",
-      group: "VCS",
+      title: "显示或隐藏差异文件树",
+      group: "版本控制",
       enabled: () => !compact(),
       run() {
         if (compact()) return
@@ -709,8 +715,8 @@ export function DiffViewerContent(props: {
     },
     {
       id: "diff.single_patch",
-      title: "Toggle single patch view",
-      group: "VCS",
+      title: "切换单文件或全文件补丁视图",
+      group: "版本控制",
       run() {
         setSelectedHunk(undefined)
         if (!singlePatch()) {
@@ -731,16 +737,16 @@ export function DiffViewerContent(props: {
     },
     {
       id: "diff.switch_source",
-      title: "Switch diff viewer source",
-      group: "VCS",
+      title: "切换差异对比来源",
+      group: "版本控制",
       run() {
         openSwitchDiffDialog()
       },
     },
     {
       id: "diff.toggle_view",
-      title: "Toggle diff viewer split or unified view",
-      group: "VCS",
+      title: "切换分栏或统一差异布局",
+      group: "版本控制",
       run() {
         if (!splitAvailable()) return
         setSelectedHunk(undefined)
@@ -751,8 +757,8 @@ export function DiffViewerContent(props: {
     },
     {
       id: "diff.toggle_fullscreen",
-      title: "Toggle diff viewer full screen",
-      group: "VCS",
+      title: "切换差异视图全屏模式",
+      group: "版本控制",
       enabled: () => props.panel !== undefined,
       run: () => {
         const panel = props.panel
@@ -766,8 +772,8 @@ export function DiffViewerContent(props: {
     },
     {
       id: "diff.help",
-      title: "Show more diff viewer shortcuts",
-      group: "VCS",
+      title: "查看差异视图快捷键",
+      group: "版本控制",
       run() {
         openHelpDialog()
       },
@@ -775,8 +781,8 @@ export function DiffViewerContent(props: {
     // Specific diff bindings take precedence over app.exit's Ctrl+D binding.
     {
       id: "app.exit",
-      title: "Close diff viewer",
-      group: "VCS",
+      title: "关闭代码差异视图",
+      group: "版本控制",
       run: close,
     },
   ]
@@ -784,7 +790,7 @@ export function DiffViewerContent(props: {
   const openSwitchDiffDialog = () => {
     dialog.show(() => (
       <DialogSelect<DiffMode | "base">
-        title="Diff source"
+        title="差异对比来源"
         skipFilter={true}
         renderFilter={false}
         current={mode()}
@@ -792,7 +798,7 @@ export function DiffViewerContent(props: {
           ...props.sources.map((source) => ({
             value: source,
             title: DIFF_SOURCES[source].label,
-            titleView: DIFF_SOURCES[source].label.padEnd(11),
+            titleView: padDisplayEnd(DIFF_SOURCES[source].label, 12),
             description: DIFF_SOURCES[source].description,
             onSelect() {
               dialog.clear()
@@ -802,10 +808,10 @@ export function DiffViewerContent(props: {
           ...(props.onChooseBase
             ? [
                 {
-                  title: "Base",
-                  titleView: "Base".padEnd(11),
+                  title: "基准分支",
+                  titleView: padDisplayEnd("基准分支", 12),
                   value: "base" as const,
-                  description: props.sourceBase?.name ?? "Choose…",
+                  description: props.sourceBase?.name ?? "点击选择…",
                   onSelect: props.onChooseBase,
                 },
               ]
@@ -845,7 +851,7 @@ export function DiffViewerContent(props: {
         >
           {props.compact ? "?" : shortcut()}
           <Show when={!props.compact}>
-            <span style={props.muted ? {} : { fg: theme.text.muted }}> {props.label ?? "help"}</span>
+            <span style={props.muted ? {} : { fg: theme.text.muted }}> {props.label ?? "帮助"}</span>
           </Show>
         </text>
       )}
@@ -906,28 +912,26 @@ export function DiffViewerContent(props: {
         <Switch>
           <Match when={props.loading}>
             <box flexGrow={1} padding={2} paddingTop={compact() ? 1 : 2}>
-              <text fg={theme.text.muted}>Loading diff…</text>
+              <text fg={theme.text.muted}>正在加载代码差异…</text>
             </box>
           </Match>
           <Match when={!props.loading && props.error}>
             <box flexGrow={1} padding={2} paddingTop={compact() ? 1 : 2}>
               <text fg={theme.text.feedback.error.base}>
                 {!props.sourceBase && needsBase(mode())
-                  ? "Could not load diff. Choose a base branch from Diff source, or select Uncommitted."
-                  : "Could not load diff. Reopen the diff viewer to try again."}
+                  ? "无法加载差异。请在“差异对比来源”中选择基准分支，或切换为“未提交”。"
+                  : "无法加载代码差异，请重新打开差异视图重试。"}
               </text>
             </box>
           </Match>
           <Match when={!props.loading && props.unavailable}>
             <box flexGrow={1} padding={2} paddingTop={compact() ? 1 : 2}>
-              <text fg={theme.text.muted}>
-                Committed comparison unavailable without base metadata. Choose a base branch from Diff source.
-              </text>
+              <text fg={theme.text.muted}>缺少基准分支信息，暂无法对比已提交改动；请在“差异对比来源”中选择基准分支。</text>
             </box>
           </Match>
           <Match when={!props.loading && files().length === 0}>
             <box flexGrow={1} padding={2} paddingTop={compact() ? 1 : 2}>
-              <text fg={theme.text.muted}>No changes to show</text>
+              <text fg={theme.text.muted}>当前没有代码变更</text>
             </box>
           </Match>
           <Match when={!props.loading}>
@@ -993,7 +997,7 @@ export function DiffViewerContent(props: {
                         reviewed() ? theme.background.raised.high : theme.diff.background.context
                       const image = () => isDiffImageFile(entry.file.file)
                       const countsWidth = () =>
-                        (image() ? 6 : String(entry.file.additions).length + String(entry.file.deletions).length + 5) +
+                        (image() ? 5 : String(entry.file.additions).length + String(entry.file.deletions).length + 5) +
                         (reviewed() ? 2 : 0)
                       return (
                         <box ref={(element: BoxRenderable) => registerPatchNode(entry.fileIndex, element)}>
@@ -1042,7 +1046,7 @@ export function DiffViewerContent(props: {
                                   ✓
                                 </text>
                               </Show>
-                              <Show when={!image()} fallback={<text fg={theme.text.muted}>Image</text>}>
+                              <Show when={!image()} fallback={<text fg={theme.text.muted}>图片</text>}>
                                 <text flexShrink={0} fg={reviewed() ? theme.text.muted : theme.diff.text.added}>
                                   +{entry.file.additions}
                                 </text>
@@ -1068,10 +1072,10 @@ export function DiffViewerContent(props: {
                                   >
                                     <text fg={theme.text.muted}>
                                       {mode() === "committed" && image()
-                                        ? "Committed image preview unavailable. The working-tree image is not shown."
+                                        ? "已提交模式下暂不显示工作区图片预览。"
                                         : entry.file.status === "deleted" && image()
-                                          ? "Deleted image. The previous revision is not available for preview."
-                                          : "No patch available for this file."}
+                                          ? "该图片已删除，旧版本暂不支持预览。"
+                                          : "该文件没有可显示的文本补丁。"}
                                     </text>
                                   </box>
                                 }
@@ -1159,10 +1163,10 @@ export function DiffViewerContent(props: {
             >
               {/* Without a prompt beside the viewer, closing is the way back to the session. */}
               <span>{props.context.keymap.shortcuts(docked() ? "pane.focus.left" : "diff.close")[0] ?? ""}</span>
-              <span style={focused() ? { fg: theme.text.muted } : {}}>{docked() ? " focus prompt" : " close"}</span>
+              <span style={focused() ? { fg: theme.text.muted } : {}}>{docked() ? " 返回输入框" : " 关闭"}</span>
             </text>
             <box flexShrink={0}>
-              <HelpShortcut label="see all" muted={!focused()} />
+              <HelpShortcut label="快捷键" muted={!focused()} />
             </box>
           </box>
           <Show when={docked()}>
@@ -1226,38 +1230,38 @@ function DiffViewerHelpDialog(props: { context: Plugin.Context; single: boolean;
         .join(" / ")
   const groups = [
     {
-      title: "Review",
+      title: "审阅操作",
       rows: [
-        { shortcut: () => props.context.keymap.shortcuts("diff.next_file").join(" / "), label: "Next file" },
-        { shortcut: () => props.context.keymap.shortcuts("diff.previous_file").join(" / "), label: "Previous file" },
+        { shortcut: () => props.context.keymap.shortcuts("diff.next_file").join(" / "), label: "下一个文件" },
+        { shortcut: () => props.context.keymap.shortcuts("diff.previous_file").join(" / "), label: "上一个文件" },
         {
           shortcut: shortcut("diff.mark_reviewed"),
-          label: props.single ? "Review + next / reopen" : "Review + collapse / reopen",
+          label: props.single ? "标记已审阅并跳至下一文件 / 重新展开" : "标记已审阅并折叠 / 重新展开",
         },
-        { shortcut: shortcut("diff.next_hunk", "diff.previous_hunk"), label: "Next / previous change" },
-        { shortcut: () => "right-click", label: "File menu (heading or tree)" },
+        { shortcut: shortcut("diff.next_hunk", "diff.previous_hunk"), label: "下一处 / 上一处改动块" },
+        { shortcut: () => "右键点击", label: "文件菜单（标题栏或文件树）" },
       ],
     },
     {
-      title: "Scroll",
+      title: "滚动导航",
       rows: [
-        { shortcut: shortcut("diff.down", "diff.up"), label: "Down / up" },
-        { shortcut: shortcut("diff.half_page.down", "diff.half_page.up"), label: "Half page down / up" },
-        { shortcut: shortcut("diff.page.down", "diff.page.up"), label: "Page down / up" },
-        { shortcut: shortcut("diff.first", "diff.last"), label: "First / last" },
+        { shortcut: shortcut("diff.down", "diff.up"), label: "向下 / 向上滚动" },
+        { shortcut: shortcut("diff.half_page.down", "diff.half_page.up"), label: "向下 / 向上翻半页" },
+        { shortcut: shortcut("diff.page.down", "diff.page.up"), label: "向下 / 向上翻整页" },
+        { shortcut: shortcut("diff.first", "diff.last"), label: "跳至顶部 / 底部" },
       ],
     },
     {
-      title: "View",
+      title: "视图布局",
       rows: [
-        { shortcut: shortcut("diff.toggle_view"), label: "Split / unified" },
-        { shortcut: shortcut("diff.single_patch"), label: "All files / single file" },
-        ...(props.tree ? [{ shortcut: shortcut("diff.toggle_file_tree"), label: "Show / hide file tree" }] : []),
-        { shortcut: shortcut("diff.switch_source"), label: "Switch diff source" },
+        { shortcut: shortcut("diff.toggle_view"), label: "切换分栏 / 统一视图" },
+        { shortcut: shortcut("diff.single_patch"), label: "全部文件 / 单文件补丁" },
+        ...(props.tree ? [{ shortcut: shortcut("diff.toggle_file_tree"), label: "显示 / 隐藏文件树" }] : []),
+        { shortcut: shortcut("diff.switch_source"), label: "切换差异对比来源" },
         ...(props.fullscreen
-          ? [{ shortcut: shortcut("diff.toggle_fullscreen"), label: "Full screen / split view" }]
+          ? [{ shortcut: shortcut("diff.toggle_fullscreen"), label: "切换全屏 / 侧栏分屏" }]
           : []),
-        { shortcut: () => props.context.keymap.shortcuts("diff.close").join(" / "), label: "Close diff viewer" },
+        { shortcut: () => props.context.keymap.shortcuts("diff.close").join(" / "), label: "关闭代码差异视图" },
       ],
     },
   ]
@@ -1265,7 +1269,7 @@ function DiffViewerHelpDialog(props: { context: Plugin.Context; single: boolean;
   return (
     <DialogLayout
       header={
-        <DialogHeader title="Diff shortcuts" closeLabel="esc close" onClose={() => props.context.ui.dialog.clear()} />
+        <DialogHeader title="差异视图快捷键" closeLabel="esc 关闭" onClose={() => props.context.ui.dialog.clear()} />
       }
     >
       <scrollbox
@@ -1292,7 +1296,7 @@ function DiffViewerHelpDialog(props: { context: Plugin.Context; single: boolean;
                   {(row) => (
                     <box flexDirection="row" gap={2}>
                       <text fg={theme.text.base} width={17} flexShrink={0}>
-                        {row.shortcut() || "unbound"}
+                        {row.shortcut() || "未绑定"}
                       </text>
                       <text fg={theme.text.muted} flexGrow={1} minWidth={0}>
                         {row.label}
@@ -1316,9 +1320,9 @@ function Commands(props: { context: Plugin.Context }) {
     commands: [
       {
         id: "diff.open",
-        title: "Open diff viewer",
-        slash: { name: "diff" },
-        group: "VCS",
+        title: "打开代码差异视图",
+        slash: { name: "diff", aliases: ["changes", "差异"] },
+        group: "版本控制",
         palette: true,
         run() {
           const route = props.context.ui.router.current()

@@ -534,7 +534,7 @@ describe('headless OpenTUI rendering and keyboard propagation', () => {
       await setup.settle(25)
       setup.mockInput.pressKey('s')
       await setup.settle(50)
-      expect(setup.captureCharFrame()).toContain('Status')
+      expect(setup.captureCharFrame()).toContain('系统状态与运行诊断')
       setup.mockInput.pressEscape()
       await setup.settle(40)
 
@@ -682,7 +682,7 @@ describe('headless OpenTUI rendering and keyboard propagation', () => {
       config: { sidebarMinColumns: 120 },
     })
     try {
-      // 1. Upstream PermissionPrompt render and Enter ('Allow once' -> 'allowed-once') keyboard response
+      // 1. Upstream PermissionPrompt render and Enter ('允许一次' -> 'allowed-once') keyboard response
       setState('pendingApprovals', [
         {
           id: 'apr-modal-1',
@@ -696,8 +696,8 @@ describe('headless OpenTUI rendering and keyboard propagation', () => {
 
       const approvalFrame = setup.captureCharFrame()
       expect(approvalFrame).toContain('Execute database schema check')
-      expect(approvalFrame).toContain('Allow once')
-      expect(approvalFrame).toContain('Reject')
+      expect(approvalFrame).toContain('允许一次')
+      expect(approvalFrame).toContain('拒绝')
 
       setup.mockInput.pressEnter()
       await setup.settle(65)
@@ -771,17 +771,17 @@ describe('headless OpenTUI rendering and keyboard propagation', () => {
       await setup.settle(30)
       setup.mockInput.pressEnter()
       await setup.settle(60)
-      expect(setup.captureCharFrame()).toContain('Permission Mode (3 active tools)')
+      expect(setup.captureCharFrame()).toContain('权限审批模式（已加载 3 个工具）')
       setup.mockInput.pressEscape()
       await setup.settle(40)
 
       // 4. Upstream Command Palette (Ctrl+P)
       setup.mockInput.pressKey('p', { ctrl: true })
       await setup.settle(50)
-      expect(setup.captureCharFrame()).toContain('Search commands')
+      expect(setup.captureCharFrame()).toContain('输入命令或功能名称搜索')
       await setup.mockInput.typeText('compact')
       await setup.settle(35)
-      expect(setup.captureCharFrame()).toContain('Compact')
+      expect(setup.captureCharFrame()).toContain('压缩上下文')
       setup.mockInput.pressEscape()
       await setup.settle(40)
 
@@ -811,8 +811,8 @@ describe('headless OpenTUI rendering and keyboard propagation', () => {
       setup.mockInput.pressEnter()
       await setup.settle(55)
       const themesFrame = setup.captureCharFrame()
-      expect(themesFrame.toLowerCase()).toContain('opencode')
-      expect(themesFrame.toLowerCase()).toContain('nord')
+      expect(themesFrame.toLowerCase()).toContain('deepseek 默认')
+      expect(themesFrame.toLowerCase()).toContain('dracula')
       await setup.mockInput.typeText('tokyo')
       await setup.settle(35)
       expect(setup.captureCharFrame().toLowerCase()).toContain('tokyonight')

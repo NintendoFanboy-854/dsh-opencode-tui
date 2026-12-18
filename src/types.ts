@@ -37,9 +37,11 @@ export type ThemeName =
   | 'gruvbox'
   | 'nord'
 
+export type ConfigThemeName = ThemeName | 'deepseek'
+
 /** Cordis plugin configuration exposed to Schemastery and `AdaptiveSettingsDialog`. */
 export interface DshTuiPluginConfig {
-  readonly themeName?: ThemeName
+  readonly themeName?: ConfigThemeName
   readonly theme?: ThemeModeName
   readonly locale?: UiLocale
   readonly sidebarMinColumns?: number
@@ -55,7 +57,7 @@ export interface DshTuiPluginConfig {
 export interface TuiStartupOptions {
   readonly resumeSessionId?: string
   readonly cwd: string
-  readonly themeName?: ThemeName
+  readonly themeName?: ConfigThemeName
   readonly theme?: ThemeModeName
   readonly locale?: UiLocale
   readonly port?: number

@@ -32,7 +32,7 @@ function OneCellSpinnerStory(props: { context: Plugin.Context }) {
   const previewWidth = () => (solo() ? Math.min(dimensions().width, 64) : dimensions().width)
   const speeds = createMemo(() => (dimensions().width >= 60 ? [0.5, 1, 2] : [speed()]))
   const splash = createMemo(() =>
-    entrySplashLayout({ width: Math.max(1, previewWidth() - 8), version: "1.18.4", detail: "~/src/opencode" }),
+    entrySplashLayout({ width: Math.max(1, previewWidth() - 8), version: "0.9.0", detail: "~/src/deepseek" }),
   )
   let scroll: ScrollBoxRenderable | undefined
   const revealSelected = () => {
@@ -46,8 +46,8 @@ function OneCellSpinnerStory(props: { context: Plugin.Context }) {
     commands: [
       {
         bind: "escape",
-        title: solo() ? "Leave focus" : "Back to storybook",
-        group: "Storybook",
+        title: solo() ? "退出聚焦" : "返回组件预览",
+        group: "组件预览",
         run: () => {
           if (solo()) return setSolo(false)
           props.context.ui.router.navigate({ type: "plugin", name: "storybook" })
@@ -55,29 +55,29 @@ function OneCellSpinnerStory(props: { context: Plugin.Context }) {
       },
       {
         bind: "up,k",
-        title: "Previous animation",
-        group: "Storybook",
+        title: "上一个动画",
+        group: "组件预览",
         run: () => setSelected((value) => (value + ONE_CELL_SPINNERS.length - 1) % ONE_CELL_SPINNERS.length),
       },
       {
         bind: "down,j",
-        title: "Next animation",
-        group: "Storybook",
+        title: "下一个动画",
+        group: "组件预览",
         run: () => setSelected((value) => (value + 1) % ONE_CELL_SPINNERS.length),
       },
       {
         bind: "s",
-        title: "Cycle preview speed",
-        group: "Storybook",
+        title: "切换速度",
+        group: "组件预览",
         run: () => setSpeed((value) => (value === 0.5 ? 1 : value === 1 ? 2 : 0.5)),
       },
-      { bind: "space", title: "Pause / resume", group: "Storybook", run: () => setPaused((value) => !value) },
-      { bind: "a", title: "Toggle animations", group: "Storybook", run: () => setAnimations((value) => !value) },
-      { bind: "g", title: "Toggle intensity pulse", group: "Storybook", run: () => setGlow((value) => !value) },
+      { bind: "space", title: "暂停 / 继续", group: "组件预览", run: () => setPaused((value) => !value) },
+      { bind: "a", title: "开关动画", group: "组件预览", run: () => setAnimations((value) => !value) },
+      { bind: "g", title: "开关呼吸亮度", group: "组件预览", run: () => setGlow((value) => !value) },
       {
         bind: "f",
-        title: "Focus selected animation",
-        group: "Storybook",
+        title: "聚焦当前动画",
+        group: "组件预览",
         run: () =>
           batch(() => {
             setSolo((value) => !value)
@@ -86,8 +86,8 @@ function OneCellSpinnerStory(props: { context: Plugin.Context }) {
       },
       {
         bind: "p",
-        title: "Replay animation",
-        group: "Storybook",
+        title: "重播动画",
+        group: "组件预览",
         run: () =>
           batch(() => {
             setAge(0)
@@ -98,16 +98,16 @@ function OneCellSpinnerStory(props: { context: Plugin.Context }) {
         ? [
             {
               bind: "t",
-              title: "Cycle work age",
-              group: "Storybook",
+              title: "切换运行耗时",
+              group: "组件预览",
               run: () => setAge((value) => (value === 0 ? 30_000 : value === 30_000 ? 60_000 : 0)),
             },
           ]
         : []),
       {
         bind: "r",
-        title: "Reset comparison",
-        group: "Storybook",
+        title: "重置预览",
+        group: "组件预览",
         run: () =>
           batch(() => {
             setSelected(39)
@@ -238,7 +238,7 @@ function OneCellSpinnerStory(props: { context: Plugin.Context }) {
                     glow={glow()}
                     color={theme.hue.interactive[200]}
                   />
-                  <text fg={theme.text.base}> esc stop</text>
+                  <text fg={theme.text.base}> esc 停止</text>
                 </box>
                 <box height={1} flexDirection="row">
                   <text width={7} fg={theme.text.muted}>
@@ -265,20 +265,20 @@ function OneCellSpinnerStory(props: { context: Plugin.Context }) {
       <Show when={!solo()}>
         <StoryFooter
           context={props.context}
-          title="motion lab."
-          details={[animations() ? (paused() ? "paused" : "playing") : "motion off", glow() ? "glow on" : "shape only"]}
-          status={animation().pace ? `start at ${age() / 1000}s | slows after 30s` : undefined}
+          title="组件预览 / 单格动效"
+          details={[animations() ? (paused() ? "已暂停" : "播放中") : "动画关闭", glow() ? "呼吸开启" : "仅形状"]}
+          status={animation().pace ? `起始 ${age() / 1000}s | 30s 后减速` : undefined}
           controls={[
-            { shortcut: "j/k", label: "select" },
-            { shortcut: "s", label: "speed" },
-            { shortcut: "space", label: "pause" },
-            { shortcut: "a", label: "motion" },
-            { shortcut: "g", label: "glow" },
-            { shortcut: "f", label: "focus" },
-            { shortcut: "p", label: "replay" },
-            ...(animation().pace ? [{ shortcut: "t", label: "age 0/30/60s" }] : []),
-            { shortcut: "r", label: "reset" },
-            { shortcut: "esc", label: "back" },
+            { shortcut: "j/k", label: "选择" },
+            { shortcut: "s", label: "速度" },
+            { shortcut: "space", label: "暂停" },
+            { shortcut: "a", label: "动画" },
+            { shortcut: "g", label: "呼吸" },
+            { shortcut: "f", label: "聚焦" },
+            { shortcut: "p", label: "重播" },
+            ...(animation().pace ? [{ shortcut: "t", label: "耗时 0/30/60s" }] : []),
+            { shortcut: "r", label: "重置" },
+            { shortcut: "esc", label: "返回" },
           ]}
         />
       </Show>
@@ -288,6 +288,6 @@ function OneCellSpinnerStory(props: { context: Plugin.Context }) {
 
 export const oneCellSpinnerStory: Story = {
   id: "one-cell-spinners",
-  title: "one-cell spinners.",
+  title: "单格加载动画",
   render: (context) => <OneCellSpinnerStory context={context} />,
 }

@@ -2,8 +2,9 @@
  * OpenCode v2 catalog, workspace, VCS, filesystem, config, model/provider, agent, command,
  * skill, reference, and plugin routes (`src/dsh-adapter/catalog-routes.ts`).
  */
-import { existsSync } from 'node:fs'
+import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { safeCtxGet } from '../bridge/adaptive-schema.ts'
 import {
@@ -46,18 +47,50 @@ const IGNORED_FS_WALK_DIRS = new Set([
   '.cache',
 ])
 
-const CHINESE_COMMAND_ALIASES: ReadonlyArray<{ readonly name: string; readonly description: string }> = [
-  { name: '权限', description: '切换工具审批权限预设 (/permission)' },
-  { name: '计划', description: '切换只读架构规划模式 (/plan)' },
-  { name: '目标', description: '查看或设置自主目标监控 (/goal)' },
-  { name: '压缩', description: '手动压缩当前会话上下文 (/compact)' },
-  { name: '反馈', description: '提交当前回复评价反馈 (/feedback)' },
-  { name: '导出', description: '导出当前脱敏会话记录 (/export)' },
-]
+/**
+ * UI dialog & keymap slash commands handled directly by client-side keymaps / dialogs.
+ * Filtered out from `GET /api/command` so the command palette & `/` autocomplete have zero duplicates.
+ */
+const UI_DIALOG_AND_KEYMAP_COMMANDS: ReadonlySet<string> = new Set([
+  'account', 'connect', 'login', 'logout', 'auth', 'apikey', '账号', '密钥',
+  'model', 'models', '模型',
+  'effort', 'variants', 'variant', 'thinking', 'reasoning', '推理', '思考',
+  'theme', 'themes', '主题',
+  'mcp', 'mcps',
+  'sessions', 'session', 'resume', 'continue', '会话',
+  'plugins', 'plugin', 'market', '市场', '插件',
+  'schedule', 'schedules', 'timer', 'timers', '定时',
+  'team', 'teams', '团队',
+  'preset', 'presets', '预设',
+  'permission', 'permissions', 'perm', '权限',
+  'feedback', 'rate', '反馈',
+  'images', 'image', 'media', '图片',
+  'import', '导入',
+  'export', '导出',
+  'compact', 'summarize', '压缩',
+  'fork', '分支',
+  'timeline', 'outline', '时间线',
+  'status', '状态',
+  'settings', 'config', '设置',
+  'help', 'keybinds', 'shortcuts', '帮助',
+  'clear', 'new', '清屏', '新建',
+  'exit', 'quit', 'q', '退出',
+  'copy', '复制',
+  'rename', 'title', '重命名',
+  'diff', 'changes', '变更',
+  'skills', 'skill', '技能',
+  'agents', 'agent', 'subagents', '代理',
+  'usage', 'context', 'stats', '用量', '统计',
+  'plan', 'build', '计划',
+  'pair', 'web', 'update', 'highlights', 'worktree', 'worktrees',
+  'undo', 'redo', 'stash', 'editor', 'terminal', 'shell', 'open', 'find', 'cd',
+  'debug', 'experiments', 'workspaces', 'jobs', 'job', 'ptc', 'tasks', 'task', 'approvals', 'questions', 'deliverables', 'workflows', 'workflow', 'connectors', 'projects', 'project', 'restart', 'reload', 'btw', '差异',
+])
 
 const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
-  'deepseek-account': 'DeepSeek Account',
-  'deepseek-official': 'DeepSeek Official API',
+  'deepseek-account': 'DeepSeek 官方账号',
+  'deepseek-official': 'DeepSeek 官方 API',
+  deepseek: 'DeepSeek',
   openai: 'OpenAI',
   anthropic: 'Anthropic',
   gemini: 'Google Gemini',
@@ -94,7 +127,22 @@ function resolveSafeTmpDir(cwd: string): string {
   return path.resolve(cwd, '.dsh-tmp')
 }
 
+const GIT_SNAPSHOT_TTL_MS = 2_500
+const gitSnapshotCache = new Map<string, { expiresAt: number; value: GitInfoSnapshot }>()
+
 async function resolveGitSnapshot(directory: string): Promise<GitInfoSnapshot> {
+  const cacheKey = path.resolve(directory)
+  const now = Date.now()
+  const cached = gitSnapshotCache.get(cacheKey)
+  if (cached !== undefined && now < cached.expiresAt) {
+    return cached.value
+  }
+  const computed = await computeGitSnapshotUncached(cacheKey)
+  gitSnapshotCache.set(cacheKey, { expiresAt: Date.now() + GIT_SNAPSHOT_TTL_MS, value: computed })
+  return computed
+}
+
+async function computeGitSnapshotUncached(directory: string): Promise<GitInfoSnapshot> {
   let cursor = path.resolve(directory)
   let gitPath: string | undefined
   for (let depth = 0; depth < 8; depth++) {
@@ -213,16 +261,68 @@ export function formatWorkspaceFileDiffPatch(
   return [`--- ${fromHeader}`, `+++ ${toHeader}`, ...hunkBlocks].join('\n') + '\n'
 }
 
+function isWithinRealRoot(realTarget: string, realRoot: string): boolean {
+  return realTarget === realRoot || realTarget.startsWith(`${realRoot}${path.sep}`)
+}
+
 function resolveInsideWorkspace(baseDir: string, requestedRelOrAbs: string): string | null {
   const root = path.resolve(baseDir)
   const cleaned = requestedRelOrAbs.trim()
   const candidate = cleaned.length === 0 || cleaned === '.'
     ? root
     : (path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(root, cleaned))
-  if (candidate === root || candidate.startsWith(`${root}${path.sep}`)) {
+  if (candidate !== root && !candidate.startsWith(`${root}${path.sep}`)) {
+    return null
+  }
+
+  // When `root` exists on disk, verify via `realpathSync` that neither `candidate` nor its
+  // nearest existing ancestor escapes `realpathSync(root)` through a workspace symlink.
+  let realRoot: string
+  try {
+    if (!existsSync(root)) {
+      return candidate
+    }
+    realRoot = realpathSync(root)
+  } catch {
     return candidate
   }
-  return null
+
+  let probe = candidate
+  let probeStat: ReturnType<typeof lstatSync> | undefined
+  while (true) {
+    try {
+      probeStat = lstatSync(probe)
+      break
+    } catch {
+      if (probe === root) break
+      const parent = path.dirname(probe)
+      if (parent === probe) break
+      probe = parent
+    }
+  }
+
+  if (!probeStat) {
+    return candidate
+  }
+
+  try {
+    const realProbe = realpathSync(probe)
+    return isWithinRealRoot(realProbe, realRoot) ? candidate : null
+  } catch {
+    if (probeStat.isSymbolicLink()) {
+      try {
+        const rawLink = readlinkSync(probe)
+        const realParent = realpathSync(path.dirname(probe))
+        const resolvedBrokenTarget = path.isAbsolute(rawLink)
+          ? path.resolve(rawLink)
+          : path.resolve(realParent, rawLink)
+        return isWithinRealRoot(resolvedBrokenTarget, realRoot) ? candidate : null
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
 }
 
 function toRelativeWorkspacePath(baseDir: string, absTarget: string): string {
@@ -448,7 +548,7 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       name: 'build',
       ...(activeModelRef ? { model: activeModelRef } : {}),
       request: { settings: {}, headers: {}, body: {} },
-      description: 'Default DeepSeek Harness execution and coding agent',
+      description: 'DeepSeek 默认编码与任务执行代理',
       mode: 'primary',
       hidden: false,
       permissions: DEFAULT_AGENT_PERMISSIONS,
@@ -458,7 +558,7 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       name: 'plan',
       ...(activeModelRef ? { model: activeModelRef } : {}),
       request: { settings: {}, headers: {}, body: {} },
-      description: 'Read-only planning and design review agent (/plan)',
+      description: '只读架构规划与方案审阅代理 (/plan)',
       mode: 'primary',
       hidden: false,
       color: '#f5a742',
@@ -479,7 +579,7 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       name: clean,
       ...(activeModelRef ? { model: activeModelRef } : {}),
       request: { settings: {}, headers: {}, body: {} },
-      description: `DeepSeek Harness agent preset (${clean})`,
+      description: `DeepSeek 代理预设 (${clean})`,
       mode: 'all',
       hidden: false,
       permissions: DEFAULT_AGENT_PERMISSIONS,
@@ -494,7 +594,7 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       id: subRole,
       name: subRole,
       request: { settings: {}, headers: {}, body: {} },
-      description: `Subagent worker (${subRole})`,
+      description: subRole === 'explore' ? '代码库快速检索子代理 (@explore)' : '通用并行任务子代理 (@general)',
       mode: 'subagent',
       hidden: false,
       permissions: DEFAULT_AGENT_PERMISSIONS,
@@ -588,40 +688,55 @@ async function buildSkillCatalog(
   }))
 }
 
-function buildCommandCatalog(shared: DshAdapterSharedContext): Array<{ readonly name: string; readonly description?: string }> {
+async function buildCommandCatalog(
+  shared: DshAdapterSharedContext,
+  baseDir: string,
+): Promise<Array<{ readonly name: string; readonly description?: string }>> {
   const state = shared.bridge.state
-  const agentsSvc = safeCtxGet<{ get?: (id: string) => unknown }>(shared.ctx, 'agents')
-  const liveAgent = (state.sessionId ? agentsSvc?.get?.(state.sessionId) : undefined) as Parameters<typeof buildMergedCommands>[1]
-  const merged = buildMergedCommands(
-    shared.ctx,
-    liveAgent ?? ({} as Parameters<typeof buildMergedCommands>[1]),
-    state.locale ?? 'zh-CN',
-    state.fleet?.skills ?? [],
-  )
   const map = new Map<string, string | undefined>()
+  const seenLower = new Set<string>()
 
-  for (const cmd of [...state.commands, ...merged]) {
-    const cleanName = cmd.name.replace(/^\/+/u, '').trim()
-    if (!cleanName) continue
-    if (!map.has(cleanName)) {
-      map.set(cleanName, cmd.description)
+  const addIfAllowed = (rawName: string, description?: string): void => {
+    const cleanName = rawName.replace(/^\/+/u, '').trim()
+    if (!cleanName) return
+    const lower = cleanName.toLowerCase()
+    if (UI_DIALOG_AND_KEYMAP_COMMANDS.has(cleanName) || UI_DIALOG_AND_KEYMAP_COMMANDS.has(lower)) {
+      return
     }
+    if (seenLower.has(lower)) return
+    seenLower.add(lower)
+    map.set(cleanName, description)
   }
 
-  // Ensure `/office` and Chinese command aliases are always discoverable and routable
-  if (!map.has('office')) {
-    map.set('office', 'Office Trio (.docx, .xlsx, .pptx) & PDF authoring and visual inspection')
-  }
-  for (const alias of CHINESE_COMMAND_ALIASES) {
-    if (!map.has(alias.name)) {
-      map.set(alias.name, alias.description)
-    }
-  }
-  for (const skill of state.fleet?.skills ?? []) {
+  // Genuine agent/prompt slash commands only (CONTRACTS.md #1)
+  addIfAllowed('office', 'Office 文档 (.docx/.xlsx/.pptx) 与 PDF 生成及可视化审阅')
+  addIfAllowed('goal', '设定、暂停、恢复或完成多轮自主目标')
+
+  const fleetSkills = state.fleet?.skills ?? []
+  for (const skill of fleetSkills) {
     if (skill.userInvocable === false) continue
-    const clean = skill.name.replace(/^\/+/u, '').trim()
-    if (clean && !map.has(clean)) {
-      map.set(clean, skill.description)
+    addIfAllowed(skill.name, skill.description)
+  }
+
+  if (fleetSkills.length === 0) {
+    const skillsSvc = safeCtxGet<{
+      list?: (opts?: { cwd?: string }) => Promise<ReadonlyArray<Record<string, unknown>>>
+    }>(shared.ctx, 'skills')
+    if (skillsSvc && typeof skillsSvc.list === 'function') {
+      const listed = await skillsSvc.list({ cwd: baseDir }).catch(() => [])
+      for (const raw of listed) {
+        const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+        if (!name) continue
+        const invocation = typeof raw.invocation === 'object' && raw.invocation !== null
+          ? (raw.invocation as { userInvocable?: boolean })
+          : undefined
+        const userInvocable = invocation?.userInvocable !== undefined
+          ? invocation.userInvocable !== false
+          : raw.userInvocable !== false
+        if (!userInvocable) continue
+        const description = typeof raw.description === 'string' ? raw.description : undefined
+        addIfAllowed(name, description)
+      }
     }
   }
 
@@ -635,7 +750,16 @@ function buildCommandCatalog(shared: DshAdapterSharedContext): Array<{ readonly 
 
 function buildOpenCodeConfigDocument(shared: DshAdapterSharedContext): Record<string, unknown> {
   const state = shared.bridge.state
-  const tuiCfg = shared.getConfig()
+  const tuiCfg = shared.getConfig() as Record<string, unknown>
+  const cfgExp = typeof tuiCfg.experimental === 'object' && tuiCfg.experimental !== null && !Array.isArray(tuiCfg.experimental)
+    ? (tuiCfg.experimental as Record<string, unknown>)
+    : {}
+  const cfgSession = typeof tuiCfg.session === 'object' && tuiCfg.session !== null && !Array.isArray(tuiCfg.session)
+    ? (tuiCfg.session as Record<string, unknown>)
+    : {}
+  const cfgPrompt = typeof tuiCfg.prompt === 'object' && tuiCfg.prompt !== null && !Array.isArray(tuiCfg.prompt)
+    ? (tuiCfg.prompt as Record<string, unknown>)
+    : {}
   const modelSelection = state.provider && state.model
     ? {
       providerID: state.provider,
@@ -646,12 +770,25 @@ function buildOpenCodeConfigDocument(shared: DshAdapterSharedContext): Record<st
 
   return {
     shell: process.env.SHELL || '/bin/bash',
+    locale: (typeof tuiCfg.locale === 'string' && tuiCfg.locale ? tuiCfg.locale : undefined) ?? state.locale ?? 'zh-CN',
     default_agent: state.collaborationMode === 'plan' ? 'plan' : 'build',
     ...(modelSelection ? { model: modelSelection } : {}),
     update: 'disable',
     share: 'disabled',
     snapshots: true,
     ...tuiCfg,
+    experimental: {
+      rich_media: true,
+      ...cfgExp,
+    },
+    prompt: {
+      image_preview: true,
+      ...cfgPrompt,
+    },
+    session: {
+      image_preview: true,
+      ...cfgSession,
+    },
   }
 }
 
@@ -665,7 +802,7 @@ function mapPluginBundleToOpenCodePlugin(bundle: PluginBundleRow): Record<string
         target: bundle.name,
         ...(bundle.version ? { version: bundle.version } : {}),
       },
-    features: { server: true, tui: true },
+    features: { server: true, tui: false },
     state: bundle.error
       ? { status: 'failed' as const, error: bundle.error }
       : { status: 'active' as const },
@@ -677,7 +814,7 @@ function resolveDshRuntimeVersion(shared: DshAdapterSharedContext): string {
   if (typeof rootPkg?.version === 'string' && rootPkg.version.length > 0) {
     return rootPkg.version
   }
-  return '0.8.0'
+  return '0.9.0'
 }
 
 export function createCatalogRoutes(shared: DshAdapterSharedContext): RouteHandler {
@@ -708,15 +845,83 @@ export function createCatalogRoutes(shared: DshAdapterSharedContext): RouteHandl
     }
 
     if (method === 'GET' && pathname === '/api/location') {
-      const requestedDir = url.searchParams.get('location')
-      if (requestedDir && requestedDir.trim().length > 0) {
-        const resolved = path.resolve(requestedDir.trim())
-        return jsonResponse({
-          directory: resolved,
-          project: {
-            ...loc.project,
+      let rawRequested =
+        url.searchParams.get('location[directory]')
+        ?? url.searchParams.get('location.directory')
+        ?? url.searchParams.get('directory')
+      if (!rawRequested) {
+        const rawLocParam = url.searchParams.get('location')
+        if (rawLocParam && rawLocParam.trim().length > 0) {
+          const trimmedLoc = rawLocParam.trim()
+          if (trimmedLoc.startsWith('{')) {
+            try {
+              const parsed = JSON.parse(trimmedLoc) as { directory?: unknown }
+              if (typeof parsed?.directory === 'string') {
+                rawRequested = parsed.directory
+              }
+            } catch {
+              rawRequested = trimmedLoc
+            }
+          } else {
+            rawRequested = trimmedLoc
+          }
+        }
+      }
+
+      if (rawRequested && rawRequested.trim().length > 0) {
+        const trimmedDir = rawRequested.trim()
+        const homeDir = process.env.HOME || os.homedir() || baseDir
+        const expanded = trimmedDir === '~'
+          ? homeDir
+          : (trimmedDir.startsWith('~/') || trimmedDir.startsWith('~\\')
+            ? path.join(homeDir, trimmedDir.slice(2))
+            : trimmedDir)
+        const resolved = path.resolve(baseDir, expanded)
+        if (
+          trimmedDir === loc.directory
+          || trimmedDir === baseDir
+          || resolved === path.resolve(baseDir)
+          || resolved === path.resolve(loc.directory)
+        ) {
+          return jsonResponse({
+            directory: loc.directory,
+            project: loc.project,
+          })
+        }
+        let isValidDir = false
+        try {
+          isValidDir = existsSync(resolved) && statSync(resolved).isDirectory()
+        } catch {
+          isValidDir = false
+        }
+        if (!isValidDir) {
+          const errMsg = `目标目录不存在或不是有效文件夹：${trimmedDir}`
+          return jsonResponse(
+            {
+              _tag: 'LocationNotFoundError',
+              location: { directory: trimmedDir },
+              message: errMsg,
+              error: {
+                type: 'InvalidDirectory',
+                message: errMsg,
+              },
+            },
+            { status: 400 },
+          )
+        }
+        const updatedLoc = shared.setDirectory
+          ? await shared.setDirectory(resolved)
+          : {
             directory: resolved,
-          },
+            project: {
+              ...loc.project,
+              directory: resolved,
+              canonical: resolved,
+            },
+          }
+        return jsonResponse({
+          directory: updatedLoc.directory,
+          project: updatedLoc.project,
         })
       }
       return jsonResponse({
@@ -1055,7 +1260,7 @@ export function createCatalogRoutes(shared: DshAdapterSharedContext): RouteHandl
 
     // 7. Commands & Skills
     if (method === 'GET' && (pathname === '/api/command' || pathname === '/command')) {
-      const commands = buildCommandCatalog(shared)
+      const commands = await buildCommandCatalog(shared, baseDir)
       if (pathname === '/command') return jsonResponse(commands)
       return jsonResponse({ location: publicLoc, data: commands })
     }

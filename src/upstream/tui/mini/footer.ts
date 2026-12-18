@@ -276,7 +276,7 @@ export class RunFooter implements FooterApi {
       const agent = currentAgent()
       if (agent) return agent.name
       const selected = selectedAgentID()
-      return selected ? Locale.titlecase(selected) : "Default"
+      return selected ? Locale.titlecase(selected) : "默认"
     }
     const [currentModel, setCurrentModel] = createSignal<RunInput["model"]>(options.model)
     this.currentModel = currentModel
@@ -803,7 +803,7 @@ export class RunFooter implements FooterApi {
     }
 
     if (this.prompts.size === 0) {
-      this.setNotice("input queue unavailable")
+      this.setNotice("输入队列暂不可用")
       return false
     }
 
@@ -835,12 +835,12 @@ export class RunFooter implements FooterApi {
   private handleCycle = (): void => {
     const result = this.options.onCycleVariant?.()
     if (!result) {
-      this.setNotice("no variants available")
+      this.setNotice("当前模型无可选思考强度")
       return
     }
 
     this.applySelectionResult(result)
-    if (result.status === undefined) this.setNotice("variant updated")
+    if (result.status === undefined) this.setNotice("已切换思考强度")
   }
 
   private handleModelSelect = (model: NonNullable<RunInput["model"]>): void => {
@@ -875,7 +875,7 @@ export class RunFooter implements FooterApi {
     if (this.isClosed || this.currentAgentID() === agent) return
     this.setCurrentAgentID(agent)
     this.options.onAgentSelect?.(agent)
-    this.setNotice(`agent ${this.currentAgent()}`)
+    this.setNotice(`已切换代理：${this.currentAgent()}`)
   }
 
   private handleVariantSelect = (variant: string | undefined): void => {
@@ -909,7 +909,7 @@ export class RunFooter implements FooterApi {
 
   private handleMiniSettingChange = async (change: MiniSettingChange): Promise<void> => {
     if (!this.options.miniSettings.update) {
-      this.setNotice("settings are unavailable")
+      this.setNotice("当前环境暂不支持修改设置")
       return
     }
 
@@ -918,7 +918,7 @@ export class RunFooter implements FooterApi {
       if (this.isClosed) return
       if (settings.mono === this.miniSettings().mono) {
         this.setMiniSettings(settings)
-        this.setNotice("settings updated")
+        this.setNotice("设置已更新")
         return
       }
       const theme = await resolveRunTheme(this.renderer, this.options.tuiConfig.theme, settings.mono)
@@ -936,9 +936,9 @@ export class RunFooter implements FooterApi {
         })
       })
       await this.flushing
-      this.setNotice("settings updated")
+      this.setNotice("设置已更新")
     } catch (error) {
-      this.setNotice("failed to save settings")
+      this.setNotice("保存设置失败")
       throw error
     }
   }

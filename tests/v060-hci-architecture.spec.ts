@@ -49,9 +49,9 @@ describe('v0.6.0 / v0.8.0 HCI Architecture & Authentic Upstream OpenCode Surface
     const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'en-US' }, { route: 'home' })
     try {
       const frame = setup.captureCharFrame()
-      expect(frame).toContain('█▀▀█')
-      expect(frame).toContain('ctrl+p commands')
-      expect(frame).not.toContain('Multi-Agent Team Board')
+      expect(frame).toContain('█▀▀▄')
+      expect(frame).toContain('ctrl+p 命令面板')
+      expect(frame).not.toContain('多代理协作看板')
     } finally {
       await setup.dispose()
     }
@@ -130,9 +130,9 @@ describe('v0.6.0 / v0.8.0 HCI Architecture & Authentic Upstream OpenCode Surface
       expect(collapsedFrame).toContain('Concise final synthesis.')
       expect(collapsedFrame).not.toContain('Hidden step-by-step trace payload')
 
-      clickRenderable(findClickableRenderableByText(setup.renderer.root, '1 thought'))
+      clickRenderable(findClickableRenderableByText(setup.renderer.root, '1 段思考'))
       await setup.flush(35)
-      clickRenderable(findClickableRenderableByText(setup.renderer.root, 'Thought'))
+      clickRenderable(findClickableRenderableByText(setup.renderer.root, '已思考'))
       await setup.flush(40)
       expect(setup.captureCharFrame()).toContain('Hidden step-by-step trace payload')
     } finally {
@@ -181,8 +181,8 @@ describe('v0.6.0 / v0.8.0 HCI Architecture & Authentic Upstream OpenCode Surface
         },
       })
       await setup.flush(55)
-      expect(setup.captureCharFrame()).toContain('1 command')
-      clickRenderable(findClickableRenderableByText(setup.renderer.root, '1 command'))
+      expect(setup.captureCharFrame()).toContain('1 条命令')
+      clickRenderable(findClickableRenderableByText(setup.renderer.root, '1 条命令'))
       await setup.flush(40)
       const frame = setup.captureCharFrame()
       expect(frame).toContain('pnpm test --run')
@@ -228,10 +228,10 @@ describe('v0.6.0 / v0.8.0 HCI Architecture & Authentic Upstream OpenCode Surface
       setup.mockInput.pressEnter()
       await setup.flush(70)
       const frame = setup.captureCharFrame()
-      expect(frame).toContain('Multi-Agent Team Board')
+      expect(frame).toContain('多代理协作看板')
       expect(frame).toContain('#101 Refactor adapter router')
-      expect(frame).toContain('[ready]')
-      expect(frame.toLowerCase()).toContain('overlap')
+      expect(frame).toContain('[可就绪]')
+      expect(frame).toContain('写入范围冲突')
     } finally {
       await setup.dispose()
     }
@@ -261,7 +261,7 @@ describe('v0.6.0 / v0.8.0 HCI Architecture & Authentic Upstream OpenCode Surface
       setup.mockInput.pressEnter()
       await setup.flush(70)
       const frame = setup.captureCharFrame()
-      expect(frame).toContain('Schedules & Timers')
+      expect(frame).toContain('定时与延时任务')
       expect(frame).toContain('Run nightly regression audit')
 
       setup.mockInput.pressKey('t', { ctrl: true })
@@ -293,18 +293,19 @@ describe('v0.6.0 / v0.8.0 HCI Architecture & Authentic Upstream OpenCode Surface
     try {
       await setup.mockInput.typeText('/market')
       await setup.flush(35)
-      setup.mockInput.pressArrow('down')
-      await setup.flush(20)
       setup.mockInput.pressEnter()
       await setup.flush(85)
       expect(searchSpy).toHaveBeenCalledTimes(1)
       expect(searchSpy).toHaveBeenCalledWith('')
       const frame = setup.captureCharFrame()
-      expect(frame).toContain('Plugin Market')
+      expect(frame).toContain('插件与扩展市场')
       expect(frame).toContain('@deepseek-ai/plugin-mermaid')
 
+      await setup.mockInput.typeText('mermaid')
+      await setup.flush(30)
       setup.mockInput.pressEnter()
       await setup.flush(65)
+      expect(searchSpy).toHaveBeenCalledTimes(1)
       expect(installSpy).toHaveBeenCalledTimes(1)
       expect(installSpy).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -342,7 +343,7 @@ describe('v0.6.0 / v0.8.0 HCI Architecture & Authentic Upstream OpenCode Surface
       setup.mockInput.pressEnter()
       await setup.flush(70)
       const frame = setup.captureCharFrame()
-      expect(frame).toContain('Office & Rendered Images')
+      expect(frame).toContain('图片与文档画廊')
       expect(frame).toContain('Slide 1 — Quarterly Revenue')
     } finally {
       await setup.dispose()

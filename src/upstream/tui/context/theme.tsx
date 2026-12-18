@@ -36,7 +36,7 @@ import { useStorageOptional } from "./storage"
 import { DevTools } from "../devtools"
 import { configDirectories } from "../util/config-directories"
 
-const themePerformance = DevTools.register({ id: "theme-performance", title: "Theme performance" })
+const themePerformance = DevTools.register({ id: "theme-performance", title: "主题渲染性能" })
 export type ThemeError = { name: string; error: Error }
 type ThemeErrorHandler = (event: ThemeError) => void
 
@@ -118,10 +118,22 @@ type ThemeContextValue = {
   readonly ready: boolean
 }
 
+function defaultThemeId(sources: Record<string, ThemeDocumentSource>): string {
+  if ("deepseek" in sources) return "deepseek"
+  const keys = Object.keys(sources)
+  return "opencode" in sources ? "opencode" : (keys[0] ?? "deepseek")
+}
+
+export function formatThemeDisplayName(name: string): string {
+  if (name === "deepseek" || name === "opencode" || name === "opencode2") return "DeepSeek 默认"
+  if (name === "system") return "跟随终端系统"
+  return name
+}
+
 const [store, setStore] = createStore<State>({
   mode: "dark",
   lock: undefined,
-  active: "opencode",
+  active: "deepseek",
   ready: false,
 })
 const [themeSources, setThemeSources] = createSignal(allThemes())
@@ -138,13 +150,24 @@ const themeContext = createSimpleContext({
     const themes = props.source
     const cache = useStorageOptional()?.store<{ colors?: TerminalColors }>("system-theme", { initial: {} })
 
+    const available = themeSources
+    const alias = (name: string) => {
+      const sources = available()
+      const fallback = defaultThemeId(sources)
+      if (!name || name === "opencode" || name === "opencode2" || name === "deepseek") {
+        if (name && sources[name]) return name === "opencode" && sources.deepseek ? "deepseek" : name
+        return fallback
+      }
+      return name
+    }
+
     setStore(
       produce((draft) => {
         const lock = config.theme?.mode === "dark" || config.theme?.mode === "light" ? config.theme.mode : undefined
         const mode = lock ?? renderer.themeMode ?? props.mode
         draft.mode = mode
         draft.lock = lock
-        draft.active = config.theme?.name || "opencode"
+        draft.active = alias(config.theme?.name || "deepseek")
         draft.ready = false
       }),
     )
@@ -153,7 +176,7 @@ const themeContext = createSimpleContext({
       on(
         () => config.theme?.name,
         (name) => {
-          const theme = name || "opencode"
+          const theme = alias(name || "deepseek")
           if (store.active === theme) return
           setStore("active", theme)
           if (theme === "system") refreshPalette()
@@ -177,11 +200,10 @@ const themeContext = createSimpleContext({
         .then((themes) => {
           setCustomThemes(themes)
         })
-        .catch(() => setStore("active", "opencode"))
+        .catch(() => setStore("active", defaultThemeId(available())))
     }
 
     onMount(() => {
-      // Terminal palette queries serialize with frame output. First paint uses the cached palette or built-in fallback.
       void syncCustomThemes().finally(() => {
         tokens()
         setStore("ready", true)
@@ -203,7 +225,6 @@ const themeContext = createSimpleContext({
     let probing = false
     let queued = false
     let disposed = false
-    // OpenTUI emits palette for each query result and again for a reply that arrives after its query ended.
     const handlePalette = (colors: TerminalColors) => {
       if (disposed || !usablePalette(colors)) return
       palette = colors
@@ -222,7 +243,6 @@ const themeContext = createSimpleContext({
 
       queued = false
       probing = true
-      // Clearing does not cancel a query already owned by the renderer. Share it, then run one fresh query.
       const retry = renderer.paletteDetectionStatus === "detecting"
       renderer.clearPaletteCache()
       void renderer
@@ -306,30 +326,28 @@ const themeContext = createSimpleContext({
       themeRefreshTimeouts.length = 0
     })
 
-    const available = themeSources
-    // "opencode2" was the new theme's name before it became "opencode".
-    const alias = (name: string) => (name === "opencode2" && !available().opencode2 ? "opencode" : name)
     const has = (name: string) => Boolean(name) && available()[alias(name)] !== undefined
 
     const initStarted = performance.now()
     const selected = createMemo(() => {
       const sources = available()
+      const fallback = defaultThemeId(sources)
       const active = alias(store.active)
-      const name = sources[active] ? active : "opencode"
+      const name = sources[active] ? active : fallback
       try {
         return loadTheme(sources[name], name, store.mode, newDesigns())
       } catch (error) {
-        if (name === "opencode") throw error
+        if (name === fallback) throw error
         themeErrors.emit(name, error)
-        setStore("active", "opencode")
-        return loadTheme(sources.opencode, "opencode", store.mode, newDesigns())
+        setStore("active", fallback)
+        return loadTheme(sources[fallback], fallback, store.mode, newDesigns())
       }
     })
     const modes = () => selected().modes
     const mode = () => selected().mode
     const tokens = () => selected().theme
     tokens()
-    themePerformance.set("Init", `${(performance.now() - initStarted).toFixed(2)} ms`)
+    themePerformance.set("初始化", `${(performance.now() - initStarted).toFixed(2)} ms`)
     const current = createComponentTheme(tokens)
 
     createEffect(() => renderer.setBackgroundColor(tokens().background.base))
@@ -392,7 +410,6 @@ export function useTheme(): ComponentTheme {
 }
 export const ThemeProvider = themeContext.provider
 
-/** Switches the ambient theme surface without remounting children; undefined inherits the enclosing view. */
 export function ThemeContextProvider(props: ParentProps<{ context: SurfaceName | undefined }>) {
   const value = themeContext.use()
   const current = createComponentTheme(() => {

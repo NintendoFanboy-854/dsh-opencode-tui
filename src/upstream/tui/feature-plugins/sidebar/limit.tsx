@@ -25,10 +25,10 @@ export function SidebarLimit(props: { context: Plugin.Context }) {
       {(value) => (
         <box>
           <text fg={theme.text.base}>
-            <b>Limit</b>
+            <b>额度限制</b>
           </text>
           <text fg={value().danger ? theme.text.feedback.error.base : theme.text.muted}>
-            {formatDollars(value().left)} remaining
+            剩余 {formatDollars(value().left)}
           </text>
         </box>
       )}

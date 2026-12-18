@@ -18,6 +18,10 @@ import {
 import { getScrollAcceleration } from "../util/scroll"
 
 const options = ["no", "yes"] as const
+const OPTION_LABELS: Record<(typeof options)[number], string> = {
+  no: "否",
+  yes: "是",
+}
 
 export type WorkspaceFileChangesChoice = (typeof options)[number]
 
@@ -28,7 +32,6 @@ export function statusLabel(status: VcsFileStatus["status"]) {
 }
 
 function changeCountWidth(file: VcsFileStatus) {
-  // The "plus 2" is for spaces
   return `${file.additions ? `+${file.additions}` : ""}${file.deletions ? ` -${file.deletions}` : ""}`.length + 2
 }
 
@@ -37,7 +40,6 @@ export function DialogWorkspaceFileChanges(props: {
   onSelect: (choice: WorkspaceFileChangesChoice) => void
   title?: string
   message?: string
-  /** Footer action for the "yes" choice under the "new-designs" experiment, e.g. `{ title: "delete", key: "d" }`. */
   confirm?: { title: string; key: string }
 }) {
   const dialog = useDialog()
@@ -64,10 +66,9 @@ export function DialogWorkspaceFileChanges(props: {
     dialog.clear()
   }
 
-  const confirmAction = () => props.confirm ?? { title: "confirm", key: "enter" }
+  const confirmAction = () => props.confirm ?? { title: "确认", key: "enter" }
 
   useKeyboard((evt) => {
-    // Escape needs no handling here: the dialog closes on escape, which resolves as a cancel.
     if (newDesigns()) {
       if (evt.name !== (confirmAction().key === "enter" ? "return" : confirmAction().key)) return
       evt.preventDefault()
@@ -98,11 +99,11 @@ export function DialogWorkspaceFileChanges(props: {
 
   return (
     <DialogLayout
-      header={<DialogHeader title={props.title ?? "File Changes Found"} />}
+      header={<DialogHeader title={props.title ?? "检测到未提交文件改动"} />}
       footer={{
         actions: {
           primary: [
-            { title: "cancel", key: "esc", onTrigger: () => choose("no") },
+            { title: "取消", key: "esc", onTrigger: () => choose("no") },
             { title: confirmAction().title, key: confirmAction().key, onTrigger: () => choose("yes") },
           ],
         },
@@ -121,7 +122,9 @@ export function DialogWorkspaceFileChanges(props: {
                   dialog.clear()
                 }}
               >
-                <text fg={item === store.active ? theme.text.action.primary.focused : theme.text.muted}>{item}</text>
+                <text fg={item === store.active ? theme.text.action.primary.focused : theme.text.muted}>
+                  {OPTION_LABELS[item]}
+                </text>
               </box>
             )}
           </For>
@@ -130,7 +133,7 @@ export function DialogWorkspaceFileChanges(props: {
     >
       <box gap={1}>
         <text fg={theme.text.muted} wrapMode="word">
-          {props.message ?? "Do you want to move these changes with the session?"}
+          {props.message ?? "是否将这些文件改动随当前会话一并迁移？"}
         </text>
         <DialogBleed>
           <scrollbox

@@ -22,8 +22,8 @@ export function DialogAlert(props: DialogAlertProps) {
     commands: [
       {
         bind: "return",
-        title: "Confirm alert",
-        group: "Dialog",
+        title: "确认提示",
+        group: "对话框",
         run: confirm,
       },
     ],
@@ -31,7 +31,14 @@ export function DialogAlert(props: DialogAlertProps) {
   return (
     <DialogLayout
       header={<DialogHeader title={props.title} />}
-      footer={{ actions: { primary: [{ title: "ok", key: "enter", onTrigger: confirm }] } }}
+      footer={{
+        actions: {
+          primary: [
+            { title: "确认", key: "enter", onTrigger: confirm },
+            { title: "关闭", key: "esc", onTrigger: confirm },
+          ],
+        },
+      }}
       legacyFooter={
         <box flexDirection="row" justifyContent="flex-end">
           <box
@@ -40,7 +47,7 @@ export function DialogAlert(props: DialogAlertProps) {
             backgroundColor={theme.background.action.primary.focused}
             onMouseUp={confirm}
           >
-            <text fg={theme.text.action.primary.focused}>ok</text>
+            <text fg={theme.text.action.primary.focused}>确认</text>
           </box>
         </box>
       }

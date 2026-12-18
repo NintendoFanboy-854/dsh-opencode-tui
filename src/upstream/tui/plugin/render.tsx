@@ -34,7 +34,7 @@ export function PluginRoute(props: { readonly fallback: (id: string, name: strin
     // one crash would latch every future plugin route into the fallback.
     <Show keyed when={current()}>
       {(item) => (
-        <PluginBoundary id={item.id} where="route">
+        <PluginBoundary id={item.id} where="路由页面">
           {item.render ? createComponent(item.render, { data: item.data }) : props.fallback(item.id, item.name)}
         </PluginBoundary>
       )}
@@ -87,7 +87,7 @@ export function Slot<Path extends SlotPath>(props: SlotProps<Path>) {
   // created inside is stable while the slot input stays reactive through the
   // merged getter.
   const contribution = (claim: Claim<SlotRender>) => (
-    <PluginBoundary id={claim.plugin} where={`slot ${path}`}>
+    <PluginBoundary id={claim.plugin} where={`插槽 ${path}`}>
       {createComponent(claim.render, mergeProps(input))}
     </PluginBoundary>
   )

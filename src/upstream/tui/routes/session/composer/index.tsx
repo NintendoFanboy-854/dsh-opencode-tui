@@ -58,10 +58,10 @@ export function Composer(props: ComposerProps) {
     enabled: () => props.open,
     priority: 1,
     commands: [
-      { bind: "left", title: "Previous tab", group: "Composer", run: () => switchTab(-1) },
-      { bind: "right", title: "Next tab", group: "Composer", run: () => switchTab(1) },
-      { bind: "escape", title: "Close composer", group: "Composer", run: close },
-      { bind: "ctrl+c", title: "Close composer", group: "Composer", run: close },
+      { bind: "left", title: "上一标签页", group: "面板", run: () => switchTab(-1) },
+      { bind: "right", title: "下一标签页", group: "面板", run: () => switchTab(1) },
+      { bind: "escape", title: "关闭面板", group: "面板", run: close },
+      { bind: "ctrl+c", title: "关闭面板", group: "面板", run: close },
     ],
   }))
 
@@ -106,7 +106,7 @@ export function Composer(props: ComposerProps) {
                 </box>
               </Show>
               <text fg={theme.text.muted} onMouseUp={close}>
-                esc
+                esc 退出
               </text>
             </box>
             <SubagentsTab sessionID={props.sessionID} />
@@ -129,7 +129,7 @@ export function Composer(props: ComposerProps) {
               <Show when={tabList().length > 1}>
                 <text>
                   <span style={{ fg: theme.text.base }}>
-                    <b>tabs</b>{" "}
+                    <b>切换标签</b>{" "}
                   </span>
                   <span style={{ fg: theme.text.muted }}>←/→</span>
                 </text>

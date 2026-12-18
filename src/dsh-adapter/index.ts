@@ -6,7 +6,7 @@
  * via in-process HTTP/SSE transport (`http://dsh.local`), isolated sandbox paths, and live `.volatile()` config sync.
  */
 import { createHash } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -86,6 +86,8 @@ export interface MountedUpstreamOpenCodeTui {
 
 let nextInstanceSeq = 1
 const patchedRenderers = new WeakSet<CliRenderer>()
+const MODULE_ORIGINAL_FETCH: typeof globalThis.fetch | undefined =
+  typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : undefined
 
 function createFallbackCordisContext(): Context {
   const noopUnsub = () => {}
@@ -248,10 +250,21 @@ export function createDshOpenCodeAdapter(options: CreateDshOpenCodeAdapterOption
   }
 
   let currentPlainConfig: DshTuiPluginConfig = resolvePlainTuiConfig(options.config)
+  let currentDirectory = initialCwd
+  let lastObservedBridgeCwd = bridge.state.cwd?.trim() ? path.resolve(bridge.state.cwd.trim()) : undefined
+
+  const realNetworkFetch: typeof globalThis.fetch | undefined =
+    typeof globalThis.fetch === 'function' && globalThis.fetch !== getDshInProcessFetch()
+      ? globalThis.fetch.bind(globalThis)
+      : (MODULE_ORIGINAL_FETCH !== getDshInProcessFetch() ? MODULE_ORIGINAL_FETCH : undefined)
 
   const getLocation = (): DshLocationEnvelope => {
-    const rawCwd = bridge.state.cwd?.trim() || resolvedStartup.cwd?.trim() || initialCwd
-    const directory = path.resolve(rawCwd)
+    const liveBridgeCwd = bridge.state.cwd?.trim() ? path.resolve(bridge.state.cwd.trim()) : undefined
+    if (liveBridgeCwd && liveBridgeCwd !== lastObservedBridgeCwd) {
+      lastObservedBridgeCwd = liveBridgeCwd
+      currentDirectory = liveBridgeCwd
+    }
+    const directory = currentDirectory
     return {
       directory,
       project: {
@@ -277,6 +290,37 @@ export function createDshOpenCodeAdapter(options: CreateDshOpenCodeAdapterOption
   const sse = createDshSseBus(getLocation)
   const media = createDshMediaStore()
 
+  const setDirectory = async (nextDirectory: string): Promise<DshLocationEnvelope> => {
+    const resolved = path.resolve(currentDirectory, nextDirectory.trim())
+    if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
+      throw new Error(`目标目录不存在或不是有效文件夹：${nextDirectory}`)
+    }
+    currentDirectory = resolved
+    lastObservedBridgeCwd = resolved
+    try {
+      process.chdir(resolved)
+    } catch {
+      // Ignore chdir restrictions in read-only or shared worker contexts.
+    }
+    await (bridge as unknown as { setWorkingDirectory?: (dir: string) => Promise<void> | void }).setWorkingDirectory?.(resolved)
+    const nextLoc = getLocation()
+    const now = Date.now()
+    sse.emit({
+      created: now,
+      type: 'project.updated',
+      location: nextLoc,
+      data: {
+        id: nextLoc.project.id,
+        directory: nextLoc.project.directory,
+        canonical: nextLoc.project.canonical,
+        name: path.basename(nextLoc.project.canonical) || 'workspace',
+        sandboxes: [nextLoc.project.directory],
+        time: { created: now, updated: now, active: now },
+      },
+    })
+    return nextLoc
+  }
+
   const shared: DshAdapterSharedContext = {
     ctx: resolvedCtx,
     bridge,
@@ -293,6 +337,8 @@ export function createDshOpenCodeAdapter(options: CreateDshOpenCodeAdapterOption
       return { ...currentPlainConfig } as Record<string, unknown>
     },
     location: getLocation,
+    setDirectory,
+    originalFetch: realNetworkFetch,
     sse,
     media,
     idCodec,
@@ -403,11 +449,14 @@ export async function mountUpstreamOpenCodeTui(
   const { paths: isolatedPaths, emptyPkgDir } = resolveIsolatedOpenCodePaths(adapter.shared.ctx, launchCwd)
   const tuiConfigPath = path.join(isolatedPaths.config, 'tui.json')
 
-  const initialThemeName: string =
+  const rawConfiguredTheme: string | undefined =
     startup?.themeName
     ?? plainConfig.themeName
-    ?? bridge.state.themeName
-    ?? 'opencode'
+    ?? (bridge.state.themeName && bridge.state.themeName !== 'opencode' ? bridge.state.themeName : undefined)
+  const initialThemeName: string =
+    !rawConfiguredTheme || rawConfiguredTheme === 'opencode'
+      ? 'deepseek'
+      : rawConfiguredTheme
 
   const rawThemeMode: ThemeModeName | undefined =
     startup?.theme
@@ -423,15 +472,22 @@ export async function mountUpstreamOpenCodeTui(
 
   let currentConfigInfo: UpstreamConfig.Info = {
     highlights: false,
+    experimental: {
+      rich_media: true,
+    },
     theme: {
       name: initialThemeName,
       mode: initialThemeMode,
     },
+    prompt: {
+      image_preview: true,
+    },
     session: {
       thinking: initialShowReasoning ? 'show' : 'hide',
       sidebar: 'auto',
+      image_preview: true,
     },
-  }
+  } as unknown as UpstreamConfig.Info
   safeWriteConfigJson(tuiConfigPath, currentConfigInfo)
 
   let applyingBridgeSync = false
@@ -455,7 +511,7 @@ export async function mountUpstreamOpenCodeTui(
           lastSyncedThemeName = updatedName
           try {
             bridge.setTheme?.(
-              updatedName as ThemeName,
+              (updatedName === 'deepseek' ? 'opencode' : updatedName) as ThemeName,
               updatedMode === 'light' ? 'light' : updatedMode === 'dark' ? 'dark' : undefined,
             )
           } catch {
@@ -479,7 +535,11 @@ export async function mountUpstreamOpenCodeTui(
 
   const unsubBridgeConfig = createRoot((disposeRoot) => {
     createEffect(() => {
-      const nextName = bridge.state.themeName || lastSyncedThemeName
+      const rawBridgeTheme = bridge.state.themeName
+      const nextName =
+        !rawBridgeTheme || rawBridgeTheme === 'opencode'
+          ? (lastSyncedThemeName === 'deepseek' ? 'deepseek' : (rawBridgeTheme || 'deepseek'))
+          : rawBridgeTheme
       const nextMode = mapDshThemeMode(bridge.state.themeMode)
       const nextThinking = bridge.state.showReasoning
 
@@ -506,8 +566,9 @@ export async function mountUpstreamOpenCodeTui(
           session: {
             ...currentConfigInfo.session,
             thinking: nextThinking ? 'show' : 'hide',
+            image_preview: true,
           },
-        }
+        } as unknown as UpstreamConfig.Info
         safeWriteConfigJson(tuiConfigPath, currentConfigInfo)
       } finally {
         applyingBridgeSync = false
@@ -571,8 +632,8 @@ export async function mountUpstreamOpenCodeTui(
 
   const effectProgram = runUpstreamTui({
     app: {
-      name: 'dsh',
-      version: '0.8.0',
+      name: 'deepseek',
+      version: '0.9.0',
       channel: 'stable',
       highlights: [],
     },

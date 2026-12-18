@@ -287,7 +287,7 @@ export function RunPromptBody(props: {
                 const [failed, setFailed] = createSignal(false)
                 return (
                   <box width={props.layout().images * 2} height="100%" flexShrink={1}>
-                    <Show when={!failed()} fallback={<text fg={props.theme().muted}>No preview</text>}>
+                    <Show when={!failed()} fallback={<text fg={props.theme().muted}>无预览</text>}>
                       <image
                         id={`mini-prompt-image-${index()}`}
                         source={image}
@@ -304,7 +304,7 @@ export function RunPromptBody(props: {
             </For>
             <Show when={props.images().length > 3}>
               <text fg={props.theme().muted} wrapMode="none" truncate>
-                +{props.images().length - 3} more
+                +{props.images().length - 3} 更多
               </text>
             </Show>
           </box>
@@ -345,7 +345,7 @@ export function createPromptState(input: PromptInput): PromptState {
   const [shell, setShell] = createSignal(false)
   const placeholder = createMemo(() => {
     if (shell()) {
-      return new StyledText([fg(input.theme().muted)('Run a command… "git status"')])
+      return new StyledText([fg(input.theme().muted)('输入终端命令，例如 "git status"')])
     }
 
     if (!input.state().first) {
@@ -353,7 +353,7 @@ export function createPromptState(input: PromptInput): PromptState {
     }
 
     return new StyledText([
-      fg(input.theme().muted)(`Ask anything, / for commands, @ for context${input.mono() ? "..." : "…"}`),
+      fg(input.theme().muted)(`输入问题，/ 查看命令，@ 引用文件或代理${input.mono() ? "..." : "…"}`),
     ])
   })
 
@@ -513,24 +513,24 @@ export function createPromptState(input: PromptInput): PromptState {
         action: "editor" as const,
         name: "editor",
         display: "/editor",
-        description: "compose in your external editor",
+        description: "在外部编辑器中编写提示词",
       } satisfies SlashOption,
       {
         kind: "slash",
         action: "settings" as const,
         name: "settings",
         display: "/settings",
-        description: "configure Mini transcript output",
+        description: "配置终端输出与界面显示选项",
       } satisfies SlashOption,
-      { kind: "slash", name: "new", display: "/new", description: "start a new session" } satisfies SlashOption,
+      { kind: "slash", name: "new", display: "/new", description: "开始新会话" } satisfies SlashOption,
       {
         kind: "slash",
         name: "compact",
         display: "/compact",
-        description: "compact older session context to free space",
+        description: "压缩早期会话上下文以释放空间",
       } satisfies SlashOption,
       ...EXIT_COMMANDS.map(
-        (name) => ({ kind: "slash", name, display: `/${name}`, description: "close OpenCode" }) satisfies SlashOption,
+        (name) => ({ kind: "slash", name, display: `/${name}`, description: "退出 DeepSeek" }) satisfies SlashOption,
       ),
     ]
     const hidden = new Set(builtins.map((item) => item.name))
@@ -1024,7 +1024,7 @@ export function createPromptState(input: PromptInput): PromptState {
       })
     } catch {
       restore(current)
-      input.onStatus("failed to open editor")
+      input.onStatus("打开外部编辑器失败")
     }
   }
 
@@ -1155,8 +1155,8 @@ export function createPromptState(input: PromptInput): PromptState {
     commands: [
       {
         id: "prompt.clear",
-        title: "Clear prompt or exit",
-        group: "Prompt",
+        title: "清空输入或退出",
+        group: "输入",
         run() {
           if (requestExit()) return
           return false
@@ -1170,14 +1170,14 @@ export function createPromptState(input: PromptInput): PromptState {
     commands: [
       {
         id: "prompt.paste",
-        title: "Paste",
-        group: "Prompt",
+        title: "粘贴",
+        group: "输入",
         run: () => paste(),
       },
       {
         id: "session.interrupt",
-        title: "Interrupt session",
-        group: "Session",
+        title: "中断当前会话",
+        group: "会话",
         run() {
           if (input.onInterrupt()) return
           return false
@@ -1192,8 +1192,8 @@ export function createPromptState(input: PromptInput): PromptState {
     commands: [
       {
         id: "prompt.queue",
-        title: "Queue prompt",
-        group: "Prompt",
+        title: "加入待发队列",
+        group: "输入",
         palette: true,
         run() {
           onSubmit("queue")
@@ -1208,8 +1208,8 @@ export function createPromptState(input: PromptInput): PromptState {
     commands: [
       {
         id: "prompt.editor",
-        title: "Open editor",
-        group: "Prompt",
+        title: "外部编辑器编写",
+        group: "输入",
         run() {
           void openEditor()
         },
@@ -1223,8 +1223,8 @@ export function createPromptState(input: PromptInput): PromptState {
     commands: [
       {
         id: "prompt.history.previous",
-        title: "Previous prompt history",
-        group: "Prompt",
+        title: "上一条历史输入",
+        group: "输入",
         run(_input: string | undefined, event?: KeyEvent) {
           if (!event) return false
           return historyCommand(-1, event)
@@ -1232,8 +1232,8 @@ export function createPromptState(input: PromptInput): PromptState {
       },
       {
         id: "prompt.history.next",
-        title: "Next prompt history",
-        group: "Prompt",
+        title: "下一条历史输入",
+        group: "输入",
         run(_input: string | undefined, event?: KeyEvent) {
           if (!event) return false
           return historyCommand(1, event)
@@ -1247,8 +1247,8 @@ export function createPromptState(input: PromptInput): PromptState {
     commands: [
       {
         bind: "!",
-        title: "Shell mode",
-        group: "Prompt",
+        title: "进入终端命令模式",
+        group: "输入",
         run() {
           if (shell()) return false
           if (!area || area.isDestroyed) return false
@@ -1264,14 +1264,14 @@ export function createPromptState(input: PromptInput): PromptState {
     commands: [
       {
         bind: "escape",
-        title: "Exit shell mode",
-        group: "Prompt",
+        title: "退出终端命令模式",
+        group: "输入",
         run: () => setShellMode(false),
       },
       {
         bind: "backspace",
-        title: "Exit shell mode",
-        group: "Prompt",
+        title: "退出终端命令模式",
+        group: "输入",
         run() {
           if (!area || area.isDestroyed) return false
           if (area.cursorOffset !== 0) return false
@@ -1286,26 +1286,26 @@ export function createPromptState(input: PromptInput): PromptState {
     commands: [
       {
         id: "prompt.autocomplete.prev",
-        title: "Previous autocomplete item",
-        group: "Autocomplete",
+        title: "上一项自动补全",
+        group: "自动补全",
         run: () => menu.move(-1),
       },
       {
         id: "prompt.autocomplete.next",
-        title: "Next autocomplete item",
-        group: "Autocomplete",
+        title: "下一项自动补全",
+        group: "自动补全",
         run: () => menu.move(1),
       },
       {
         id: "prompt.autocomplete.hide",
-        title: "Hide autocomplete",
-        group: "Autocomplete",
+        title: "关闭自动补全",
+        group: "自动补全",
         run: cancelAutocomplete,
       },
       {
         id: "prompt.autocomplete.select",
-        title: "Select autocomplete item",
-        group: "Autocomplete",
+        title: "确认补全项",
+        group: "自动补全",
         run() {
           if (mode() === "slash" && options().length === 0) {
             hide()
@@ -1316,8 +1316,8 @@ export function createPromptState(input: PromptInput): PromptState {
       },
       {
         id: "prompt.autocomplete.complete",
-        title: "Complete autocomplete item",
-        group: "Autocomplete",
+        title: "展开补全项",
+        group: "自动补全",
         run() {
           if (mode() === "slash" && options().length === 0) {
             hide()

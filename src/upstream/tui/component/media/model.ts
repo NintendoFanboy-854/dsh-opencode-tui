@@ -1,6 +1,7 @@
 import { mediaHashFromUri, type LocationRef, type PromptAttachment, type SessionMessageInfo } from "@opencode/client"
 import path from "node:path"
 import { deduplicateVisibleImages } from "../../prompt/attachment"
+import { isDshLocalUrl, isLocalFilesystemPath } from "../../util/media"
 import { toolDisplayContent } from "../../util/tool-display"
 
 export type MediaItem = Readonly<{
@@ -8,7 +9,7 @@ export type MediaItem = Readonly<{
   id: string
   kind: "image" | "video" | "other"
   mime: string
-  /** A `data:` URI, a `media:<hash>` ref, or a `file://` URL of a file on the server's machine. */
+  /** A `data:` URI, `media:<hash>` ref, `http://dsh.local/...`, or `file://` / local path. */
   uri: string
   name?: string
   /** An absolute path on this terminal's machine, such as a composer draft's file. Preferred when it exists. */
@@ -31,7 +32,6 @@ export const MEDIA_EXTENSIONS: Record<string, string> = {
 }
 
 const PLAYABLE = Object.values(MEDIA_EXTENSIONS).filter((mime) => mime.startsWith("video/"))
-// The extensions of PLAYABLE, as diff previews and prompt attachment labels also match them.
 const PLAYABLE_EXTENSION = /\.(?:mp4|mov|m4v)/i
 
 export function mediaMime(name: string, flavor = path): string | undefined {
@@ -63,12 +63,17 @@ export type MentionedFiles = Readonly<{
   exists: (file: string, location: LocationRef) => boolean
 }>
 
-/**
- * Every image and video in a session, in transcript order: user attachments, tool file content, the images of
- * finished image generation notices, and, given `mentioned`, the existing videos a finished reply's text names.
- * `location` is the session's, for files on the server. On a remote server, a generated image saved outside it, as in
- * the server's temporary directory by default, is out of this terminal's reach and left out.
- */
+function isCollectibleToolMediaUri(uri: string, localServer: boolean): boolean {
+  const trimmed = uri.trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith("data:")) return !trimmed.endsWith(",")
+  if (mediaHashFromUri(trimmed)) return true
+  if (isDshLocalUrl(trimmed)) return true
+  if (/^file:/i.test(trimmed)) return true
+  if (localServer && isLocalFilesystemPath(trimmed)) return true
+  return false
+}
+
 export function collectSessionMedia(
   messages: readonly SessionMessageInfo[],
   location?: LocationRef,
@@ -76,7 +81,6 @@ export function collectSessionMedia(
   localServer = true,
 ): MediaItem[] {
   return messages.flatMap((message): MediaItem[] => {
-    // Opted-in reads leave stored files as `media:` refs, a PromptAttachment variant the generated type omits.
     if (message.type === "user") {
       const files: readonly PromptAttachment[] = message.files ?? []
       return deduplicateVisibleImages(files).flatMap((file) =>
@@ -91,11 +95,9 @@ export function collectSessionMedia(
     }
     if (message.type === "assistant") {
       const texts = message.content.filter((part) => part.type === "text")
-      // A file the reply names again keeps its first tile.
       const named = new Set<string>()
       return message.content.flatMap((part): MediaItem[] => {
         if (part.type === "text") {
-          // Text is read once the reply is finished, not while it streams.
           if (!location || !mentioned || message.time.completed === undefined) return []
           return mentionedVideos(part.text, location.directory, mentioned.home).flatMap((video, index): MediaItem[] => {
             if (named.has(video.file)) return []
@@ -108,9 +110,7 @@ export function collectSessionMedia(
         }
         if (part.type !== "tool") return []
         return toolDisplayContent(part.state).flatMap((content, index) =>
-          // An emptied `data:` URI is a payload the store dropped while the transcript hid tool files.
-          content.type === "file" &&
-          ((content.uri.startsWith("data:") && !content.uri.endsWith(",")) || mediaHashFromUri(content.uri))
+          content.type === "file" && isCollectibleToolMediaUri(content.uri, localServer)
             ? item(`${message.id}:tool:${part.id}:${index}`, content.mime, content.uri, content.name ?? undefined)
             : [],
         )
@@ -119,7 +119,6 @@ export function collectSessionMedia(
     if (message.type !== "synthetic") return []
     const metadata = message.metadata
     if (metadata?.source !== "experimental_image_generate" || metadata.state !== "completed") return []
-    // The metadata's path lacks the extension; the notice names the saved file, a POSIX or Windows server path.
     const file = /Saved image: (.+) \([^()\r\n]+\)\./.exec(message.text)?.[1]
     if (!file || !/^(?:\/|[a-z]:[\\/])/i.test(file)) return []
     if (!localServer && (!location || locationPath(file, location.directory) === undefined)) return []
@@ -136,22 +135,13 @@ export function collectSessionMedia(
   })
 }
 
-// A span in backticks, quotes, or a link target may hold spaces; a link's label is skipped. A quote inside a word, as
-// in "it's", opens no span. Groups 1-3 are quoted spans, 4 and 5 link targets.
 const SPAN =
   /`([^`\n]+)`|(?<![\p{L}\p{N}_])"([^"\n]+)"(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])'([^'\n]+)'(?![\p{L}\p{N}_])|\[[^[\]\n]*\]\((?:<([^<>\n]+)>|([^()\n]*(?:\([^()\n]*\)[^()\n]*)*))\)/u
-// A word ends at whitespace or a delimiter, and parens wrap it unless they pair inside it, as in demo(1).mp4.
 const WORD = /\(?((?:[^\s`"'()[\]<>]|\([^\s`"'()[\]<>]*\))+)\)?/gu
-// No repeat runs past a delimiter it needs, so matching takes linear time. Group 6 is a word.
 const MENTION = new RegExp(`${SPAN.source}|${WORD.source}`, "gu")
 
-/**
- * The playable videos `text` names, deduplicated with the first mention first, as server paths in the path flavor of
- * `directory`: absolute paths, `file://` URLs, `~/` paths given `home`, and paths relative to `directory`.
- */
 export function mentionedVideos(text: string, directory: string, home?: string) {
   const flavor = pathFlavor(directory)
-  // Most replies name no video, and only the lines that do are tokenized.
   const files = text
     .split("\n")
     .filter((line) => PLAYABLE_EXTENSION.test(line))
@@ -160,19 +150,16 @@ export function mentionedVideos(text: string, directory: string, home?: string) 
       const file = mentionPath(mention, flavor, home)
       return file ? [flavor.resolve(directory, file)] : []
     })
-  // A UNC path, as in a session under `\\wsl.localhost`, has no file URL this terminal reads.
   return [...new Set(files)].flatMap((file) => {
     const mime = mediaMime(file, flavor)
     return mime && PLAYABLE.includes(mime) && !file.startsWith("\\\\") ? [{ file, mime }] : []
   })
 }
 
-/** The path module for a server's paths, which follow its own OS, judged from one of its absolute paths. */
 export function pathFlavor(directory: string) {
   return /^(?:[a-z]:[\\/]|\\\\)/i.test(directory) ? path.win32 : path.posix
 }
 
-/** The `/`-separated path of a server file inside `directory`. On a POSIX server, a backslash is part of a name. */
 export function locationPath(file: string, directory: string) {
   const flavor = pathFlavor(directory)
   const relative = flavor.relative(directory, file)
@@ -181,12 +168,8 @@ export function locationPath(file: string, directory: string) {
   return relative.replaceAll(flavor.sep, "/")
 }
 
-// The paths a line's link targets, words and spans may be. A span with spaces may also hold several, as in `ffmpeg -i
-// in.mov out.mp4`, so its words count too, and only as words: nothing in a span is decoded or read as a link.
 function mentions(line: string) {
   return [...line.matchAll(MENTION)].flatMap((match) => {
-    // A link target is one URL: a title may follow it, and a path in it may be %-escaped. A file: URL is decoded once
-    // it is parsed, and a URL of another scheme names no server file whether decoded or not.
     const target = (match[4] ?? match[5]?.replace(/\s"[^"\n]*"$/, ""))?.trim()
     if (target !== undefined) return [/^file:/i.test(target) ? target : (decode(target) ?? target)]
     const span = (match[1] ?? match[2] ?? match[3] ?? match[6]).trim()
@@ -195,11 +178,8 @@ function mentions(line: string) {
   })
 }
 
-// A word ends before a sentence's punctuation, may be wrapped in `*` emphasis, and names the value of a `key=value`
-// flag such as `--output=out.mp4`. A lone `*` stays, so a glob is still one.
 function word(text: string) {
   const bare = text.replace(/(?<![.,;:!?。、，．；：！？…])[.,;:!?。、，．；：！？…]+$/u, "")
-  // Emphasis may open or close on another word. Closing `*`s go; opening ones too, unless a glob's `*/` or `*.` follows.
   return bare
     .replace(/(?<!\*)\*+$/, "")
     .replace(/^\*+(?=[^*/.\\])/, "")
@@ -207,12 +187,9 @@ function word(text: string) {
 }
 
 function mentionPath(mention: string, flavor: typeof path.posix, home?: string) {
-  // A glob, or a URL's query, names no one file.
   const file = /[*?]/.test(mention) ? undefined : /^file:/i.test(mention) ? fileURLPath(mention) : mention
-  // A UNC path or a protocol-relative URL names another host, which a check would contact.
   if (!file || /^[\\/]{2}/.test(file)) return undefined
   if (/^[a-z]:[\\/]/i.test(file)) return flavor === path.win32 ? file : undefined
-  // Other schemes, such as http:, data:, and media:, name no server file.
   if (/^[a-z][a-z\d+.-]*:/i.test(file)) return undefined
   if (/^~[\\/]/.test(file)) return home && flavor.join(home, file.slice(2))
   return file
@@ -220,12 +197,10 @@ function mentionPath(mention: string, flavor: typeof path.posix, home?: string) 
 
 function fileURLPath(mention: string) {
   const url = URL.parse(mention)
-  // A fragment, as in `README.md#.mp4`, is not part of the file's name.
   if (url?.protocol !== "file:" || url.hash || url.host) return undefined
   return decode(url.pathname)?.replace(/^\/(?=[a-z]:\/)/i, "")
 }
 
-// A malformed escape makes decodeURIComponent throw.
 function decode(text: string) {
   try {
     return decodeURIComponent(text)
@@ -234,17 +209,12 @@ function decode(text: string) {
   }
 }
 
-// The `file://` URL of a POSIX or Windows server path. On a POSIX server, a backslash is part of a name.
 function fileURL(file: string) {
   const url = new URL("file:///")
   url.pathname = file.replaceAll("%", "%25").replaceAll("\\", pathFlavor(file) === path.win32 ? "/" : "%5C")
   return url.href
 }
 
-/**
- * The viewer's items: each file once, at its first appearance, as when a reply names the video the user attached.
- * `index` is where `item`'s file sits, or the last item without one.
- */
 export function viewerMedia(items: readonly MediaItem[], item?: MediaItem) {
   const seen = new Map<string, number>()
   const unique = items.filter((entry) => {
@@ -256,20 +226,12 @@ export function viewerMedia(items: readonly MediaItem[], item?: MediaItem) {
   return { items: unique, index: item ? (seen.get(mediaSource(item)) ?? 0) : unique.length - 1 }
 }
 
-const KIND_NAMES = { image: "Image", video: "Video", other: "File" }
+const KIND_NAMES = { image: "图片", video: "视频", other: "文件" }
 
-/**
- * The name to show for `item`: its file name without the path a pasted file carries as its name, or its kind. A
- * backslash separates names only in a Windows path; elsewhere it is part of one.
- */
 export function mediaName(item: Pick<MediaItem, "name" | "kind">) {
   return (item.name && pathFlavor(item.name).basename(item.name)) || KIND_NAMES[item.kind]
 }
 
-/**
- * The file `item` shows: its path on this machine, or a `file:` URL's path on the session's server, in that server's
- * flavor: a Windows server's drive or UNC path keeps its backslashes and host.
- */
 export function mediaPath(item: Pick<MediaItem, "path" | "uri" | "source">) {
   if (item.path) return item.path
   const url = URL.parse(/^file:/i.test(item.uri) ? item.uri : (item.source ?? ""))
@@ -280,13 +242,10 @@ export function mediaPath(item: Pick<MediaItem, "path" | "uri" | "source">) {
   return pathname
 }
 
-/** `mediaPath` spelled one way for every spelling of the file: a Windows drive whatever its letter's case. */
 export function mediaFileKey(item: Pick<MediaItem, "path" | "uri" | "source">) {
   return mediaPath(item)?.replace(/^[a-z]:/, (drive) => drive.toUpperCase())
 }
 
-// A file: URL, or the source a copy was read from, names a path on the session's server whatever Location or encoding it
-// came with; other URIs, such as media: refs and data: URIs, name their content.
 function mediaSource(item: MediaItem) {
   return mediaFileKey({ uri: item.uri, source: item.source }) ?? item.uri
 }

@@ -166,6 +166,13 @@ const VALID_1X1_PNG_BYTES = new Uint8Array(
   ),
 )
 
+const VALID_1X1_PNG_BYTES_ALT = new Uint8Array(
+  Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC',
+    'base64',
+  ),
+)
+
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 4_000): Promise<void> {
@@ -229,7 +236,7 @@ function TestTuiEnvironment(props: ParentProps<{ rootDir?: string }>) {
           worktree: REPO_ROOT,
         }}
       >
-        <TuiAppProvider value={{ name: 'dsh', version: '0.8.0', channel: 'stable' }}>
+        <TuiAppProvider value={{ name: 'dsh', version: '0.9.0', channel: 'stable' }}>
           <TuiTerminalEnvironmentProvider value={{ platform: 'linux' }}>
             <TuiStartupProvider value={{ skipInitialLoading: false }}>
               <ClipboardProvider value={{ read: async () => undefined, write: async () => {} }}>
@@ -567,7 +574,7 @@ function createFullAdapterHarness(opts: FullHarnessOptions = {}) {
       items: [
         {
           id: 'img-office-sheet',
-          title: 'Sheet "Summary" A1:C5',
+          title: '工作表 "Summary" A1:C5',
           mediaType: 'image/png',
           pngBytes: VALID_1X1_PNG_BYTES,
           width: 1200,
@@ -575,9 +582,9 @@ function createFullAdapterHarness(opts: FullHarnessOptions = {}) {
         },
         {
           id: 'img-office-slide',
-          title: 'Slide 1',
+          title: '幻灯片 1',
           mediaType: 'image/png',
-          pngBytes: VALID_1X1_PNG_BYTES,
+          pngBytes: VALID_1X1_PNG_BYTES_ALT,
           width: 1920,
           height: 1080,
         },
@@ -1057,7 +1064,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       })
       await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('0.8.0') && f.includes('Build') && f.includes('DeepSeek Reasoner'),
+        (f) => f.includes('0.9.0') && f.includes('构建') && f.includes('DeepSeek Reasoner'),
         12_000,
       )
     }, 20_000)
@@ -1082,47 +1089,47 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
         await sleep(25)
         await testSetup.renderOnce()
       }
-      if (testSetup.captureCharFrame().includes('Shell')) {
+      if (!testSetup.captureCharFrame().includes('DeepSeek Reasoner')) {
         testSetup.mockInput.pressEscape()
-        await waitForRenderedFrame(testSetup, (f) => !f.includes('Shell'))
+        await waitForRenderedFrame(testSetup, (f) => f.includes('DeepSeek Reasoner'))
       }
     }
 
-    it('1.01 renders compact 4-column go glyph on <Home /> when terminal width < 22', async () => {
+    it('1.01 renders compact DeepSeek glyph on <Home /> when terminal width < 22', async () => {
       testSetup.resize(20, 28)
       const frame = await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('█▀▀█') && f.includes('▀▀▀▀') && !f.includes('█▀▀▄'),
+        (f) => f.includes('█▀▀▄ ▄▀▀▀') && f.includes('▀▀▀') && !f.includes('█▀▀▄ █▀▀▀'),
       )
-      expect(frame).toContain('█▀▀█')
-      expect(frame).toContain('█  █')
-      expect(frame).not.toContain('█▀▀▄')
+      expect(frame).toContain('█▀▀▄ ▄▀▀▀')
+      expect(frame).toContain('█  █ ▀▀▀█')
+      expect(frame).not.toContain('█▀▀▄ █▀▀▀')
     })
 
-    it('1.02 renders stacked two-tier wordmark on <Home /> when 22 <= width < 44', async () => {
+    it('1.02 renders stacked two-tier DeepSeek wordmark on <Home /> when 22 <= width < 44', async () => {
       testSetup.resize(36, 32)
       const frame = await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('█▀▀█ █▀▀█ █▀▀█ █▀▀▄') && f.includes('█▀▀▀ █▀▀█ █▀▀█ █▀▀█'),
+        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('▄▀▀▀ █▀▀▀ █▀▀▀ █ ▄▀'),
       )
       const lines = frame.split('\n')
-      const leftRow = lines.findIndex((l) => l.includes('█▀▀█ █▀▀█ █▀▀█ █▀▀▄'))
-      const rightRow = lines.findIndex((l) => l.includes('█▀▀▀ █▀▀█ █▀▀█ █▀▀█'))
+      const leftRow = lines.findIndex((l) => l.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄'))
+      const rightRow = lines.findIndex((l) => l.includes('▄▀▀▀ █▀▀▀ █▀▀▀ █ ▄▀'))
       expect(leftRow).toBeGreaterThanOrEqual(0)
       expect(rightRow).toBeGreaterThan(leftRow)
     })
 
-    it('1.03 renders full side-by-side wordmark and version footer on <Home /> when width >= 80', async () => {
+    it('1.03 renders full side-by-side DeepSeek wordmark and version footer on <Home /> when width >= 80', async () => {
       testSetup.resize(100, 30)
       const frame = await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('█▀▀█ █▀▀█ █▀▀█ █▀▀▄') && f.includes('0.8.0'),
+        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('0.9.0'),
       )
       const sameLine = frame
         .split('\n')
-        .some((line) => line.includes('█▀▀█ █▀▀█ █▀▀█ █▀▀▄') && line.includes('█▀▀▀ █▀▀█ █▀▀█ █▀▀█'))
+        .some((line) => line.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && line.includes('▄▀▀▀ █▀▀▀ █▀▀▀ █ ▄▀'))
       expect(sameLine).toBe(true)
-      expect(frame).toContain('0.8.0')
+      expect(frame).toContain('0.9.0')
     })
 
     it('1.04 renders <Home /> Prompt placeholder and swaps to Shell mode on leading ! prefix', async () => {
@@ -1130,38 +1137,43 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       const initialFrame = await waitForRenderedFrame(
         testSetup,
         (f) =>
-          f.includes('commands')
-          && (f.includes('Ask anything')
-            || f.includes('Fix a TODO')
-            || f.includes('What is the tech stack')
-            || f.includes('Fix broken tests')),
+          f.includes('命令面板')
+          && f.includes('输入问题，@ 引用文件/图片，/ 调用命令'),
       )
-      expect(initialFrame).not.toContain('Shell')
+      expect(initialFrame).not.toContain('输入终端命令')
+      expect(initialFrame).toContain('DeepSeek Reasoner')
 
       await testSetup.mockInput.typeText('!')
-      const shellFrame = await waitForRenderedFrame(testSetup, (f) => f.includes('Shell'))
-      expect(shellFrame).toContain('Shell')
+      const shellFrame = await waitForRenderedFrame(
+        testSetup,
+        (f) => f.includes('输入终端命令') && !f.includes('DeepSeek Reasoner'),
+      )
+      expect(shellFrame).toContain('输入终端命令')
+      expect(shellFrame).toContain('终端')
 
       testSetup.mockInput.pressBackspace()
-      const restoredFrame = await waitForRenderedFrame(testSetup, (f) => !f.includes('Shell'))
-      expect(restoredFrame).not.toContain('Shell')
+      const restoredFrame = await waitForRenderedFrame(
+        testSetup,
+        (f) => f.includes('DeepSeek Reasoner') && !f.includes('输入终端命令'),
+      )
+      expect(restoredFrame).not.toContain('输入终端命令')
     })
 
     it('1.05 cycles primary agent mode (Build -> Plan -> presets -> Build) on Shift+Tab', async () => {
       await resetHomeComposer()
-      await waitForRenderedFrame(testSetup, (f) => f.includes('Build') && f.includes('DeepSeek Reasoner'))
+      await waitForRenderedFrame(testSetup, (f) => f.includes('构建') && f.includes('DeepSeek Reasoner'))
 
       testSetup.mockInput.pressKey('TAB', { shift: true })
-      const planFrame = await waitForRenderedFrame(testSetup, (f) => f.includes('Plan'))
-      expect(planFrame).toContain('Plan')
+      const planFrame = await waitForRenderedFrame(testSetup, (f) => f.includes('规划'))
+      expect(planFrame).toContain('规划')
 
-      // Cycle across remaining non-subagent presets ('default', 'architect', 'reviewer') back to 'Build'
+      // Cycle across remaining non-subagent presets ('default', 'architect', 'reviewer') back to 'Build' ('构建')
       for (let step = 0; step < 4; step++) {
         testSetup.mockInput.pressKey('TAB', { shift: true })
         await sleep(25)
       }
-      const buildFrame = await waitForRenderedFrame(testSetup, (f) => f.includes('Build'))
-      expect(buildFrame).toContain('Build')
+      const buildFrame = await waitForRenderedFrame(testSetup, (f) => f.includes('构建'))
+      expect(buildFrame).toContain('构建')
     })
 
     it('1.06 cycles model reasoning effort variant on Ctrl+T', async () => {
@@ -1201,20 +1213,26 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
 
       // Type an unsent shell draft, press Up to recall normal history entry, then Down to restore shell draft
       await testSetup.mockInput.typeText('!echo draft_cmd')
-      await waitForRenderedFrame(testSetup, (f) => f.includes('Shell'))
+      await waitForRenderedFrame(
+        testSetup,
+        (f) => f.includes('echo draft_cmd') && !f.includes('DeepSeek Reasoner'),
+      )
 
       testSetup.mockInput.pressKey('HOME')
       testSetup.mockInput.pressArrow('up')
       await waitUntil(() => testSetup.renderer.currentFocusedEditor?.plainText === 'first recalled history entry')
       expect(testSetup.renderer.currentFocusedEditor?.plainText).toBe('first recalled history entry')
-      await waitForRenderedFrame(testSetup, (f) => !f.includes('Shell'))
+      await waitForRenderedFrame(testSetup, (f) => f.includes('DeepSeek Reasoner'))
 
       testSetup.mockInput.pressKey('END')
       testSetup.mockInput.pressArrow('down')
       await waitUntil(() => testSetup.renderer.currentFocusedEditor?.plainText === 'echo draft_cmd')
       expect(testSetup.renderer.currentFocusedEditor?.plainText).toBe('echo draft_cmd')
-      const restoredShell = await waitForRenderedFrame(testSetup, (f) => f.includes('Shell'))
-      expect(restoredShell).toContain('Shell')
+      const restoredShell = await waitForRenderedFrame(
+        testSetup,
+        (f) => f.includes('echo draft_cmd') && !f.includes('DeepSeek Reasoner'),
+      )
+      expect(restoredShell).toContain('终端')
 
       await resetHomeComposer()
     })
@@ -1242,15 +1260,15 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
 
     it('1.09 mounts zero option rows when Autocomplete popup is hidden and unmounts on Escape', async () => {
       await resetHomeComposer()
-      expect(countMountedTextBuffers(testSetup.renderer.root, 'Switch theme')).toBe(0)
+      expect(countMountedTextBuffers(testSetup.renderer.root, '切换主题配色')).toBe(0)
 
       await testSetup.mockInput.typeText('/theme')
-      await waitForRenderedFrame(testSetup, (f) => f.includes('Switch theme'))
-      expect(countMountedTextBuffers(testSetup.renderer.root, 'Switch theme')).toBe(1)
+      await waitForRenderedFrame(testSetup, (f) => f.includes('切换主题配色'))
+      expect(countMountedTextBuffers(testSetup.renderer.root, '切换主题配色')).toBe(1)
 
       testSetup.mockInput.pressEscape()
-      await waitForRenderedFrame(testSetup, (f) => !f.includes('Switch theme'))
-      expect(countMountedTextBuffers(testSetup.renderer.root, 'Switch theme')).toBe(0)
+      await waitForRenderedFrame(testSetup, (f) => !f.includes('切换主题配色'))
+      expect(countMountedTextBuffers(testSetup.renderer.root, '切换主题配色')).toBe(0)
       await resetHomeComposer()
     })
 
@@ -1259,9 +1277,9 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       await testSetup.mockInput.typeText('/resu')
       const popupFrame = await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('/resume') && f.includes('Switch session'),
+        (f) => f.includes('/resume') && f.includes('历史会话列表'),
       )
-      expect(popupFrame).not.toContain('Switch theme')
+      expect(popupFrame).not.toContain('切换主题配色')
 
       testSetup.mockInput.pressEnter()
       const sessionsFrame = await waitForRenderedFrame(
@@ -1270,7 +1288,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       )
       expect(sessionsFrame).toContain('Root engineering session')
       testSetup.mockInput.pressEscape()
-      await waitForRenderedFrame(testSetup, (f) => f.includes('0.8.0'))
+      await waitForRenderedFrame(testSetup, (f) => f.includes('0.9.0'))
     })
 
     it('1.11 opens @file mention Autocomplete popup from live filesystem catalog and inserts mention on Enter', async () => {
@@ -1513,14 +1531,28 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       extra: () => <PaletteCommandsFixture />,
     })
     try {
-      const initialFrame = await waitForRenderedFrame(host.setup, (f) => f.includes('New session'))
-      expect(initialFrame).not.toContain('Image previews')
+      const initialFrame = await waitForRenderedFrame(
+        host.setup,
+        (f) => f.includes('New session'),
+      )
+      expect(initialFrame).not.toContain('输入框图片预览')
       await waitUntil(() => host.setup.renderer.currentFocusedEditor instanceof InputRenderable)
 
       for (const ch of 'image preview') host.setup.mockInput.pressKey(ch)
-      await waitForRenderedFrame(host.setup, (f) => f.includes('Image previews'))
+      await waitForRenderedFrame(
+        host.setup,
+        (f) => f.includes('命令面板') && f.includes('输入框图片预览') && f.includes('设置 · 输入与交互'),
+      )
       host.setup.mockInput.pressEnter()
-      await waitForRenderedFrame(host.setup, (f) => f.includes('Settings') && f.includes('Image previews'))
+      await waitForRenderedFrame(
+        host.setup,
+        (f) => f.includes('界面与运行设置') && f.includes('输入框图片预览'),
+      )
+      // richMediaDefault starts at true ("开启"), so 1st Enter toggles to false and 2nd Enter toggles back to true
+      host.setup.mockInput.pressEnter()
+      await waitUntil(() => host.getConfig().prompt?.image_preview === false)
+      expect(host.getConfig().prompt?.image_preview).toBe(false)
+
       host.setup.mockInput.pressEnter()
       await waitUntil(() => host.getConfig().prompt?.image_preview === true)
       expect(host.getConfig().prompt?.image_preview).toBe(true)
@@ -1864,7 +1896,7 @@ describe('2. In-Process src/dsh-adapter/* v2 Wire & Schema Fidelity', () => {
     }
   })
 
-  it('2.08 validates Agent.Info, Skill.Info, Command.Info (including Chinese aliases), and Vcs.Info against Effect Schemas', async () => {
+  it('2.08 validates Agent.Info, Skill.Info, deduplicated template Command.Info, and Vcs.Info against Effect Schemas', async () => {
     const h = createFullAdapterHarness()
     const adapter = createDshOpenCodeAdapter({ bridge: h.bridge, ctx: h.ctx })
     const client = OpenCode.make({ baseUrl: 'http://dsh.local', fetch: adapter.fetch })
@@ -1879,7 +1911,11 @@ describe('2. In-Process src/dsh-adapter/* v2 Wire & Schema Fidelity', () => {
 
       const commands = await client.command.list()
       for (const c of commands.data) Schema.decodeUnknownSync(CommandSchema.Info)(c)
-      expect(commands.data.map((c) => c.name)).toEqual(expect.arrayContaining(['compact', 'plan', '权限', '压缩']))
+      const commandNames = commands.data.map((c) => c.name)
+      expect(new Set(commandNames).size).toBe(commandNames.length)
+      expect(commandNames).toEqual(['goal', 'office', 'pdf'])
+      expect(commandNames).not.toContain('compact')
+      expect(commandNames).not.toContain('permission')
 
       const vcs = await client.vcs.get()
       Schema.decodeUnknownSync(VcsSchema.Info)(vcs.data)
@@ -2831,7 +2867,7 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
         { width: 140, height: 40, kittyKeyboard: true },
       )
       setup.renderer.start()
-      await waitForRenderedFrame(setup, (f) => Boolean(mounted) && f.includes('ctrl+p commands'), 12_000)
+      await waitForRenderedFrame(setup, (f) => Boolean(mounted) && f.includes('ctrl+p 命令面板'), 12_000)
     }, 20_000)
 
     beforeEach(async () => {
@@ -2839,6 +2875,12 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
       setup.mockInput.pressEscape()
       await sleep(25)
       await setup.renderOnce()
+      if ((setup.renderer.currentFocusedEditor?.plainText ?? '').length > 0) {
+        setup.mockInput.pressKey('a', { ctrl: true })
+        setup.mockInput.pressKey('k', { ctrl: true })
+        await sleep(25)
+        await setup.renderOnce()
+      }
     })
 
     afterAll(async () => {
@@ -2852,21 +2894,30 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
       expect(DshFeaturesPlugin.id).toBe(DSH_PLUGIN_ID)
 
       setup.mockInput.pressKey('p', { ctrl: true })
+      await waitForRenderedFrame(
+        setup,
+        (f) => f.includes('输入命令或功能名称搜索') && f.includes('扩展与协作'),
+      )
+      await waitUntil(() => setup.renderer.currentFocusedEditor instanceof InputRenderable)
+      await setup.mockInput.typeText('dsh.')
       const paletteFrame = await waitForRenderedFrame(
         setup,
-        (f) => f.includes('Search commands') && f.includes('DeepSeek Harness'),
+        (f) => f.includes('权限审批模式') && f.includes('图片与文档画廊'),
       )
-      expect(paletteFrame).toContain('Permission mode')
-      expect(paletteFrame).toContain('Agent presets')
-      expect(paletteFrame).toContain('Multi-agent team board')
-      expect(paletteFrame).toContain('Schedules & timers')
-      expect(paletteFrame).toContain('Plugin market')
-      expect(paletteFrame).toContain('Import DeepSeek chat archive')
-      expect(paletteFrame).toContain('Rate latest response')
-      expect(paletteFrame).toContain('Office & rendered images')
+      expect(paletteFrame).toContain('权限审批模式')
+      expect(paletteFrame).toContain('切换代理角色预设')
+      expect(paletteFrame).toContain('多代理协作看板')
+      expect(paletteFrame).toContain('定时与延时任务')
+      expect(paletteFrame).toContain('插件与扩展市场')
+      expect(paletteFrame).toContain('导入 DeepSeek 对话归档')
+      expect(paletteFrame).toContain('评价最近回复')
+      expect(paletteFrame).toContain('图片与文档画廊')
 
       setup.mockInput.pressEscape()
-      await waitForRenderedFrame(setup, (f) => !f.includes('Search commands'))
+      await waitForRenderedFrame(
+        setup,
+        (f) => !f.includes('输入命令或功能名称搜索') && !f.includes('权限审批模式'),
+      )
 
       // Also mount DshSidebarSection against live adapter fetch and verify Goal, Subagents, Team, Schedules
       const sideHost = await mountDialogHost(undefined, {
@@ -2876,12 +2927,12 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
       try {
         const sideFrame = await waitForRenderedFrame(
           sideHost.setup,
-          (f) => f.includes('DSH') && f.includes('Goal: Maintain green test suite'),
+          (f) => f.includes('协作与任务') && f.includes('目标: Maintain green test suite'),
         )
-        expect(sideFrame).toContain('DSH')
-        expect(sideFrame).toContain('Goal: Maintain green test suite')
+        expect(sideFrame).toContain('协作与任务')
+        expect(sideFrame).toContain('目标: Maintain green test suite')
         expect(sideFrame).toContain('#101 Implement core routes')
-        expect(sideFrame).toContain('Overlap')
+        expect(sideFrame).toContain('范围冲突')
         expect(sideFrame).toContain('0 2 * * * Run lint check')
         expect(sideFrame).toContain('Audit adapter routes (explore)')
       } finally {
@@ -2897,12 +2948,12 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
 
       const dlgFrame = await waitForRenderedFrame(
         setup,
-        (f) => f.includes('Permission Mode (5 active tools)') && f.includes('Default'),
+        (f) => f.includes('权限审批模式（已加载 5 个工具）') && f.includes('默认模式'),
       )
-      expect(dlgFrame).toContain('5 active tools')
+      expect(dlgFrame).toContain('已加载 5 个工具')
 
-      await setup.mockInput.typeText('Default')
-      await waitForRenderedFrame(setup, (f) => f.includes('Default (Ask on write & shell)'))
+      await setup.mockInput.typeText('default')
+      await waitForRenderedFrame(setup, (f) => f.includes('默认模式') && !f.includes('仅规划只读模式'))
       setup.mockInput.pressEnter()
 
       await waitUntil(() => h.state.permissionPreset === 'workspace-write')
@@ -2914,7 +2965,7 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
       await waitForRenderedFrame(setup, (f) => f.includes('/preset'))
       setup.mockInput.pressEnter()
 
-      await waitForRenderedFrame(setup, (f) => f.includes('Agent Presets') && f.includes('architect'))
+      await waitForRenderedFrame(setup, (f) => f.includes('代理预设') && f.includes('architect'))
       await setup.mockInput.typeText('architect')
       await waitForRenderedFrame(setup, (f) => f.includes('architect') && !f.includes('reviewer'))
       setup.mockInput.pressEnter()
@@ -2928,18 +2979,23 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     const h = createFullAdapterHarness()
     const adapter = createDshOpenCodeAdapter({ bridge: h.bridge, ctx: h.ctx })
     try {
-      for (const [filterQuery, expectedCordisPreset] of [
-        ['Accept Edits', 'auto'],
-        ['Plan Only', 'read-only'],
-        ['Bypass', 'danger-full-access'],
+      for (const [filterQuery, expectedTitle, excludedTitle, expectedCordisPreset] of [
+        ['accept-edits', '自动批准文件编辑', '仅规划只读模式', 'auto'],
+        ['plan-only', '仅规划只读模式', '自动批准文件编辑', 'read-only'],
+        ['bypass', '完全放行模式', '仅规划只读模式', 'danger-full-access'],
       ] as const) {
         const host = await mountDialogHost(() => <DshPermissionDialog customFetch={adapter.fetch} />)
         try {
-          await waitForRenderedFrame(host.setup, (f) => f.includes('Permission Mode'))
+          await waitForRenderedFrame(
+            host.setup,
+            (f) => f.includes('权限审批模式') && f.includes(expectedTitle),
+          )
           await waitUntil(() => host.setup.renderer.currentFocusedEditor instanceof InputRenderable)
           await host.setup.mockInput.typeText(filterQuery)
-          await sleep(40)
-          await host.setup.renderOnce()
+          await waitForRenderedFrame(
+            host.setup,
+            (f) => f.includes(expectedTitle) && !f.includes(excludedTitle),
+          )
           host.setup.mockInput.pressEnter()
           await waitUntil(() => h.state.permissionPreset === expectedCordisPreset)
           expect(h.state.permissionPreset).toBe(expectedCordisPreset)
@@ -2960,9 +3016,9 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     try {
       const frame = await waitForRenderedFrame(
         host.setup,
-        (f) => f.includes('Agent Presets') && f.includes('No presets configured'),
+        (f) => f.includes('代理预设') && f.includes('暂无已配置的代理预设'),
       )
-      expect(frame).toContain('No presets configured')
+      expect(frame).toContain('暂无已配置的代理预设')
       host.setup.mockInput.pressEnter()
       expect(h.spies.setAgentPreset).not.toHaveBeenCalled()
     } finally {
@@ -2979,9 +3035,9 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     try {
       const frame = await waitForRenderedFrame(
         host.setup,
-        (f) => f.includes('Agent Presets') && f.includes('[Locked after Turn 1]'),
+        (f) => f.includes('代理预设') && f.includes('[首轮对话后已锁定]'),
       )
-      expect(frame).toContain('[Locked after Turn 1]')
+      expect(frame).toContain('[首轮对话后已锁定]')
 
       await waitUntil(() => host.setup.renderer.currentFocusedEditor instanceof InputRenderable)
       await host.setup.mockInput.typeText('architect')
@@ -3004,12 +3060,17 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     try {
       const frame = await waitForRenderedFrame(
         host.setup,
-        (f) => f.includes('#101') && f.includes('Implement core routes') && f.includes('[ready]'),
+        (f) =>
+          f.includes('多代理协作看板')
+          && f.includes('#101')
+          && f.includes('Implement core routes')
+          && f.includes('[可就绪]'),
       )
       expect(frame).toContain('#101')
       expect(frame).toContain('#102')
-      expect(frame).toContain('in_progress [ready]')
-      expect(frame).toContain('owner: worker-')
+      expect(frame).toContain('进行中 [可就绪]')
+      expect(frame).toContain('负责人: worker-')
+      expect(frame).toContain('src/dsh-adapter/**')
     } finally {
       host.cleanup()
       await adapter.dispose()
@@ -3024,14 +3085,15 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     try {
       const frame = await waitForRenderedFrame(
         host.setup,
-        (f) => f.includes('Write-scope overlap') || f.includes('overlap'),
+        (f) => f.includes('多代理协作看板') && f.includes('写入范围冲突告警'),
       )
-      expect(frame.toLowerCase()).toContain('overlap')
+      expect(frame).toContain('写入范围冲突告警')
 
       const stateSnap = normalizeDshState(await (await adapter.fetch('http://dsh.local/api/dsh/state')).json())
       expect(stateSnap.writeScopeWarnings.length).toBeGreaterThan(0)
       expect(stateSnap.writeScopeWarnings.join(' ')).toContain('#101')
       expect(stateSnap.writeScopeWarnings.join(' ')).toContain('#102')
+      expect(stateSnap.writeScopeWarnings.join(' ')).toContain('冲突')
     } finally {
       host.cleanup()
       await adapter.dispose()
@@ -3046,11 +3108,11 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     try {
       await waitForRenderedFrame(
         host.setup,
-        (f) => f.includes('Schedules & Timers') && f.includes('0 2 * * * — Run lint check'),
+        (f) => f.includes('定时与延时任务') && f.includes('0 2 * * * — Run lint check'),
       )
       host.setup.mockInput.pressKey('a', { ctrl: true })
 
-      await waitForRenderedFrame(host.setup, (f) => f.includes('Create Schedule'))
+      await waitForRenderedFrame(host.setup, (f) => f.includes('新建定时任务'))
       await waitUntil(() => host.setup.renderer.currentFocusedEditor instanceof TextareaRenderable)
       await host.setup.mockInput.typeText('10m | Check deployment')
       host.setup.mockInput.pressEnter()
@@ -3075,7 +3137,10 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     const adapter = createDshOpenCodeAdapter({ bridge: h.bridge, ctx: h.ctx })
     const host = await mountDialogHost(() => <DshScheduleDialog customFetch={adapter.fetch} />)
     try {
-      await waitForRenderedFrame(host.setup, (f) => f.includes('0 2 * * * — Run lint check'))
+      await waitForRenderedFrame(
+        host.setup,
+        (f) => f.includes('定时与延时任务') && f.includes('0 2 * * * — Run lint check'),
+      )
 
       // Toggle existing schedule ('sched-seed-1') via Enter
       host.setup.mockInput.pressEnter()
@@ -3083,9 +3148,9 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
       expect(h.spies.manageScheduleTask).toHaveBeenLastCalledWith('pause', 'sched-seed-1')
 
       // Delete schedule via Ctrl+D -> DialogConfirm Enter
-      await waitForRenderedFrame(host.setup, (f) => f.includes('paused'))
+      await waitForRenderedFrame(host.setup, (f) => f.includes('已暂停'))
       host.setup.mockInput.pressKey('d', { ctrl: true })
-      await waitForRenderedFrame(host.setup, (f) => f.includes('Delete Schedule'))
+      await waitForRenderedFrame(host.setup, (f) => f.includes('删除定时任务'))
       host.setup.mockInput.pressEnter()
 
       await waitUntil(() =>
@@ -3125,20 +3190,36 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     try {
       await waitForRenderedFrame(
         host.setup,
-        (f) => f.includes('@deepseek-ai/plugin-alpha') && f.includes('@community/plugin-beta'),
+        (f) =>
+          f.includes('插件与扩展市场')
+          && f.includes('@deepseek-ai/plugin-alpha')
+          && f.includes('@community/plugin-beta'),
       )
+      await waitUntil(() => host.setup.renderer.currentFocusedEditor instanceof InputRenderable)
 
-      // Select first plugin (has registry)
+      // Filter and select first plugin (has registry)
+      await host.setup.mockInput.typeText('plugin-alpha')
+      await waitForRenderedFrame(
+        host.setup,
+        (f) => f.includes('@deepseek-ai/plugin-alpha') && !f.includes('@community/plugin-beta'),
+      )
       host.setup.mockInput.pressEnter()
       await waitUntil(() => h.spies.installMarketPlugin.mock.calls.length === 1)
       const firstTarget = h.spies.installMarketPlugin.mock.calls[0]?.[0] as PluginMarketRow
       expect(firstTarget.name).toBe('@deepseek-ai/plugin-alpha')
       expect(firstTarget.registry).toBe('https://registry.npmjs.org')
 
-      // Wait for first install completion, then arrow down to second plugin (no registry) and install
-      await waitForRenderedFrame(host.setup, (f) => f.includes('installed'))
-      host.setup.mockInput.pressArrow('down')
-      await sleep(30)
+      // Wait for first install completion, clear filter, then filter and install second plugin (no registry)
+      await waitForRenderedFrame(host.setup, (f) => f.includes('已安装'))
+      host.setup.mockInput.pressKey('c', { ctrl: true })
+      await waitUntil(() => host.setup.renderer.currentFocusedEditor?.plainText === '')
+      await host.setup.mockInput.typeText('plugin-beta')
+      await waitForRenderedFrame(
+        host.setup,
+        (f) =>
+          f.includes('@community/plugin-beta (0.4.1)')
+          && !f.includes('@deepseek-ai/plugin-alpha (1.2.0)'),
+      )
       host.setup.mockInput.pressEnter()
       await waitUntil(() => h.spies.installMarketPlugin.mock.calls.length === 2)
       const secondTarget = h.spies.installMarketPlugin.mock.calls[1]?.[0] as PluginMarketRow
@@ -3159,7 +3240,7 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
       await waitForRenderedFrame(host.setup, (f) => f.includes('@deepseek-ai/plugin-alpha'))
       host.setup.mockInput.pressKey('u', { ctrl: true })
 
-      await waitForRenderedFrame(host.setup, (f) => f.includes('Market Index') || f.includes('Index URL'))
+      await waitForRenderedFrame(host.setup, (f) => f.includes('配置插件市场索引地址'))
       await waitUntil(() => host.setup.renderer.currentFocusedEditor instanceof TextareaRenderable)
       const editor = host.setup.renderer.currentFocusedEditor as TextareaRenderable
       editor.clear()
@@ -3171,8 +3252,13 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
         'https://ok.local/index.json',
         'https://broken.local/index.json',
       ])
-      const errFrame = await waitForRenderedFrame(host.setup, (f) => f.includes('503 Bad Gateway'))
-      expect(errFrame).toContain('503 Bad Gateway')
+      const errFrame = await waitForRenderedFrame(
+        host.setup,
+        (f) => f.includes('https://broke') && f.includes('Bad Gateway'),
+      )
+      expect(errFrame).toContain('Bad Gateway')
+      const stateSnap = normalizeDshState(await (await adapter.fetch('http://dsh.local/api/dsh/state')).json())
+      expect(stateSnap.marketError).toContain('https://broken.local/index.json: HTTP 503 Bad Gateway')
     } finally {
       host.cleanup()
       await adapter.dispose()
@@ -3185,20 +3271,26 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     const adapter = createDshOpenCodeAdapter({ bridge: h.bridge, ctx: h.ctx })
     const host = await mountDialogHost(() => <DshImportDialog customFetch={adapter.fetch} />)
     try {
-      await waitForRenderedFrame(host.setup, (f) => f.includes('Import DeepSeek Chat Archive'))
+      await waitForRenderedFrame(host.setup, (f) => f.includes('导入 DeepSeek 历史对话归档'))
       await waitUntil(() => host.setup.renderer.currentFocusedEditor instanceof TextareaRenderable)
       const editor = host.setup.renderer.currentFocusedEditor as TextareaRenderable
 
       await host.setup.mockInput.typeText('/exports/conversations.json')
       host.setup.mockInput.pressEnter()
-      const jsonErrFrame = await waitForRenderedFrame(host.setup, (f) => f.includes('Invalid archive format'))
-      expect(jsonErrFrame).toContain('Import DeepSeek Chat Archive')
+      const jsonErrFrame = await waitForRenderedFrame(
+        host.setup,
+        (f) => f.includes('Invalid archive format') || f.includes('导入失败'),
+      )
+      expect(jsonErrFrame).toContain('导入 DeepSeek 历史对话归档')
       expect(host.getDialog().stack.length).toBe(1)
 
       editor.clear()
       await host.setup.mockInput.typeText('/exports/corrupt-archive.zip')
       host.setup.mockInput.pressEnter()
-      await waitForRenderedFrame(host.setup, (f) => f.includes('Invalid archive format'))
+      await waitForRenderedFrame(
+        host.setup,
+        (f) => f.includes('Invalid archive format') || f.includes('导入失败'),
+      )
       expect(host.getDialog().stack.length).toBe(1)
 
       editor.clear()
@@ -3218,12 +3310,15 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     const adapter = createDshOpenCodeAdapter({ bridge: h.bridge, ctx: h.ctx })
     const host = await mountDialogHost(() => <DshFeedbackDialog customFetch={adapter.fetch} />)
     try {
-      await waitForRenderedFrame(host.setup, (f) => f.includes('Rate Latest Response') && f.includes('Helpful'))
-      // Move down to 'Unhelpful' and select
+      await waitForRenderedFrame(
+        host.setup,
+        (f) => f.includes('评价最近一条回复') && f.includes('有帮助'),
+      )
+      // Move down to '需改进' and select
       host.setup.mockInput.pressArrow('down')
       host.setup.mockInput.pressEnter()
 
-      await waitForRenderedFrame(host.setup, (f) => f.includes('Rate Response: Unhelpful'))
+      await waitForRenderedFrame(host.setup, (f) => f.includes('评价最近回复：需改进'))
       await waitUntil(() => host.setup.renderer.currentFocusedEditor instanceof TextareaRenderable)
       await host.setup.mockInput.typeText('Missed null check in parser')
       host.setup.mockInput.pressEnter()
@@ -3253,7 +3348,7 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
       <DshFeedbackNotePrompt rating="helpful" customFetch={adapter.fetch} onBack={() => {}} />
     ))
     try {
-      await waitForRenderedFrame(host.setup, (f) => f.includes('Rate Response: Helpful'))
+      await waitForRenderedFrame(host.setup, (f) => f.includes('评价最近回复：有帮助'))
       await waitUntil(() => host.setup.renderer.currentFocusedEditor instanceof TextareaRenderable)
       const editor = host.setup.renderer.currentFocusedEditor as TextareaRenderable
 
@@ -3261,9 +3356,9 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
       host.setup.mockInput.pressEnter()
       const errFrame = await waitForRenderedFrame(
         host.setup,
-        (f) => f.includes('Feedback note exceeds 8192 bytes (8193 bytes).'),
+        (f) => f.includes('反馈备注超出 8192 字节上限') && f.includes('8193 字节'),
       )
-      expect(errFrame).toContain('8193 bytes')
+      expect(errFrame).toContain('8193 字节')
       expect(h.spies.submitMessageFeedback).not.toHaveBeenCalled()
       expect(host.getDialog().stack.length).toBe(1)
 
@@ -3279,12 +3374,12 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     }
   })
 
-  it('3.17 formats Office labels (Sheet "Summary" A1:C5, Slide 1, Page 2) and opens selected image in upstream MediaHost', async () => {
+  it('3.17 formats Office labels (工作表 "Summary" A1:C5, 幻灯片 1, 第 2 页) and opens selected image in upstream MediaHost', async () => {
     expect(formatRenderedImageLabel({ sheet: 'Summary', range: 'A1:C5' }, 0)).toBe(
-      'Sheet "Summary" A1:C5',
+      '工作表 "Summary" A1:C5',
     )
-    expect(formatRenderedImageLabel({ slide: 1 }, 1)).toBe('Slide 1')
-    expect(formatRenderedImageLabel({ page: 2, title: 'Q4 Report' }, 2)).toBe('Page 2 — Q4 Report')
+    expect(formatRenderedImageLabel({ slide: 1 }, 1)).toBe('幻灯片 1')
+    expect(formatRenderedImageLabel({ page: 2, title: 'Q4 Report' }, 2)).toBe('第 2 页 — Q4 Report')
 
     const h = createFullAdapterHarness()
     const adapter = createDshOpenCodeAdapter({ bridge: h.bridge, ctx: h.ctx })
@@ -3299,17 +3394,17 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
       const frame = await waitForRenderedFrame(
         host.setup,
         (f) =>
-          f.includes('Office & Rendered Images')
-          && f.includes('Sheet "Summary" A1:C5')
-          && f.includes('Slide 1'),
+          f.includes('图片与文档画廊')
+          && f.includes('工作表 "Summary" A1:C5')
+          && f.includes('幻灯片 1'),
       )
-      expect(frame).toContain('Sheet "Summary" A1:C5')
-      expect(frame).toContain('Slide 1')
+      expect(frame).toContain('工作表 "Summary" A1:C5')
+      expect(frame).toContain('幻灯片 1')
 
       host.setup.mockInput.pressEnter()
       await waitUntil(() => mediaApi?.viewer() !== undefined)
       expect(mediaApi?.viewer()?.items).toHaveLength(2)
-      expect(mediaApi?.viewer()?.items[0]?.name).toBe('Sheet "Summary" A1:C5')
+      expect(mediaApi?.viewer()?.items[0]?.name).toBe('工作表 "Summary" A1:C5')
       expect(mediaApi?.viewer()?.items[0]?.uri).toMatch(/^media:[0-9a-f]{64}$/u)
     } finally {
       host.cleanup()
@@ -3350,7 +3445,7 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     const unbind = bindLiveVolatileTuiSettings(h.ctx, volatileConfig, () => h.bridge)
 
     try {
-      await waitForRenderedFrame(testSetup, (f) => f.includes('commands'))
+      await waitForRenderedFrame(testSetup, (f) => f.includes('命令面板'))
 
       themeVal = 'tokyonight'
       modeVal = 'light'

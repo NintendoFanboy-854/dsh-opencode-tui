@@ -102,8 +102,8 @@ const IGNORED_FALLBACK_DIRS = new Set(['.git', 'node_modules'])
 const DELIVERABLE_IMAGE_RE = /\.(?:png|jpe?g|webp|gif)$/i
 
 const KNOWN_PROVIDER_LABELS: Readonly<Record<string, string>> = {
-  'deepseek-account': 'DeepSeek Account', 'deepseek-official': 'DeepSeek API', deepseek: 'DeepSeek',
-  openai: 'OpenAI', anthropic: 'Anthropic', gemini: 'Google Gemini', google: 'Google', openrouter: 'OpenRouter',
+  'deepseek-account': 'DeepSeek 官方账号', 'deepseek-official': 'DeepSeek 官方 API', deepseek: 'DeepSeek',
+  openai: 'OpenAI', anthropic: 'Anthropic', gemini: 'Google Gemini', google: 'Google Gemini', openrouter: 'OpenRouter',
   xai: 'xAI', groq: 'Groq', together: 'Together AI', fireworks: 'Fireworks AI', ollama: 'Ollama',
   bedrock: 'Amazon Bedrock', azure: 'Azure OpenAI', vertex: 'Google Vertex AI',
 }
@@ -126,7 +126,7 @@ const STANDARD_CREDENTIAL_REF_COMPLETIONS: ReadonlyArray<{ readonly ref: string;
 ]
 
 const THEME_COMPLETION_ITEMS: ReadonlyArray<{ readonly id: ThemeName; readonly zhDesc: string; readonly enDesc: string }> = [
-  { id: 'opencode', zhDesc: 'OpenCode 默认中性配色', enDesc: 'OpenCode default neutral palette' },
+  { id: 'opencode', zhDesc: 'DeepSeek 默认配色', enDesc: 'DeepSeek default palette' },
   { id: 'tokyonight', zhDesc: 'Tokyo Night 蓝紫夜景配色', enDesc: 'Tokyo Night indigo dark/light palette' },
   { id: 'catppuccin', zhDesc: 'Catppuccin 柔和暖调配色', enDesc: 'Catppuccin pastel dark/light palette' },
   { id: 'dracula', zhDesc: 'Dracula 高对比暗紫配色', enDesc: 'Dracula high-contrast purple palette' },
@@ -2160,6 +2160,76 @@ function collectTurnOutline(projections: Readonly<Record<string, unknown>>): Tur
     .map(it => ({ turn: it.turn as number, seq: it.seq as number, prompt: it.prompt as string, response: it.response as string }))
 }
 
+const FLEET_IO_CACHE_TTL_MS = 2_500
+
+interface TimedCacheEntry<T> {
+  expiresAt: number
+  value?: T
+  inFlight?: Promise<T>
+}
+
+const skillsCacheByCwd = new Map<string, TimedCacheEntry<SkillCatalogRow[]>>()
+const workspaceChangesCacheByKey = new Map<string, TimedCacheEntry<WorkspaceChangedFileRow[]>>()
+const deliverablesCacheByKey = new Map<string, TimedCacheEntry<PresentedDeliverableItem[]>>()
+const pluginBundlesCacheByLocale = new Map<string, TimedCacheEntry<PluginBundleRow[]>>()
+const marketStateCacheByLocale = new Map<string, TimedCacheEntry<CollectedMarketState>>()
+
+/**
+ * Invalidates cached workspace git changes, deliverables, skills, and plugin bundle snapshots.
+ * Invoked immediately upon file-mutating tool completion, workspace change events, or `turn/end`.
+ */
+export function invalidateFleetSnapshotCache(cwd?: string): void {
+  if (cwd && cwd.trim().length > 0) {
+    const clean = cwd.trim()
+    skillsCacheByCwd.delete(clean)
+    for (const key of [...workspaceChangesCacheByKey.keys()]) {
+      if (key.endsWith(`::${clean}`)) workspaceChangesCacheByKey.delete(key)
+    }
+    for (const key of [...deliverablesCacheByKey.keys()]) {
+      if (key.endsWith(`::${clean}`)) deliverablesCacheByKey.delete(key)
+    }
+    return
+  }
+  skillsCacheByCwd.clear()
+  workspaceChangesCacheByKey.clear()
+  deliverablesCacheByKey.clear()
+  pluginBundlesCacheByLocale.clear()
+  marketStateCacheByLocale.clear()
+}
+
+function readOrLoadCached<T>(
+  map: Map<string, TimedCacheEntry<T>>,
+  key: string,
+  ttlMs: number,
+  loader: () => Promise<T>,
+): Promise<T> {
+  const now = Date.now()
+  const hit = map.get(key)
+  if (hit !== undefined) {
+    if (hit.value !== undefined && now < hit.expiresAt) {
+      return Promise.resolve(hit.value)
+    }
+    if (hit.inFlight !== undefined) {
+      return hit.inFlight
+    }
+  }
+  const entry: TimedCacheEntry<T> = hit ?? { expiresAt: 0 }
+  const task = loader()
+    .then((val) => {
+      entry.value = val
+      entry.expiresAt = Date.now() + ttlMs
+      entry.inFlight = undefined
+      return val
+    })
+    .catch((err) => {
+      entry.inFlight = undefined
+      throw err
+    })
+  entry.inFlight = task
+  map.set(key, entry)
+  return task
+}
+
 /** Collect a complete `FleetSnapshot` from all mounted host services and session projections. */
 export async function collectFleetSnapshot(
   ctx: Context,
@@ -2176,14 +2246,23 @@ export async function collectFleetSnapshot(
     collectActionCards(ctx, agent, projections), collectSubagentCapacity(ctx, agent),
   ]
   const { teamEnabled, teamTasks } = collectTeamState(ctx, agent, projections)
+  const sessionKey = `${agent?.session?.id ?? 'none'}::${cwd}`
+  const hasRealSkillsSvc = safeCtxGet(ctx, 'skills') !== undefined
+  const hasRealSession = agent?.session !== undefined
   const [pluginBundles, skills, subagents, schedules, workspaceChanges, deliverables, marketState] = await Promise.all([
-    collectPluginBundles(ctx, locale),
-    collectSkills(ctx, cwd),
+    readOrLoadCached(pluginBundlesCacheByLocale, locale, FLEET_IO_CACHE_TTL_MS, () => collectPluginBundles(ctx, locale)),
+    hasRealSkillsSvc
+      ? readOrLoadCached(skillsCacheByCwd, cwd || 'default', FLEET_IO_CACHE_TTL_MS, () => collectSkills(ctx, cwd))
+      : collectSkills(ctx, cwd),
     collectSubagents(ctx, agent, projections, locale, subagentSettlements),
     collectSchedules(ctx),
-    collectWorkspaceChanges(ctx, agent?.session, cwd),
-    collectDeliverables(agent?.session, cwd),
-    collectMarketStateSafe(ctx, '', locale),
+    hasRealSession
+      ? readOrLoadCached(workspaceChangesCacheByKey, sessionKey, FLEET_IO_CACHE_TTL_MS, () => collectWorkspaceChanges(ctx, agent?.session, cwd))
+      : collectWorkspaceChanges(ctx, agent?.session, cwd),
+    hasRealSession
+      ? readOrLoadCached(deliverablesCacheByKey, sessionKey, FLEET_IO_CACHE_TTL_MS, () => collectDeliverables(agent?.session, cwd))
+      : collectDeliverables(agent?.session, cwd),
+    readOrLoadCached(marketStateCacheByLocale, locale, FLEET_IO_CACHE_TTL_MS * 2, () => collectMarketStateSafe(ctx, '', locale)),
   ])
   return {
     mcpServers, pluginBundles, skills, activeGoal, todos, jobs, subagents, schedules, workspaceChanges, turnOutline,
@@ -3700,9 +3779,15 @@ export async function importDeepseekChatArchiveAction(
           : (isEn ? 'Completed chat archive import' : '已完成对话归档导入'),
       }
     } catch (error) {
+      const errTxt = errorMessageText(error)
+      const zhCatchMsg = /manifest\.json|conversations\.json/i.test(errTxt)
+        ? '导入失败：归档中缺少 manifest.json 或 conversations.json 清单文件'
+        : /not a zip|invalid zip|end of central directory|corrupt/i.test(errTxt)
+          ? '导入失败：文件不是有效的 DeepSeek .zip 导出归档'
+          : `导入对话归档失败：${errTxt}`
       return {
         ok: false,
-        error: isEn ? `Failed to import chat archive: ${errorMessageText(error)}` : `导入对话归档失败：${errorMessageText(error)}`,
+        error: isEn ? `Failed to import chat archive: ${errTxt}` : zhCatchMsg,
       }
     }
   }
@@ -3777,9 +3862,14 @@ export async function importDeepseekChatArchiveAction(
         const rawMsg = typeof errObj?.message === 'string' && errObj.message.trim().length > 0
           ? errObj.message.trim()
           : (reason ?? (isEn ? 'Invalid DeepSeek .zip export archive' : '归档解析失败，请提供 DeepSeek v3 .zip 导出归档'))
+        const zhMsg = /manifest\.json|conversations\.json/i.test(rawMsg)
+          ? '导入失败：归档中缺少 manifest.json 或 conversations.json 清单文件'
+          : /not a zip|invalid zip|end of central directory|corrupt/i.test(rawMsg)
+            ? '导入失败：文件不是有效的 DeepSeek .zip 导出归档'
+            : `导入归档失败：${rawMsg}`
         return {
           ok: false,
-          error: isEn ? `Failed to import archive: ${rawMsg}` : `导入归档失败：${rawMsg}`,
+          error: isEn ? `Failed to import archive: ${rawMsg}` : zhMsg,
         }
       }
       const val = isPlainRecord(outcome.value) ? outcome.value : undefined

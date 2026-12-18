@@ -35,7 +35,7 @@ export function StatsPoster(props: { stats: SessionStatsInfo }) {
   const metrics = createMemo(() => statsMetrics(props.stats))
   const number = () => statsNumber(metrics()[0].value)
   const dates = createMemo(() =>
-    new Intl.DateTimeFormat("en-US", { month: "short", year: "numeric" }).formatRange(
+    new Intl.DateTimeFormat("zh-CN", { month: "short", year: "numeric" }).formatRange(
       new Date(props.stats.range.from),
       new Date(Math.max(props.stats.range.from, props.stats.range.to - 1)),
     ),
@@ -62,7 +62,7 @@ export function StatsPoster(props: { stats: SessionStatsInfo }) {
     <box width={width()} flexDirection="column" alignItems="center" flexShrink={0} gap={compact() ? 1 : 2}>
       <box width="100%" flexDirection={width() < 44 ? "column" : "row"} justifyContent="space-between">
         <text fg={theme.text.base} attributes={TextAttributes.BOLD}>
-          opencode / stats
+          DeepSeek / 用量统计
         </text>
         <text fg={theme.text.muted}>{dates()}</text>
       </box>
@@ -90,7 +90,7 @@ export function StatsPoster(props: { stats: SessionStatsInfo }) {
             </For>
           </box>
         </Show>
-        <text fg={theme.text.muted}>TOKENS</text>
+        <text fg={theme.text.muted}>累计 TOKEN</text>
       </box>
       <box alignItems="center">
         <text fg={theme.text.muted}>
@@ -99,10 +99,10 @@ export function StatsPoster(props: { stats: SessionStatsInfo }) {
               .months.map((month) => (month.label.length <= month.span * 2 ? month.label : "").padEnd(month.span * 2))
               .join("")}
         </text>
-        <For each={["M", "T", "W", "T", "F", "S", "S"]}>
+        <For each={["一", "二", "三", "四", "五", "六", "日"]}>
           {(day, index) => (
             <box flexDirection="row" height={1}>
-              <text fg={theme.text.muted}>{day + "   "}</text>
+              <text fg={theme.text.muted}>{day + "  "}</text>
               <For each={calendar().weeks}>
                 {(week) => (
                   <text fg={shades()[Math.max(0, week[index()].level)]} selectable={false}>
@@ -114,7 +114,7 @@ export function StatsPoster(props: { stats: SessionStatsInfo }) {
           )}
         </For>
         <Show when={calendar().clipped}>
-          <text fg={theme.text.muted}>Your last {calendar().weeks.length} weeks</text>
+          <text fg={theme.text.muted}>最近 {calendar().weeks.length} 周活跃记录</text>
         </Show>
       </box>
       <box width="100%" flexDirection="row" justifyContent="space-around">
@@ -123,7 +123,7 @@ export function StatsPoster(props: { stats: SessionStatsInfo }) {
             <box alignItems="center">
               <text fg={theme.text.base} attributes={TextAttributes.BOLD}>
                 {statsNumber(metric.value)}
-                {metric.label === "best streak" ? " days" : ""}
+                {metric.label === "最长连续天数" ? " 天" : ""}
               </text>
               <text fg={theme.text.muted}>{metric.label}</text>
             </box>
@@ -131,7 +131,7 @@ export function StatsPoster(props: { stats: SessionStatsInfo }) {
         </For>
       </box>
       <box width="100%" flexDirection="row" justifyContent="flex-end">
-        <text fg={theme.text.base}>opencode.ai</text>
+        <text fg={theme.text.base}>deepseek.com</text>
       </box>
     </box>
   )
@@ -149,7 +149,7 @@ function StatsPage(props: { context: Plugin.Context; onClose: () => void }) {
   const theme = useTheme()
 
   props.context.keymap.layer(() => ({
-    commands: [{ bind: "escape", title: "back", run: props.onClose }],
+    commands: [{ bind: "escape", title: "返回", run: props.onClose }],
   }))
 
   return (
@@ -167,10 +167,10 @@ function StatsPage(props: { context: Plugin.Context; onClose: () => void }) {
         <Show
           when={!result.error}
           fallback={
-            <text fg={theme.text.feedback.error.base}>Could not load stats. Reopen /stats to try again.</text>
+            <text fg={theme.text.feedback.error.base}>无法加载用量统计，请稍后使用 /usage 重试。</text>
           }
         >
-          <Show when={result()} fallback={<text fg={theme.text.muted}>Gathering your stats…</text>}>
+          <Show when={result()} fallback={<text fg={theme.text.muted}>正在汇总用量统计…</text>}>
             {(value) => <StatsPoster stats={value()} />}
           </Show>
         </Show>
@@ -182,36 +182,12 @@ function StatsPage(props: { context: Plugin.Context; onClose: () => void }) {
 export default Plugin.define({
   id: "opencode.stats",
   setup(context) {
-    const [previous, setPrevious] = createSignal({ ...context.ui.router.current() })
+    // Keep route registered for internal navigation without registering a duplicate `/stats` command
+    // (app.tsx `usage.show` handles `/usage` and alias `/stats` cleanly).
+    const [previous] = createSignal({ ...context.ui.router.current() })
     context.ui.router.register({
       name: "stats",
       render: () => <StatsPage context={context} onClose={() => context.ui.router.navigate(previous())} />,
-    })
-    context.ui.slot({
-      append: "app",
-      render() {
-        context.keymap.layer(() => ({
-          mode: "global",
-          commands: [
-            {
-              id: "stats.open",
-              title: "Usage statistics",
-              group: "System",
-              slash: { name: "stats" },
-              palette: true,
-              run() {
-                const current = context.ui.router.current()
-                if (current.type === "plugin" && current.name === "stats") return
-                // The router exposes a mutable store; retain the route before navigating.
-                setPrevious({ ...current })
-                context.ui.dialog.clear()
-                context.ui.router.navigate({ type: "plugin", name: "stats" })
-              },
-            },
-          ],
-        }))
-        return null
-      },
     })
   },
 })

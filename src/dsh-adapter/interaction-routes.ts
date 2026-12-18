@@ -233,33 +233,33 @@ function buildPlanReviewForm(
     {
       key: 'decision',
       type: 'string',
-      title: planItem.title ? `Approve plan: ${planItem.title}?` : 'Approve plan?',
+      title: planItem.title ? `是否批准规划方案：${planItem.title}？` : '是否批准当前规划方案？',
       required: true,
       options: [
         {
           value: 'approve',
-          label: 'Approve & Execute',
-          description: 'Exit plan mode and proceed with implementation',
+          label: '批准并执行',
+          description: '退出只读规划模式并开始执行代码实现',
         },
         {
           value: 'revise',
-          label: 'Request Changes',
-          description: 'Stay in plan mode and send revision notes',
+          label: '退回修改',
+          description: '保持规划模式并发送补充修改意见',
         },
       ],
     },
     {
       key: 'feedback',
       type: 'string',
-      title: 'Revision feedback (optional)',
-      placeholder: 'Describe changes or constraints for the next plan iteration',
+      title: '修改意见（可选）',
+      placeholder: '请描述下一轮规划需要调整的内容或约束条件',
       when: [{ key: 'decision', op: 'eq', value: 'revise' }],
     },
   ]
   return {
     id: formId,
     sessionID,
-    title: planItem.title ? `Plan Review: ${planItem.title}` : 'Plan Review',
+    title: planItem.title ? `计划审批：${planItem.title}` : '计划审批',
     metadata: {
       kind: 'plan-review',
       message: planItem.planMarkdown,
@@ -344,7 +344,7 @@ function buildQuestionForm(
   const mappedFields = qItem.items.map(q => mapQuestionItemToFormField(q, locale))
   const nonEmptyFields: [FormField, ...FormField[]] = mappedFields.length > 0
     ? [mappedFields[0]!, ...mappedFields.slice(1)]
-    : [{ key: 'answer', type: 'string', title: 'Your response' }]
+    : [{ key: 'answer', type: 'string', title: '您的回复' }]
   const singleHeader = qItem.items.length === 1 ? (qItem.items[0]?.header ?? qItem.items[0]?.question) : undefined
   const detailMessages = qItem.items
     .map(q => (typeof q.detail === 'string' && q.detail.trim().length > 0 ? q.detail.trim() : undefined))
@@ -353,7 +353,7 @@ function buildQuestionForm(
   return {
     id: formId,
     sessionID,
-    title: singleHeader && singleHeader.trim().length > 0 ? singleHeader.trim() : 'Question required',
+    title: singleHeader && singleHeader.trim().length > 0 ? singleHeader.trim() : '需要确认的问题',
     metadata: {
       kind: 'question',
       ...(detailMessages.length > 0 ? { message: detailMessages.join('\n\n') } : {}),
@@ -665,7 +665,7 @@ export function createInteractionRoutes(shared: DshAdapterSharedContext): {
         : typeof rawRec.reason === 'string' && rawRec.reason.trim().length > 0
           ? rawRec.reason.trim()
           : goal.activation === 'disarmed' && status === 'paused'
-            ? 'Goal continuation disarmed'
+            ? '目标自动推进已暂停'
             : undefined
     const stalls = typeof rawRec.stalls === 'number' && Number.isFinite(rawRec.stalls) ? rawRec.stalls : undefined
 

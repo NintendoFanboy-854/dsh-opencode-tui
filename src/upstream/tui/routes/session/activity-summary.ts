@@ -17,7 +17,7 @@ type Item = {
 
 /**
  * Summary for an activity group's subtree; permission-blocked tools are left out.
- * Until something finishes, the label is the first running item's status, e.g. "Running command…".
+ * Until something finishes, the label is the first running item's status, e.g. "正在运行命令…".
  */
 export function summarizeActivity(
   node: Extract<SessionNode, { type: "group" }>,
@@ -45,24 +45,43 @@ export function summarizeActivity(
 
 /** Status for a running item, independent of its details, so it doesn't flicker as they arrive. */
 export function busyLabel(part: Item["part"]) {
-  if (part.type === "reasoning") return "Thinking…"
+  if (part.type === "reasoning") return "思考中…"
   const name = canonicalToolName(part.name)
-  const noun = name === "shell" ? "command" : name === "execute" ? "code" : name
-  return `${part.state.status === "streaming" ? "Preparing" : "Running"} ${noun}…`
+  const preparing = part.state.status === "streaming"
+  if (name === "shell") return preparing ? "正在准备命令…" : "正在运行命令…"
+  if (name === "execute") return preparing ? "正在准备代码…" : "正在执行代码…"
+  if (name === "read") return "正在读取文件…"
+  if (name === "edit" || name === "write" || name === "patch") return preparing ? "正在准备修改…" : "正在编辑文件…"
+  if (name === "grep" || name === "glob") return "正在搜索文件…"
+  if (name === "websearch" || name === "webfetch") return "正在检索网页…"
+  return `${preparing ? "正在准备" : "正在调用"} ${name}…`
+}
+
+const COUNT_LABELS: Record<string, (count: number) => string> = {
+  thought: (count) => `${count} 段思考`,
+  read: (count) => `${count} 次读取`,
+  edit: (count) => `${count} 次编辑`,
+  command: (count) => `${count} 条命令`,
+  search: (count) => `${count} 次搜索`,
+  tool: (count) => `${count} 次工具调用`,
+  instruction: (count) => `${count} 个指令文件`,
 }
 
 /**
- * Low verbosity's activity summary, e.g. "3 commands, 1 edit, 2 thoughts, 4 reads".
- * The label counts only finished work; running items are reported through `active`.
- * Code-mode `execute` counts its finished nested calls rather than itself.
- * Instructions count distinct loaded files, matching the instruction subgroup.
- * Once a later row closes the group, its thoughts count as finished, as in Medium.
+ * Low verbosity's activity summary in idiomatic Chinese, e.g. "2 段思考，4 次读取，1 次编辑，3 条命令".
  */
 export function activitySummary(items: readonly Item[], instructions: number, closed = false) {
-  const counts = { command: 0, edit: 0, thought: 0, read: 0, tool: 0, instruction: instructions }
+  const counts = {
+    thought: 0,
+    read: 0,
+    edit: 0,
+    command: 0,
+    search: 0,
+    tool: 0,
+    instruction: instructions,
+  }
   items.forEach((item) => {
     if (item.part.type === "reasoning") {
-      // Redacted-only reasoning renders nothing, so it isn't a visible thought.
       if (!isActive(item, closed) && reasoningContent(item.part)) counts.thought++
       return
     }
@@ -72,10 +91,11 @@ export function activitySummary(items: readonly Item[], instructions: number, cl
         item.part.state.status === "streaming" ? undefined : item.part.state.metadata?.toolCalls,
       ).filter((call) => call.status !== "running")
       calls.forEach((call) => {
-        if (canonicalToolName(call.tool) === "read") counts.read++
+        const sub = canonicalToolName(call.tool)
+        if (sub === "read") counts.read++
+        else if (sub === "grep" || sub === "glob" || sub === "websearch") counts.search++
         else counts.tool++
       })
-      // With no finished nested calls to count, a finished execute counts as itself.
       if (calls.length === 0 && !isActive(item, closed)) counts.tool++
       return
     }
@@ -83,13 +103,14 @@ export function activitySummary(items: readonly Item[], instructions: number, cl
     if (name === "shell") counts.command++
     else if (name === "read") counts.read++
     else if (name === "edit" || name === "write" || name === "patch") counts.edit++
+    else if (name === "grep" || name === "glob" || name === "websearch") counts.search++
     else counts.tool++
   })
   return {
     label: Object.entries(counts)
       .filter(([, count]) => count > 0)
-      .map(([name, count]) => `${count} ${name}${count === 1 ? "" : "s"}`)
-      .join(", "),
+      .map(([name, count]) => COUNT_LABELS[name]?.(count) ?? `${count} ${name}`)
+      .join("，"),
     active: items.some((item) => isActive(item, closed)),
   }
 }

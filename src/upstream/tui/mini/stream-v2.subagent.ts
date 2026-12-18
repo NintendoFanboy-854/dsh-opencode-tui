@@ -43,7 +43,7 @@ const FAMILY_LIST_LIMIT = 100
 const FAMILY_DISCOVERY_CONCURRENCY = 8
 const BLOCKER_RETRY_INITIAL_MS = 50
 const BLOCKER_RETRY_MAX_MS = 2_000
-const FALLBACK_LABEL = "Subagent"
+const FALLBACK_LABEL = "子代理"
 
 type V2Event = EventSubscribeOutput
 

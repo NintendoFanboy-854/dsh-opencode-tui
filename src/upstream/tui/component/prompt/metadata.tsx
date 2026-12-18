@@ -5,6 +5,18 @@ import { useTheme } from "../../context/theme"
 import { Locale } from "../../util/locale"
 import { stringWidth } from "../../util/string-width"
 
+export function formatAgentDisplayName(id: string | undefined): string {
+  if (!id) return ""
+  const normalized = id.trim().toLowerCase()
+  if (normalized === "build") return "构建"
+  if (normalized === "plan") return "规划"
+  if (normalized === "shell") return "终端"
+  if (normalized === "subagent") return "子代理"
+  if (normalized === "general") return "通用"
+  if (normalized === "explore") return "探索"
+  return Locale.titlecase(id)
+}
+
 export function PromptMetadataRow(props: {
   mode: "normal" | "shell"
   agent?: string
@@ -25,7 +37,7 @@ export function PromptMetadataRow(props: {
   // The row's own width once laid out: beside the session tabs the prompt is narrower than the terminal.
   const [measured, setMeasured] = createSignal<number>()
   const layout = createMemo(() => {
-    if (props.mode === "shell") return { agent: props.agent ?? "Shell", model: "" }
+    if (props.mode === "shell") return { agent: props.agent ?? "终端", model: "" }
     return promptMetadataLayout({
       width: measured() ?? Math.max(0, dimensions().width - (dimensions().width < 44 ? 9 : 13)),
       terminalWidth: dimensions().width,
@@ -57,7 +69,7 @@ export function PromptMetadataRow(props: {
           {(agent) => <text fg={fade(props.highlight, props.agentAlpha)}>{agent()}</text>}
         </Show>
         <Show when={props.mode === "normal" && layout().auto}>
-          <text fg={fade(theme.text.muted, props.agentAlpha)}>auto</text>
+          <text fg={fade(theme.text.muted, props.agentAlpha)}>自动批准</text>
         </Show>
         <Show when={props.mode === "normal" && layout().model}>
           <box flexDirection="row" gap={1} flexGrow={1} flexShrink={1} minWidth={0}>
@@ -165,7 +177,7 @@ function promptMetadataLayout(input: {
 function text(input: Layout) {
   return [
     ...(input.agent ? [input.agent] : []),
-    ...(input.auto ? ["auto"] : []),
+    ...(input.auto ? ["自动批准"] : []),
     ...(input.model ? [...(input.agent ? ["·"] : []), input.model] : []),
     ...(input.provider ? [input.provider] : []),
     ...(input.variant ? ["·", input.variant] : []),

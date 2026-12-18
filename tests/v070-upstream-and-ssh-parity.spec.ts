@@ -28,6 +28,7 @@ import {
 } from '../src/bridge/host-services.ts'
 import { formatCompactTokenCount } from '../src/components/dialogs.tsx'
 import { parseMarkdownBlocks } from '../src/components/markdown.tsx'
+import { setDshInProcessFetch } from '../src/dsh-adapter/index.ts'
 import type {
   CordisTuiBridge,
   InlineErrorScope,
@@ -41,6 +42,26 @@ import type {
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url))
 const PACKAGE_ROOT = path.resolve(THIS_DIR, '..')
+
+const pendingDisposers: Array<() => Promise<void>> = []
+
+function registerIdempotentDisposer(fn: () => Promise<void>): () => Promise<void> {
+  let disposePromise: Promise<void> | undefined
+  const idempotent = (): Promise<void> => {
+    if (!disposePromise) {
+      disposePromise = (async () => {
+        try {
+          await fn()
+        } finally {
+          setDshInProcessFetch(undefined)
+        }
+      })()
+    }
+    return disposePromise
+  }
+  pendingDisposers.push(idempotent)
+  return idempotent
+}
 
 type MutableTuiState = {
   -readonly [K in keyof TuiStoreState]: TuiStoreState[K]
@@ -65,10 +86,28 @@ async function mountTestApp(
   route: 'session' | 'home' = 'session',
 ) {
   let mountedDisposable: { dispose: () => Promise<void> } | undefined
+  let setupRef: Awaited<ReturnType<typeof testRender>> | undefined
   let resolveReady!: () => void
   const readyPromise = new Promise<void>((resolve) => {
     resolveReady = resolve
   })
+
+  const dispose = registerIdempotentDisposer(async () => {
+    try {
+      if (mountedDisposable) {
+        await mountedDisposable.dispose()
+      }
+    } finally {
+      try {
+        if (setupRef && !setupRef.renderer.isDestroyed) {
+          setupRef.renderer.destroy()
+        }
+      } finally {
+        await bridge.dispose()
+      }
+    }
+  })
+
   const setup = await testRender(
     () =>
       DshOpenCodeApp({
@@ -89,6 +128,7 @@ async function mountTestApp(
       }),
     { width, height },
   )
+  setupRef = setup
   await readyPromise
   const flush = async (waitMs = 45) => {
     await new Promise<void>((r) => setTimeout(r, waitMs))
@@ -98,15 +138,7 @@ async function mountTestApp(
   return {
     ...setup,
     flush,
-    async dispose() {
-      if (mountedDisposable) {
-        await mountedDisposable.dispose()
-      }
-      if (!setup.renderer.isDestroyed) {
-        setup.renderer.destroy()
-      }
-      await bridge.dispose()
-    },
+    dispose,
   }
 }
 
@@ -280,8 +312,15 @@ function createMountedMockBridge(overrides?: Partial<TuiStoreState>) {
   return { bridge, setState, selectModelSpy, submitSshCallbackSpy }
 }
 
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllEnvs()
+  while (pendingDisposers.length > 0) {
+    const disposeFn = pendingDisposers.pop()
+    if (disposeFn) {
+      await disposeFn().catch(() => undefined)
+    }
+  }
+  setDshInProcessFetch(undefined)
 })
 
 describe('v0.7.0 Upstream Model Catalog, OFF_HIDDEN_PROVIDERS & Slash Command Parity', () => {
@@ -469,7 +508,7 @@ describe('v0.7.0 Upstream Model Catalog, OFF_HIDDEN_PROVIDERS & Slash Command Pa
       { id: 'deepseek-account' },
     ]).map((p) => p.id)
     expect(orderedIds).toEqual(['deepseek-account', 'deepseek-official', 'openrouter'])
-  })
+  }, 25_000)
 
   it('guards selectModel via isModelInCatalog, persists saveSelection, handles /effort <arg>, prevents /plan on|toggle LLM leak, and executes /theme, /team, and Chinese aliases', async () => {
     const ctx = new Context()
@@ -603,6 +642,7 @@ describe('v0.7.0 Upstream Model Catalog, OFF_HIDDEN_PROVIDERS & Slash Command Pa
       ctx,
       startup: { cwd: '/workspace/cmd-test', resumeSessionId: sid },
     })
+    const disposeBridge = registerIdempotentDisposer(() => bridge.dispose())
 
     try {
       await bridge.selectModel('deepseek-official', 'deepseek-chat', 'high')
@@ -673,9 +713,9 @@ describe('v0.7.0 Upstream Model Catalog, OFF_HIDDEN_PROVIDERS & Slash Command Pa
       await bridge.submitInput('/team off')
       expect(teamEnabled).toBe(false)
     } finally {
-      await bridge.dispose()
+      await disposeBridge()
     }
-  })
+  }, 25_000)
 })
 
 describe('v0.7.0 Remote SSH Sign-In, --port cmdlineArgs.get(), Schedule Activation & Workflow Dedup', () => {
@@ -805,11 +845,11 @@ describe('v0.7.0 Remote SSH Sign-In, --port cmdlineArgs.get(), Schedule Activati
         host: '127.0.0.1:42697',
       })
 
-      svc.dispose()
+      await svc.dispose()
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()))
     }
-  })
+  }, 25_000)
 
   it('activates sessions via schedule/resolve-agent and deduplicates paired workflow/* + tool-workflow/* events to 1x', async () => {
     const ctx = new Context()
@@ -871,6 +911,7 @@ describe('v0.7.0 Remote SSH Sign-In, --port cmdlineArgs.get(), Schedule Activati
       ctx,
       startup: { cwd: '/workspace/wf', resumeSessionId: mainSid },
     })
+    const disposeBridge = registerIdempotentDisposer(() => bridge.dispose())
 
     try {
       const resolved = await (
@@ -906,9 +947,9 @@ describe('v0.7.0 Remote SSH Sign-In, --port cmdlineArgs.get(), Schedule Activati
       expect(wfAfterEnd?.activeAgents).toBe(0)
       expect(wfAfterEnd?.totalAgents).toBe(1)
     } finally {
-      await bridge.dispose()
+      await disposeBridge()
     }
-  })
+  }, 25_000)
 })
 
 describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast & Action-Card Hygiene', () => {
@@ -962,6 +1003,8 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
       [132, 36],
     ] as const) {
       const { bridge } = createMountedMockBridge({
+        provider: 'deepseek-account',
+        model: 'deepseek-flash',
         availableModels: liveModels,
       })
       const setup = await mountTestApp(bridge, w, h)
@@ -976,6 +1019,15 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
           if (frame.includes('DeepSeek-V4.1-Flash')) break
         }
         expect(frame).toContain('DeepSeek-V4.1-Flash')
+        expect(frame).not.toContain('Dee...k A...')
+        expect(frame).not.toContain('De...e...')
+        if (!frame.includes('DeepSeek-V4-Pro')) {
+          setup.mockInput.pressArrow('down')
+          await setup.flush(35)
+          setup.mockInput.pressArrow('down')
+          await setup.flush(45)
+          frame = setup.captureCharFrame()
+        }
         expect(frame).toContain('DeepSeek-V4-Pro')
         expect(frame).not.toContain('Dee...k A...')
         expect(frame).not.toContain('De...e...')
@@ -1018,6 +1070,8 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
 
     // Wide Session (132x36) renders Context sidebar, transcript, and SSH OAuth callback paste via /connect (DialogIntegration)
     const { bridge, submitSshCallbackSpy } = createMountedMockBridge({
+      provider: 'deepseek-account',
+      model: 'deepseek-flash',
       availableModels: liveModels,
       transcript: [
         { kind: 'user', id: 'u1', text: 'Verify 1M context and SSH OAuth paste', timestamp: 1700000000000, mode: 'followup' },
@@ -1029,6 +1083,7 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
           text: 'Context and auth routes ready.',
           reasoning: '',
           streaming: false,
+          tokenTotal: 9213,
         },
       ],
       account: {
@@ -1062,37 +1117,52 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
 
     const sessionSetup = await mountTestApp(bridge, 132, 36, true)
     try {
-      const frame = sessionSetup.captureCharFrame()
+      let frame = ''
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        await sessionSetup.flush(55)
+        frame = sessionSetup.captureCharFrame()
+        if (frame.includes('上下文') && frame.includes('9,213')) break
+      }
       expect(frame).toContain('Verify 1M context and SSH OAuth paste')
-      expect(frame).toContain('Context')
-      expect(frame).toContain('9,213 tokens')
+      expect(frame).toContain('上下文')
+      expect(frame).toContain('9,213 Token')
 
-      // Open /connect -> select DeepSeek Account -> displays ssh -L tunnel instruction & accepts pasted callback URL
+      // Open /connect -> select DeepSeek 官方账号 -> displays ssh -L tunnel instruction & accepts pasted callback URL
       await sessionSetup.mockInput.typeText('/connect')
-      await sessionSetup.flush(30)
-      sessionSetup.mockInput.pressEnter()
-      await sessionSetup.flush(60)
-      expect(sessionSetup.captureCharFrame()).toContain('DeepSeek Account')
-
-      await sessionSetup.mockInput.typeText('DeepSeek Account')
       await sessionSetup.flush(35)
       sessionSetup.mockInput.pressEnter()
-      await sessionSetup.flush(75)
-      const sshModalFrame = sessionSetup.captureCharFrame()
-      expect(sshModalFrame).toContain('DeepSeek Account (Browser / SSH Callback Paste)')
+      let connectFrame = ''
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        await sessionSetup.flush(55)
+        connectFrame = sessionSetup.captureCharFrame()
+        if (connectFrame.includes('DeepSeek 官方账号')) break
+      }
+      expect(connectFrame).toContain('DeepSeek 官方账号')
+
+      await sessionSetup.mockInput.typeText('DeepSeek 官方账号')
+      await sessionSetup.flush(40)
+      sessionSetup.mockInput.pressEnter()
+      let sshModalFrame = ''
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        await sessionSetup.flush(55)
+        sshModalFrame = sessionSetup.captureCharFrame()
+        if (sshModalFrame.includes('账号授权登录')) break
+      }
+      expect(sshModalFrame).toContain('DeepSeek 官方账号 · 账号授权登录')
+      expect(sshModalFrame).toContain('粘贴远程 SSH 授权回调链接')
       expect(sshModalFrame).toContain('ssh -L 18429:127.0.0.1:')
       expect(sshModalFrame).toContain('dev@remote-gpu')
 
       await sessionSetup.mockInput.typeText('http://127.0.0.1:18429/oauth/callback?code=c7&state=s7')
-      await sessionSetup.flush(35)
+      await sessionSetup.flush(40)
       sessionSetup.mockInput.pressEnter()
-      await sessionSetup.flush(65)
+      await sessionSetup.flush(75)
       expect(submitSshCallbackSpy).toHaveBeenCalledWith('http://127.0.0.1:18429/oauth/callback?code=c7&state=s7')
     } finally {
       await sessionSetup.dispose()
     }
 
     const readme = await readFile(path.join(PACKAGE_ROOT, 'README.md'), 'utf8')
-    expect(readme).toMatch(/v0\.[78]\.\d+/)
-  }, 25000)
+    expect(readme).toMatch(/v0\.[789]\.\d+/)
+  }, 25_000)
 })

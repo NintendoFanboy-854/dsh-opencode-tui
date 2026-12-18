@@ -1,20 +1,18 @@
 import { Slug } from "@opencode/core/util/slug"
-import { useNewDesigns } from "../config"
 import { type DialogContext } from "../ui/dialog"
 import { DialogPrompt } from "../ui/dialog-prompt"
 
 export function DialogWorktreeName(props: { onConfirm: (name: string) => void }) {
-  const newDesigns = useNewDesigns()
   return (
     <DialogPrompt
-      title="Name worktree"
-      placeholder="Worktree name"
+      title="命名工作树"
+      placeholder="输入工作树名称"
       onConfirm={(value) => props.onConfirm(slugify(value) || Slug.create())}
       actions={[
         {
-          title: newDesigns() ? "generate name" : "generate one",
+          title: "随机生成名称",
           command: "dialog.worktree.generate",
-          commandTitle: "Generate worktree name",
+          commandTitle: "自动生成工作树名称",
           onTrigger: (prompt) => prompt.setValue(Slug.create()),
         },
       ]}

@@ -251,7 +251,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
   // vanish either: the old generation may still own listeners or intervals.
   const deactivateNoisily = (id: string) =>
     deactivate(id).catch((error) =>
-      host.toast.show({ variant: "error", title: "Plugin", message: `${id}: cleanup failed: ${errorMessage(error)}` }),
+      host.toast.show({ variant: "error", title: "扩展插件", message: `${id} 卸载清理失败：${errorMessage(error)}` }),
     )
 
   // Every lifecycle mutation — reconciles, manual dialog toggles, shutdown —
@@ -387,7 +387,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
           target,
           id: previous?.plugin.id,
           status: "failed",
-          error: previous?.active ? `${resolved.error} (previous version still active)` : resolved.error,
+          error: previous?.active ? `${resolved.error}（上一版本仍保持运行）` : resolved.error,
         })
         if (previous) desired.set(previous.plugin.id, toDesired(previous))
         continue
@@ -398,7 +398,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
           target,
           id: previous.plugin.id,
           status: "failed",
-          error: previous.active ? `${setupFailure.error} (previous version still active)` : setupFailure.error,
+          error: previous.active ? `${setupFailure.error}（上一版本仍保持运行）` : setupFailure.error,
         })
         desired.set(previous.plugin.id, toDesired(previous))
         continue
@@ -470,7 +470,7 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
         () => true,
         () => false,
       )
-      if (restored) errors.set(id, `${error} (previous version still active)`)
+      if (restored) errors.set(id, `${error}（上一版本仍保持运行）`)
     }
 
     const failedTargets = new Set(failures.map((failure) => failure.target))
@@ -496,9 +496,9 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
       )
         host.toast.show({
           variant: "error",
-          title: `Plugin failed: ${state.target}`,
-          message: "Run /plugins to view details.",
-          action: { label: "Open plugins", run: () => host.keymap.dispatch("plugins.list") },
+          title: `扩展插件加载失败：${state.target}`,
+          message: "输入 /market 查看插件与扩展详情。",
+          action: { label: "打开插件市场", run: () => host.keymap.dispatch("dsh.market") },
         })
     setStore("states", reconcileStore(states))
     log.info("plugin reconciliation completed", { id, durationMs: Date.now() - started, plugins: desired.size })
@@ -570,10 +570,14 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
         if (!first) return
         host.toast.show({
           variant: "error",
-          title: failed.length === 1 ? `Plugin failed: ${serverPluginName(first)}` : `${failed.length} plugins failed`,
+          title:
+            failed.length === 1
+              ? `扩展插件加载失败：${serverPluginName(first)}`
+              : `${failed.length} 个扩展插件加载失败`,
           message:
-            (failed.length > 1 ? `${failed.map(serverPluginName).join(", ")}\n` : "") + "Run /plugins to view details.",
-          action: { label: "Open plugins", run: () => host.keymap.dispatch("plugins.list") },
+            (failed.length > 1 ? `${failed.map(serverPluginName).join("、")}\n` : "") +
+            "输入 /market 查看插件与扩展详情。",
+          action: { label: "打开插件市场", run: () => host.keymap.dispatch("dsh.market") },
         })
       })
       .catch(() => undefined)
@@ -767,6 +771,10 @@ function isPlugin(value: unknown): value is Plugin.Definition {
     "setup" in value &&
     typeof value.setup === "function"
   )
+}
+
+export function tryUsePlugin() {
+  return useContext(PluginContext)
 }
 
 export function usePlugin() {

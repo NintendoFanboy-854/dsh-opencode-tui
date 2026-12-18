@@ -48,8 +48,8 @@ export function formRows(field: FormField | undefined): FormRow[] {
   if (!field) return []
   if (field.type === "boolean")
     return [
-      { value: true, label: "Yes" },
-      { value: false, label: "No" },
+      { value: true, label: "是" },
+      { value: false, label: "否" },
     ]
   const options = field.type === "multiselect" ? field.options : field.type === "string" ? field.options : undefined
   if (!options) return []
@@ -70,43 +70,43 @@ export function formSelected(field: FormField | undefined, value: FormValue | un
 }
 
 export function formValidateValue(field: FormAnswerField, value: FormValue | undefined): string | undefined {
-  if (value === undefined) return field.required ? "Answer required" : undefined
+  if (value === undefined) return field.required ? "此项为必填项" : undefined
   if (field.required && (value === "" || (Array.isArray(value) && value.length === 0)))
-    return field.type === "multiselect" ? "Select at least one option" : "Answer required"
+    return field.type === "multiselect" ? "请至少选择一项" : "此项为必填项"
   if (field.type === "string") {
-    if (typeof value !== "string") return "Expected text"
+    if (typeof value !== "string") return "请输入文本"
     if (field.minLength !== undefined && value.length < field.minLength)
-      return `Must be at least ${field.minLength} characters`
+      return `长度至少为 ${field.minLength} 个字符`
     if (field.maxLength !== undefined && value.length > field.maxLength)
-      return `Must be at most ${field.maxLength} characters`
+      return `长度不能超过 ${field.maxLength} 个字符`
     if (field.pattern !== undefined) {
       try {
-        if (!new RegExp(field.pattern).test(value)) return `Must match pattern: ${field.pattern}`
+        if (!new RegExp(field.pattern).test(value)) return `格式需匹配规则: ${field.pattern}`
       } catch {
-        return `Invalid pattern: ${field.pattern}`
+        return `正则表达式无效: ${field.pattern}`
       }
     }
-    if (field.format === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return "Expected an email address"
-    if (field.format === "uri" && !validURL(value)) return "Expected a URL"
-    if (field.format === "date" && !validDate(value)) return "Expected a date (YYYY-MM-DD)"
-    if (field.format === "date-time" && Number.isNaN(new Date(value).getTime())) return "Expected a date and time"
+    if (field.format === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return "请输入有效的电子邮箱地址"
+    if (field.format === "uri" && !validURL(value)) return "请输入有效的 URL 链接"
+    if (field.format === "date" && !validDate(value)) return "请输入有效的日期 (YYYY-MM-DD)"
+    if (field.format === "date-time" && Number.isNaN(new Date(value).getTime())) return "请输入有效的日期与时间"
     if (field.options && !field.custom && !field.options.some((option) => option.value === value))
-      return "Select an available option"
+      return "请选择列表中的可用选项"
     return
   }
   if (field.type === "number" || field.type === "integer") {
-    if (typeof value !== "number" || !Number.isFinite(value)) return "Expected a number"
-    if (field.type === "integer" && !Number.isInteger(value)) return "Expected an integer"
-    if (typeof field.minimum === "number" && value < field.minimum) return `Must be at least ${field.minimum}`
-    if (typeof field.maximum === "number" && value > field.maximum) return `Must be at most ${field.maximum}`
+    if (typeof value !== "number" || !Number.isFinite(value)) return "请输入有效数字"
+    if (field.type === "integer" && !Number.isInteger(value)) return "请输入有效整数"
+    if (typeof field.minimum === "number" && value < field.minimum) return `数值不能小于 ${field.minimum}`
+    if (typeof field.maximum === "number" && value > field.maximum) return `数值不能大于 ${field.maximum}`
     return
   }
-  if (field.type === "boolean") return typeof value === "boolean" ? undefined : "Expected yes or no"
-  if (!Array.isArray(value)) return "Expected selections"
-  if (field.minItems !== undefined && value.length < field.minItems) return `Select at least ${field.minItems}`
-  if (field.maxItems !== undefined && value.length > field.maxItems) return `Select at most ${field.maxItems}`
+  if (field.type === "boolean") return typeof value === "boolean" ? undefined : "请选择“是”或“否”"
+  if (!Array.isArray(value)) return "请选择有效选项"
+  if (field.minItems !== undefined && value.length < field.minItems) return `请至少选择 ${field.minItems} 项`
+  if (field.maxItems !== undefined && value.length > field.maxItems) return `最多只能选择 ${field.maxItems} 项`
   if (!field.custom && value.some((item) => !field.options.some((option) => option.value === item)))
-    return "Select only available options"
+    return "仅可选择列表中的可用选项"
 }
 
 export function formDisplayValue(field: FormAnswerField, value: FormValue | undefined, emptyMultiselect: string) {

@@ -21,8 +21,6 @@ import { Locale } from "../../util/locale"
 import { getScrollAcceleration } from "../../util/scroll"
 import { formatExecuteOutput } from "@opencode/util/execute-output"
 
-// The part is the live store object, so the dialog follows the tool while child
-// calls stream and the output arrives.
 export function DialogExecute(props: { part: SessionMessageAssistantTool }) {
   const dialog = useDialog()
   const clipboard = useClipboard()
@@ -50,10 +48,7 @@ export function DialogExecute(props: { part: SessionMessageAssistantTool }) {
     if (state.status === "streaming") return false
     return state.metadata?.error === true
   })
-  // Both blocks share one gutter width so their content starts on the same column.
   const digits = createMemo(() => String(Math.max(lineCount(code()), lineCount(highlighted()?.json), 1)).length)
-  // Code and JSON wrap by character, so the content height is known up front.
-  // Sizing synchronously lets the dialog open complete instead of growing over frames.
   const height = createMemo(() => {
     const width = Math.max(20, Math.min(dialogWidth(dialog.size), dimensions().width - 2) - DIALOG_INSET * 2)
     const codeWidth = Math.max(1, width - digits() - 1)
@@ -65,13 +60,13 @@ export function DialogExecute(props: { part: SessionMessageAssistantTool }) {
   })
   const status = createMemo(() => {
     const state = props.part.state
-    if (state.status === "streaming") return "Receiving code…"
-    if (state.status === "running") return "Running"
+    if (state.status === "streaming") return "正在接收代码…"
+    if (state.status === "running") return "正在运行"
     const duration = props.part.time.completed
       ? ` · ${Locale.duration(props.part.time.completed - (props.part.time.ran ?? props.part.time.created))}`
       : ""
-    if (failed()) return `Failed${duration}`
-    return `Completed${duration}`
+    if (failed()) return `执行失败${duration}`
+    return `已完成${duration}`
   })
 
   const copy = (kind: "code" | "output") => {
@@ -86,24 +81,24 @@ export function DialogExecute(props: { part: SessionMessageAssistantTool }) {
   Keymap.createLayer(() => ({
     mode: "modal",
     commands: [
-      { bind: "up", title: "Scroll up", group: "Execute", run: () => scroll?.scrollBy(-1) },
-      { bind: "down", title: "Scroll down", group: "Execute", run: () => scroll?.scrollBy(1) },
-      { bind: "pageup", title: "Previous page", group: "Execute", run: () => scroll?.scrollBy(-maxHeight()) },
-      { bind: "pagedown", title: "Next page", group: "Execute", run: () => scroll?.scrollBy(maxHeight()) },
-      { bind: "home", title: "Scroll to code", group: "Execute", run: () => scroll?.scrollTo(0) },
-      { bind: "end", title: "Scroll to output", group: "Execute", run: () => scroll?.scrollTo(Infinity) },
-      { bind: "c", title: "Copy code", group: "Execute", run: () => copy("code") },
-      { bind: "o", title: "Copy output", group: "Execute", run: () => copy("output") },
+      { bind: "up", title: "向上滚动", group: "代码执行", run: () => scroll?.scrollBy(-1) },
+      { bind: "down", title: "向下滚动", group: "代码执行", run: () => scroll?.scrollBy(1) },
+      { bind: "pageup", title: "上一页", group: "代码执行", run: () => scroll?.scrollBy(-maxHeight()) },
+      { bind: "pagedown", title: "下一页", group: "代码执行", run: () => scroll?.scrollBy(maxHeight()) },
+      { bind: "home", title: "跳至代码顶部", group: "代码执行", run: () => scroll?.scrollTo(0) },
+      { bind: "end", title: "跳至输出底部", group: "代码执行", run: () => scroll?.scrollTo(Infinity) },
+      { bind: "c", title: "复制代码", group: "代码执行", run: () => copy("code") },
+      { bind: "o", title: "复制输出", group: "代码执行", run: () => copy("output") },
     ],
   }))
 
   const copyActions = () => [
     copied() === "code"
-      ? { title: "✓ copied", color: theme.text.feedback.success.base, onTrigger: () => copy("code") }
-      : { title: "copy code", key: "c", onTrigger: () => copy("code") },
+      ? { title: "✓ 已复制", color: theme.text.feedback.success.base, onTrigger: () => copy("code") }
+      : { title: "复制代码", key: "c", onTrigger: () => copy("code") },
     copied() === "output"
-      ? { title: "✓ copied", color: theme.text.feedback.success.base, onTrigger: () => copy("output") }
-      : { title: "copy output", key: "o", onTrigger: () => copy("output") },
+      ? { title: "✓ 已复制", color: theme.text.feedback.success.base, onTrigger: () => copy("output") }
+      : { title: "复制输出", key: "o", onTrigger: () => copy("output") },
   ]
 
   return (
@@ -113,7 +108,7 @@ export function DialogExecute(props: { part: SessionMessageAssistantTool }) {
           gap={2}
           titleView={
             <text fg={theme.text.base} attributes={TextAttributes.BOLD} flexGrow={1}>
-              execute
+              代码执行详情
             </text>
           }
         >
@@ -126,9 +121,9 @@ export function DialogExecute(props: { part: SessionMessageAssistantTool }) {
         <DialogFooter
           actions={{
             secondary: [
-              { title: "scroll", key: "↑/↓" },
+              { title: "滚动", key: "↑/↓" },
               ...copyActions(),
-              { title: "back", key: "esc", onTrigger: () => dialog.clear() },
+              { title: "返回", key: "esc", onTrigger: () => dialog.clear() },
             ],
           }}
         />
@@ -147,15 +142,15 @@ export function DialogExecute(props: { part: SessionMessageAssistantTool }) {
           <box gap={1} paddingLeft={DIALOG_INSET} paddingRight={DIALOG_INSET} paddingTop={1} paddingBottom={1}>
             <box>
               <text fg={contentTheme.text.muted} attributes={TextAttributes.BOLD}>
-                Code
+                执行代码
               </text>
-              <Show when={code()} fallback={<text fg={contentTheme.text.muted}>Waiting for code…</text>}>
+              <Show when={code()} fallback={<text fg={contentTheme.text.muted}>等待代码输入…</text>}>
                 {(value) => <GutteredCode content={value()} filetype="typescript" digits={digits()} />}
               </Show>
             </box>
             <box>
               <text fg={contentTheme.text.muted} attributes={TextAttributes.BOLD}>
-                Output
+                执行输出
               </text>
               <Show
                 when={highlighted()}
@@ -170,7 +165,7 @@ export function DialogExecute(props: { part: SessionMessageAssistantTool }) {
                     }
                     wrapMode="word"
                   >
-                    {text() ?? (props.part.state.status === "completed" ? "No output" : "Waiting for output…")}
+                    {text() ?? (props.part.state.status === "completed" ? "无输出内容" : "等待输出返回…")}
                   </text>
                 }
               >
@@ -217,7 +212,6 @@ function outputText(state: SessionMessageAssistantTool["state"]) {
   return text || undefined
 }
 
-// A JSON result shows indented and highlighted, with any "Warnings:" and "Logs:" sections below it.
 function highlightedOutput(text: string) {
   const formatted = formatExecuteOutput(text)
   if (formatted.json === undefined) return
@@ -233,11 +227,6 @@ function wrappedRows(text: string | undefined, width: number) {
   return text.split("\n").reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / width)), 0)
 }
 
-// `<line_number>` right-aligns digits in a gutter sized to that block alone, so
-// the column "1" starts on depends on the line count and differs between calls.
-// One shared left-aligned gutter keeps the title and every line number on the
-// same column, and keeps code and output on one content column. The gutter
-// follows the wrapped layout so continuation rows stay unnumbered.
 function GutteredCode(props: { content: string; filetype: "typescript" | "json"; digits: number }) {
   const theme = useTheme()
   const syntax = useThemes().currentSyntax

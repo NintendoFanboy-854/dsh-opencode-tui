@@ -1,6 +1,5 @@
 /**
- * Shared internal context contract for `src/dsh-adapter/` modules (`T-06`, `T-07`, `T-08`, `T-09`).
- * Keeps parallel M3 tasks 100% type-compatible before `T-09` wires `src/dsh-adapter/index.ts`.
+ * Shared internal context contract for `src/dsh-adapter/` modules.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { CordisTuiBridge, DshTuiPluginConfig, TuiStartupOptions } from '../types.ts'
@@ -24,9 +23,11 @@ export interface DshSseBus {
 }
 
 export interface DshMediaStore {
-  registerBuffer(bytes: Uint8Array, mime: string, pathHint?: string): string
+  registerBuffer(bytes: Uint8Array, mime: string, pathHint?: string, nameHint?: string): string
   registerFilePath(absPath: string, mime?: string): Promise<string | undefined>
-  get(hash: string): { readonly bytes: Uint8Array; readonly mime: string; readonly path?: string } | undefined
+  registerFilePathSync?(absPath: string, mime?: string): string | undefined
+  get(hash: string): { readonly bytes: Uint8Array; readonly mime: string; readonly path?: string; readonly name?: string } | undefined
+  listEntries?(): ReadonlyArray<{ readonly hash: string; readonly bytes: Uint8Array; readonly mime: string; readonly path?: string; readonly name?: string }>
   evict?(hashOrPath: string): boolean
 }
 
@@ -38,6 +39,8 @@ export interface DshAdapterSharedContext {
   getConfig(): DshTuiPluginConfig
   updateConfig(mutator: (draft: Record<string, unknown>) => void): Promise<Record<string, unknown>>
   readonly location: () => DshLocationEnvelope
+  readonly setDirectory?: (nextDirectory: string) => DshLocationEnvelope | Promise<DshLocationEnvelope>
+  readonly originalFetch?: typeof globalThis.fetch
   readonly sse: DshSseBus
   readonly media: DshMediaStore
   readonly idCodec: {

@@ -68,33 +68,33 @@ const KNOWN_KEY_PROVIDERS: ReadonlyArray<{
 }> = [
   {
     integrationID: 'deepseek-official',
-    name: 'DeepSeek API',
+    name: 'DeepSeek 官方 API',
     credentialRef: 'DEEPSEEK_API_KEY',
-    keyLabel: 'DeepSeek API Key',
+    keyLabel: 'DeepSeek 官方 API 密钥',
   },
   {
     integrationID: 'openai',
     name: 'OpenAI',
     credentialRef: 'OPENAI_API_KEY',
-    keyLabel: 'OpenAI API Key',
+    keyLabel: 'OpenAI API 密钥',
   },
   {
     integrationID: 'anthropic',
     name: 'Anthropic',
     credentialRef: 'ANTHROPIC_API_KEY',
-    keyLabel: 'Anthropic API Key',
+    keyLabel: 'Anthropic API 密钥',
   },
   {
     integrationID: 'google',
     name: 'Google Gemini',
     credentialRef: 'GEMINI_API_KEY',
-    keyLabel: 'Google Gemini API Key',
+    keyLabel: 'Google Gemini API 密钥',
   },
   {
     integrationID: 'openrouter',
     name: 'OpenRouter',
     credentialRef: 'OPENROUTER_API_KEY',
-    keyLabel: 'OpenRouter API Key',
+    keyLabel: 'OpenRouter API 密钥',
   },
 ]
 
@@ -148,7 +148,7 @@ function formatAccountIdentityLabel(
   const baseName =
     account.profile?.name?.trim()
     || account.profile?.contact?.trim()
-    || 'DeepSeek Account'
+    || 'DeepSeek 官方账号'
   const walletText = (account.wallets ?? [])
     .filter(w => typeof w.balance === 'string' && w.balance.trim().length > 0)
     .map(w => `${w.currency} ${w.balance}`)
@@ -224,7 +224,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
           ? {
               status: {
                 status: 'needs_auth',
-                message: 'DeepSeek Account session expired. Please sign in again.',
+                message: 'DeepSeek 官方账号登录态已过期，请重新登录。',
               },
             }
           : {}),
@@ -233,12 +233,12 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
     }
     integrations.push({
       id: 'deepseek-account',
-      name: 'DeepSeek Account',
+      name: 'DeepSeek 官方账号',
       methods: [
         {
           id: 'deepseek-oauth',
           type: 'oauth',
-          label: 'DeepSeek Account (Browser / SSH Callback Paste)',
+          label: 'DeepSeek 官方账号（浏览器授权 / SSH 回调粘贴）',
         },
       ],
       connections: accountConnections,
@@ -346,12 +346,12 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
           ...(connector.packageName !== undefined ? { packageName: connector.packageName } : {}),
         },
         methods: hasOauth
-          ? [{ id: 'connector-oauth', type: 'oauth', label: `Authorize ${connector.title}` }]
+          ? [{ id: 'connector-oauth', type: 'oauth', label: `授权 ${connector.title}` }]
           : [
               {
                 id: 'connector-command',
                 type: 'command',
-                label: `Connect ${connector.title}`,
+                label: `连接 ${connector.title}`,
                 command: [defaultOp],
               },
             ],
@@ -379,7 +379,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
           {
             id: 'mcp-oauth',
             type: 'oauth',
-            label: `Sign in to ${srv.name}`,
+            label: `登录并授权 ${srv.name}`,
           },
         ],
         connections,
@@ -433,7 +433,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
   const saveIntegrationKey = async (integrationID: string, rawKey: string, label?: string): Promise<Response> => {
     const trimmedKey = rawKey.trim()
     if (trimmedKey.length === 0) {
-      return errorResponse(400, 'InvalidApiKey', 'API key cannot be empty.')
+      return errorResponse(400, 'InvalidApiKey', 'API 密钥不能为空。')
     }
     const ref = resolveCredentialRefForIntegration(integrationID)
     const credId = `cred_key_${ref}`
@@ -502,7 +502,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
         data: {
           attemptID,
           url,
-          instructions: `Authorize MCP server "${serverName}" in your browser, or paste the loopback redirect URL below.`,
+          instructions: `请在浏览器中完成 MCP 服务 "${serverName}" 授权，或在下方粘贴本地回调地址。`,
           mode: 'auto',
           paste: true,
           time: { created: now, expires },
@@ -537,7 +537,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
         data: {
           attemptID,
           url,
-          instructions: `Complete authorization for ${connector?.title ?? connectorKey} in your browser.`,
+          instructions: `请在浏览器中完成 ${connector?.title ?? connectorKey} 的登录授权。`,
           mode: 'auto',
           paste: true,
           time: { created: now, expires },
@@ -570,8 +570,8 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
 
     const instructions =
       isSsh && sshTunnel !== null
-        ? `Remote SSH/headless session detected. Forward the loopback callback port with "${sshTunnel}", or open the link in your local browser and paste the full http://127.0.0.1:<port>/oauth/callback?code=...&state=... redirect URL below.`
-        : 'Complete DeepSeek Account sign-in in your browser. If your browser runs on another machine, paste the full http://127.0.0.1:<port>/oauth/callback?... redirect URL below.'
+        ? `检测到远程 SSH / 无桌面环境。请执行 "${sshTunnel}" 转发本地回调端口，或在本地浏览器打开授权链接并在下方粘贴完整的 http://127.0.0.1:<port>/oauth/callback?code=...&state=... 回调地址。`
+        : '请在浏览器中完成 DeepSeek 官方账号登录。若浏览器运行在其他设备上，请在下方粘贴完整的 http://127.0.0.1:<port>/oauth/callback?... 回调地址。'
 
     const attemptID =
       typeof rawAttempt?.id === 'string' && rawAttempt.id.startsWith('con_')
@@ -604,7 +604,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
         instructions,
         mode: 'auto',
         paste: true,
-        ...(sshTunnel !== null ? { notice: `SSH port forwarding command: ${sshTunnel}` } : {}),
+        ...(sshTunnel !== null ? { notice: `SSH 端口转发命令：${sshTunnel}` } : {}),
         time: { created: now, expires },
       },
     })
@@ -625,7 +625,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
       if (tracked?.completed || srv?.state === 'connected') {
         statusPayload = { status: 'complete', time }
       } else if (srv?.state === 'failed') {
-        statusPayload = { status: 'failed', message: srv.lastError ?? 'MCP authorization failed', time }
+        statusPayload = { status: 'failed', message: srv.lastError ?? 'MCP 授权失败', time }
       } else if (now > time.expires) {
         statusPayload = { status: 'expired', time }
       } else {
@@ -661,7 +661,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
       const msg =
         shared.bridge.state.inlineErrors?.oauth
         ?? shared.bridge.state.inlineErrors?.account
-        ?? (phase === 'cancelled' || tracked?.cancelled ? 'Authorization cancelled' : 'Authorization failed')
+        ?? (phase === 'cancelled' || tracked?.cancelled ? '已取消授权' : '登录授权失败')
       statusPayload = { status: 'failed', message: msg, time }
     } else {
       statusPayload = { status: 'pending', time }
@@ -678,7 +678,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
     const body = await readJsonBody(request)
     const rawCodeOrUrl = typeof body.code === 'string' ? body.code.trim() : ''
     if (rawCodeOrUrl.length === 0) {
-      return errorResponse(400, 'OAuthCallbackInvalid', 'Please paste the browser redirect URL (/oauth/callback?code=...&state=...).')
+      return errorResponse(400, 'OAuthCallbackInvalid', '请粘贴浏览器回调地址（/oauth/callback?code=...&state=...）。')
     }
 
     const tracked = oauthAttempts.get(attemptID)
@@ -897,7 +897,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
         created: now,
         expires,
         status: 'pending',
-        message: `Connecting ${connectorKey}`,
+        message: `正在连接 ${connectorKey}`,
       }
       commandAttempts.set(attemptID, entry)
       void Promise.resolve(shared.bridge.runConnectorAccountOperation?.(connectorKey))
@@ -926,7 +926,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
           tracked === undefined
             ? { status: 'expired', time }
             : tracked.status === 'failed'
-              ? { status: 'failed', message: tracked.message ?? 'Connector command failed', time }
+              ? { status: 'failed', message: tracked.message ?? '连接器命令执行失败', time }
               : tracked.status === 'complete'
                 ? { status: 'complete', time }
                 : { status: 'pending', ...(tracked.message !== undefined ? { message: tracked.message } : {}), time }

@@ -25,7 +25,6 @@ import { copy, copyOnSelectRelease } from "../util/selection"
 export type DialogSize = "medium" | "large" | "xlarge"
 
 export const DIALOG_INSET = 3
-// List rows reserve a 1-cell gutter for the ▌ bar / ● marker.
 export const DIALOG_LIST_INSET = DIALOG_INSET + 1
 
 export function dialogWidth(size: DialogSize) {
@@ -38,7 +37,6 @@ export function Dialog(
   props: ParentProps<{
     size?: DialogSize
     centered?: boolean
-    /** Raise the dialog when its content does not fit below the usual top gap, so none of it is cut. */
     fit?: boolean
     onClose: () => void
   }>,
@@ -49,9 +47,6 @@ export function Dialog(
   const renderer = useRenderer()
   const [contentHeight, setContentHeight] = createSignal(0)
   let content: BoxRenderable | undefined
-  // The content's height does not depend on the gap, so measuring it settles in one frame. The box's last row is
-  // its own bottom padding, which the usual gap already cuts on short terminals; only the rows above it have to fit.
-  // A tightly spaced dialog has no padding rows, so nothing is left over.
   const trailing = () => (dialog.tight ? 0 : 1)
   const topGap = () => {
     if (props.centered) return 0
@@ -61,8 +56,6 @@ export function Dialog(
   const measure = () => {
     if (!content || content.isDestroyed) return setContentHeight(0)
     setContentHeight(content.height)
-    // Once there is no gap left to give, drop the dialog's own vertical spacing before any row is cut. It stays
-    // tight until the terminal resizes, so the layout cannot flip back and forth.
     if (props.fit && content.height > dimensions().height) dialog.setTight(true)
   }
   createEffect(() => {
@@ -103,8 +96,6 @@ export function Dialog(
           }}
           onSizeChange={measure}
           onMouseUp={(e: { stopPropagation(): void }) => {
-            // A selection release must bubble up to the copy-on-select handler in
-            // DialogProvider; the backdrop's dismiss flag keeps it from closing the dialog.
             if (renderer.getSelection()?.getSelectedText()) return
             dismiss = false
             e.stopPropagation()
@@ -128,7 +119,6 @@ export function DialogHeader(
     closeLabel?: string
     onClose?: () => void
     gap?: number
-    /** Muted line below the title. Shown only under the "new-designs" experiment. */
     description?: string
   }>,
 ) {
@@ -144,7 +134,7 @@ export function DialogHeader(
       )}
       {props.children}
       <text fg={theme.text.muted} flexShrink={0} onMouseUp={() => (props.onClose ?? dialog.clear)()}>
-        {props.closeLabel ?? "esc"}
+        {props.closeLabel ?? "关闭 esc"}
       </text>
     </box>
   )
@@ -160,36 +150,21 @@ export function DialogHeader(
   )
 }
 
-/**
- * Standard dialog layout: header, body and an optional footer, one blank row between
- * each and one blank row at the bottom, with the shared side padding.
- */
 export function DialogLayout(
   props: ParentProps<{
     id?: string
-    /** Usually a `DialogHeader`. */
     header: JSX.Element
-    /** Rendered as a `DialogFooter`. */
     footer?: DialogFooterProps
-    /** Footer shown while the "new-designs" experiment is off. Remove when the experiment graduates. */
     legacyFooter?: JSX.Element
-    /** A `DialogButtons` row, shown in place of the footer in both designs. */
     buttons?: JSX.Element
-    /** Side padding in cells. Defaults to DIALOG_INSET. */
     inset?: number
-    /**
-     * Blank rows between the body and the footer under the "new-designs" experiment. Defaults to 1.
-     * 0 lets a raised `DialogBleed` body meet the footer band.
-     */
     footerGap?: number
-    /** Fill the parent's height, keeping the footer at the bottom. */
     grow?: boolean
   }>,
 ) {
   const dialog = useDialog()
   const inset = () => props.inset ?? DIALOG_INSET
   const newDesigns = useNewDesigns()
-  // A tightly spaced dialog drops its own padding and inter-block gaps; every other dialog keeps them.
   const tight = () => dialog.tight
   const footerGap = () => (newDesigns() && props.footer && props.buttons === undefined ? (props.footerGap ?? 1) : 1)
   return (
@@ -226,10 +201,6 @@ export function DialogLayout(
 
 export type DialogButton = { label: string; run: () => void }
 
-/**
- * A right-aligned row of buttons; the active one is highlighted. Arrow keys and Enter are bound by the dialog.
- * `hints` are extra key actions, shown on the left.
- */
 export function DialogButtons(props: {
   buttons: DialogButton[]
   active: number
@@ -247,7 +218,6 @@ export function DialogButtons(props: {
   return (
     <box flexDirection="row" justifyContent={hints().length > 0 ? "space-between" : "flex-end"}>
       <Show when={hints().length > 0}>
-        {/* Hint items pad one cell for hover, so pull them back to line up with the body. */}
         <box flexDirection="row" marginLeft={-1}>
           <For each={hints()}>{(action) => <DialogFooterItem action={action} variant="secondary" />}</For>
         </box>
@@ -273,7 +243,6 @@ export function DialogButtons(props: {
   )
 }
 
-/** Stretches a raised band inside a `DialogLayout` across the side padding; its content re-applies `DIALOG_INSET`. */
 export function DialogBleed(props: ParentProps) {
   return (
     <box marginLeft={-DIALOG_INSET} marginRight={-DIALOG_INSET}>
@@ -284,20 +253,13 @@ export function DialogBleed(props: ParentProps) {
 
 export type DialogFooterAction = {
   title: string
-  /** Literal key label, e.g. "enter". */
   key?: string
-  /** Keymap command id whose first shortcut is shown when `key` is not set. The action hides when it has no shortcut. */
   command?: string
   onTrigger?: () => void
   disabled?: boolean
-  /** Overrides the title and key color, e.g. for a "copied ✓" confirmation. */
   color?: RGBA
 }
 
-/**
- * Alignment separates scope: `secondary` holds dialog-level actions on the left, `primary` holds actions
- * on the selected item (or the dialog's main action) on the right.
- */
 export type DialogFooterActions = {
   secondary?: DialogFooterAction[]
   primary?: DialogFooterAction[]
@@ -305,7 +267,6 @@ export type DialogFooterActions = {
 
 export type DialogFooterProps = ParentProps<{
   actions?: DialogFooterActions
-  /** Side padding in cells, e.g. DIALOG_INSET or DIALOG_LIST_INSET. Omit when the parent already pads. */
   inset?: number
 }>
 
@@ -324,10 +285,7 @@ export function DialogFooter(props: DialogFooterProps) {
   const secondary = () => resolve(props.actions?.secondary)
   const primary = () => resolve(props.actions?.primary)
   const content = children(() => props.children)
-  // The raised band bleeds across the parent's DIALOG_INSET padding and the layout's bottom row,
-  // so it spans the dialog edge to edge and sits flush with its bottom.
   const band = () => newDesigns() && (secondary().length > 0 || primary().length > 0 || content.toArray().length > 0)
-  // Hoverable actions carry one cell of padding on each side; the band gives that cell back so labels keep their column.
   const bandInset = () => DIALOG_INSET + (props.inset ?? 0) - 1
   return (
     <box
@@ -348,7 +306,6 @@ export function DialogFooter(props: DialogFooterProps) {
         flexDirection={narrow() ? "column" : "row"}
         gap={narrow() || newDesigns() ? 0 : 2}
         columnGap={newDesigns() && !narrow() ? 1 : undefined}
-        // Under new designs the primary group keeps its width and the secondary group wraps instead of overlapping.
         flexWrap={newDesigns() ? "wrap" : undefined}
         flexShrink={newDesigns() ? 1 : undefined}
         minWidth={newDesigns() ? 0 : undefined}
@@ -453,8 +410,8 @@ function init() {
     commands: [
       {
         bind: "escape",
-        title: "Close dialog",
-        group: "Dialog",
+        title: "关闭对话框",
+        group: "对话框",
         run: () => {
           if (renderer.getSelection()) {
             renderer.clearSelection()
@@ -468,8 +425,8 @@ function init() {
       },
       {
         bind: "ctrl+c",
-        title: "Close dialog",
-        group: "Dialog",
+        title: "关闭对话框",
+        group: "对话框",
         run: () => {
           if (renderer.getSelection()) {
             renderer.clearSelection()
@@ -597,8 +554,6 @@ export function DialogProvider(props: ParentProps) {
             centered={value.centered}
             fit={value.fit}
           >
-            {/* Render each entry once: inserting the element function directly would re-run it, remounting
-                the dialog with fresh state, whenever a signal it reads at its root (e.g. a top-level <Show>) changes. */}
             <Show when={value.stack.at(-1)} keyed>
               {(item) => item.element()}
             </Show>

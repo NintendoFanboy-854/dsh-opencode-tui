@@ -47,13 +47,13 @@ export function executeCallSummary(call: ExecuteCall) {
 
 export function webSearchProviderName(provider: unknown) {
   if (typeof provider !== "string" || !provider) return ""
-  if (provider === "opencode") return "OpenCode"
+  if (provider === "opencode" || provider === "deepseek") return "DeepSeek"
   return `${provider[0].toUpperCase()}${provider.slice(1)}`
 }
 
 export function webSearchProviderLabel(provider: unknown) {
   const name = webSearchProviderName(provider)
-  return name ? `Web Search via ${name}` : "Web Search"
+  return name ? `网页搜索 (${name})` : "网页搜索"
 }
 
 export function toolDisplayMetadata(state: unknown): Record<string, unknown> {

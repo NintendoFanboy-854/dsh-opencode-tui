@@ -9,8 +9,8 @@
  */
 
 import path from 'node:path'
-import type { Context } from '@deepseek-ai/cordis'
-import { parseCmdline } from '@deepseek-ai/dsh-cmdline'
+import { Context } from '@deepseek-ai/cordis'
+import { parseCmdline, provideCmdline } from '@deepseek-ai/dsh-cmdline'
 import z from '@deepseek-ai/schemastery'
 import { createCliRenderer, type CliRenderer } from '@opentui/core'
 import { Command } from 'commander'
@@ -32,6 +32,7 @@ import type {
   CollaborationMode,
   CordisTuiBridge,
   DshTuiPluginConfig,
+  ConfigThemeName,
   ThemeModeName,
   ThemeName,
   TuiStartupOptions,
@@ -48,9 +49,10 @@ export {
   type MountedUpstreamOpenCodeTui,
 } from './dsh-adapter/index.ts'
 
-const CLI_VERSION = '0.8.0'
+const CLI_VERSION = '0.9.0'
 
-const VALID_THEMES: readonly ThemeName[] = [
+const VALID_THEMES: readonly ConfigThemeName[] = [
+  'deepseek',
   'opencode',
   'tokyonight',
   'catppuccin',
@@ -61,6 +63,31 @@ const VALID_THEMES: readonly ThemeName[] = [
 
 const VALID_MODES: readonly ThemeModeName[] = ['dark', 'light']
 const VALID_LOCALES: readonly UiLocale[] = ['zh-CN', 'en-US']
+
+export function normalizeCliPermissionPreset(rawMode: string | undefined): string | undefined {
+  const clean = rawMode?.trim()
+  if (!clean) return undefined
+  const lower = clean.toLowerCase()
+  if (
+    lower === 'bypass'
+    || lower === 'yolo'
+    || lower === 'bypasspermissions'
+    || lower === 'bypass-permissions'
+    || lower === 'allow-all'
+    || lower === 'unrestricted'
+    || lower === 'full-access'
+    || lower === 'danger-full-access'
+  ) {
+    return 'danger-full-access'
+  }
+  if (lower === 'plan-only' || lower === 'readonly' || lower === 'read-only') {
+    return 'read-only'
+  }
+  if (lower === 'default' || lower === 'ask' || lower === 'workspace-write') {
+    return 'workspace-write'
+  }
+  return clean
+}
 
 export const name = 'dsh-opencode-tui'
 
@@ -76,9 +103,9 @@ export const inject: string[] = [
 
 const rawConfigSchema = z.object({
   themeName: z
-    .union(['opencode', 'tokyonight', 'catppuccin', 'dracula', 'gruvbox', 'nord'])
-    .default('opencode')
-    .description('Built-in color theme identifier')
+    .union(['deepseek', 'opencode', 'tokyonight', 'catppuccin', 'dracula', 'gruvbox', 'nord'])
+    .default('deepseek')
+    .description('内置配色主题标识')
     .volatile(),
   theme: z
     .union(['dark', 'light'])
@@ -178,8 +205,12 @@ export async function destroyCliRendererSafely(
   }
 }
 
-function isValidThemeName(candidate: string): candidate is ThemeName {
+function isValidThemeName(candidate: string): candidate is ConfigThemeName {
   return (VALID_THEMES as readonly string[]).includes(candidate)
+}
+
+function toBridgeThemeName(candidate: ConfigThemeName): ThemeName {
+  return candidate === 'deepseek' ? 'opencode' : candidate
 }
 
 function isValidThemeMode(candidate: string): candidate is ThemeModeName {
@@ -253,9 +284,9 @@ export function bindLiveVolatileTuiSettings(
       liveCfg.themeName !== lastLiveSnapshot.themeName ||
       liveCfg.theme !== lastLiveSnapshot.theme
     if (themeChanged) {
-      const targetThemeName =
+      const targetThemeName: ThemeName =
         liveCfg.themeName && isValidThemeName(liveCfg.themeName)
-          ? liveCfg.themeName
+          ? toBridgeThemeName(liveCfg.themeName)
           : activeBridge.state.themeName
       const targetThemeMode =
         liveCfg.theme && isValidThemeMode(liveCfg.theme)
@@ -404,27 +435,27 @@ export function parseTuiCliOptions(
   let parsedStartup: TuiStartupOptions | undefined
 
   const program = new Command('dsh-tui')
-    .version(CLI_VERSION, '-v, --version', 'Output the version number')
-    .description('Interactive terminal user interface for deepseek-harness')
-    .option('-r, --resume <id>', 'Resume an existing session by session ID')
-    .option('--cwd <dir>', 'Working directory for newly created sessions')
+    .version(CLI_VERSION, '-v, --version', '显示版本号')
+    .description('DeepSeek Harness 交互式终端界面')
+    .option('-r, --resume <id>', '按会话 ID 恢复已有会话')
+    .option('--cwd <dir>', '新建会话的工作目录')
     .option(
       '--theme-name <name>',
-      'Color theme name (opencode, tokyonight, catppuccin, dracula, gruvbox, nord)',
+      '配色主题名称 (deepseek, tokyonight, catppuccin, dracula, gruvbox, nord)',
     )
     .option(
       '--theme <modeOrName>',
-      'Theme color mode (dark or light) or theme name (opencode, tokyonight, catppuccin, dracula, gruvbox, nord)',
+      '配色亮暗模式 (dark / light) 或主题名称 (deepseek, tokyonight, catppuccin, dracula, gruvbox, nord)',
     )
-    .option('--locale <locale>', 'UI display locale (zh-CN or en-US)')
-    .option('--port <port>', 'Loopback OAuth callback port (1-65535, or 0 for ephemeral)')
-    .option('-m, --model <spec>', 'Initial model or provider/model identifier')
-    .option('--effort <level>', 'Initial reasoning effort level')
+    .option('--locale <locale>', '界面显示语言 (zh-CN 或 en-US)')
+    .option('--port <port>', '本地回环 OAuth 回调端口 (1-65535，0 为临时端口)')
+    .option('-m, --model <spec>', '初始模型或 provider/model 标识')
+    .option('--effort <level>', '初始推理强度等级')
     .option(
       '--permission-mode <preset>',
-      'Initial permission preset (read-only, workspace-write, danger-full-access)',
+      '初始沙盒权限预设 (read-only, workspace-write, danger-full-access, full-access, yolo)',
     )
-    .argument('[prompt...]', 'Optional initial prompt words submitted after startup')
+    .argument('[prompt...]', '启动后自动提交的初始提示词')
     .action((promptWords: string[], opts: RawCmdlineFlagValues) => {
       if (opts.themeName !== undefined && !isValidThemeName(opts.themeName)) {
         program.error(
@@ -432,7 +463,7 @@ export function parseTuiCliOptions(
         )
       }
 
-      let cliThemeName: ThemeName | undefined =
+      let cliThemeName: ConfigThemeName | undefined =
         opts.themeName !== undefined && isValidThemeName(opts.themeName)
           ? opts.themeName
           : undefined
@@ -474,11 +505,11 @@ export function parseTuiCliOptions(
         opts.locale && isValidLocale(opts.locale)
           ? opts.locale
           : (plainConfig.locale ?? 'zh-CN')
-      const resolvedThemeName: ThemeName | undefined = cliThemeName ?? plainConfig.themeName
+      const resolvedThemeName: ConfigThemeName | undefined = cliThemeName ?? plainConfig.themeName
       const resolvedThemeMode: ThemeModeName | undefined = cliThemeMode ?? plainConfig.theme
       const cleanModel = opts.model?.trim()
       const cleanEffort = opts.effort?.trim()
-      const cleanPermissionMode = opts.permissionMode?.trim()
+      const cleanPermissionMode = normalizeCliPermissionPreset(opts.permissionMode)
 
       parsedStartup = {
         cwd: resolvedCwd,
@@ -496,6 +527,27 @@ export function parseTuiCliOptions(
 
   parseCmdline(ctx, program)
   return parsedStartup
+}
+
+export function parseStartupCliArgs(
+  ctxOrArgs: Context | readonly string[],
+  config?: DshTuiPluginConfig,
+): TuiStartupOptions | undefined {
+  if (Array.isArray(ctxOrArgs)) {
+    const cliCtx = new Context()
+    provideCmdline(cliCtx, {
+      args: [...ctxOrArgs],
+      exit: () => {},
+      ready: {
+        onReady: (fn) => {
+          fn()
+          return () => {}
+        },
+      },
+    })
+    return parseTuiCliOptions(cliCtx, config)
+  }
+  return parseTuiCliOptions(ctxOrArgs as Context, config)
 }
 
 export function apply(ctx: Context, config?: DshTuiPluginConfig): void {

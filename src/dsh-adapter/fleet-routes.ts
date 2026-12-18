@@ -117,12 +117,12 @@ function mapMcpRowToServer(row: McpServerRow, locallyDisabled: ReadonlySet<strin
   } else if (row.state === 'authorizing' || (hasOauth && row.state !== 'failed')) {
     status = {
       status: 'needs_auth',
-      error: row.lastError ?? 'Sign in required to connect this MCP server.',
+      error: row.lastError ?? '连接此 MCP 服务需要先完成登录授权。',
     }
   } else if (row.state === 'failed') {
     status = {
       status: 'failed',
-      error: row.lastError ?? 'MCP server connection failed.',
+      error: row.lastError ?? 'MCP 服务连接失败。',
     }
   } else {
     status = { status: 'disabled' }
@@ -308,6 +308,17 @@ function collectFeedbackRatings(shared: DshAdapterSharedContext): Record<string,
 function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDescriptor[] {
   const out: RenderedImageDescriptor[] = []
   const seen = new Set<string>()
+  const seenUris = new Set<string>()
+  const seenPaths = new Set<string>()
+
+  const pushUnique = (desc: RenderedImageDescriptor): void => {
+    const normPath = desc.hostPath ? path.resolve(desc.hostPath) : undefined
+    if (desc.uri && seenUris.has(desc.uri)) return
+    if (normPath && seenPaths.has(normPath)) return
+    if (desc.uri) seenUris.add(desc.uri)
+    if (normPath) seenPaths.add(normPath)
+    out.push(desc)
+  }
 
   const registerTranscriptImage = (img: TranscriptImageItem, titleFallback: string): void => {
     if (img.offloaded === true) return
@@ -319,8 +330,11 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
     if (img.pngBytes !== undefined && img.pngBytes.byteLength > 0) {
       const hash = shared.media.registerBuffer(img.pngBytes, mime, img.hostPath)
       uri = `media:${hash}`
+    } else if (img.hostPath !== undefined) {
+      const hash = shared.media.registerFilePathSync?.(img.hostPath, mime)
+      if (hash) uri = `media:${hash}`
     }
-    out.push({
+    pushUnique({
       id: img.id,
       title: img.name || titleFallback,
       mime,
@@ -341,8 +355,11 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
     if (preview.pngBytes !== undefined && preview.pngBytes.byteLength > 0) {
       const hash = shared.media.registerBuffer(preview.pngBytes, mime, preview.hostPath)
       uri = `media:${hash}`
+    } else if (preview.hostPath !== undefined) {
+      const hash = shared.media.registerFilePathSync?.(preview.hostPath, mime)
+      if (hash) uri = `media:${hash}`
     }
-    out.push({
+    pushUnique({
       id: preview.id,
       title: preview.title,
       mime,
@@ -368,13 +385,31 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
     const key = deliv.hostPath ?? deliv.path
     if (seen.has(key)) continue
     seen.add(key)
-    out.push({
+    const mime = deliv.displayPath.toLowerCase().endsWith('.jpg') || deliv.displayPath.toLowerCase().endsWith('.jpeg')
+      ? 'image/jpeg'
+      : (deliv.displayPath.toLowerCase().endsWith('.webp') ? 'image/webp' : 'image/png')
+    const targetPath = deliv.hostPath ?? deliv.path
+    const hash = targetPath ? shared.media.registerFilePathSync?.(targetPath, mime) : undefined
+    if (hash) seen.add(`media:${hash}`)
+    pushUnique({
       id: `deliverable:${deliv.callId}:${deliv.displayPath}`,
       title: deliv.displayPath,
-      mime: deliv.displayPath.toLowerCase().endsWith('.jpg') || deliv.displayPath.toLowerCase().endsWith('.jpeg')
-        ? 'image/jpeg'
-        : (deliv.displayPath.toLowerCase().endsWith('.webp') ? 'image/webp' : 'image/png'),
+      mime,
+      ...(hash !== undefined ? { uri: `media:${hash}` } : {}),
       ...(deliv.hostPath !== undefined ? { hostPath: deliv.hostPath } : {}),
+    })
+  }
+
+  for (const entry of shared.media.listEntries?.() ?? []) {
+    if (!entry.mime.startsWith('image/')) continue
+    const mediaUri = `media:${entry.hash}`
+    pushUnique({
+      id: mediaUri,
+      title: entry.name || (entry.path ? path.basename(entry.path) : `图像 ${entry.hash.slice(0, 10)}`),
+      mime: entry.mime,
+      uri: mediaUri,
+      ...(entry.path !== undefined ? { hostPath: entry.path } : {}),
+      bytes: entry.bytes.byteLength,
     })
   }
 
@@ -408,7 +443,16 @@ function resolvePermissionPresetName(
   if (lower === 'plan-only' || lower === 'readonly' || lower === 'read-only') {
     return 'read-only'
   }
-  if (lower === 'bypass' || lower === 'full-access' || lower === 'danger-full-access') {
+  if (
+    lower === 'bypass'
+    || lower === 'yolo'
+    || lower === 'bypasspermissions'
+    || lower === 'bypass-permissions'
+    || lower === 'allow-all'
+    || lower === 'unrestricted'
+    || lower === 'full-access'
+    || lower === 'danger-full-access'
+  ) {
     return 'danger-full-access'
   }
   return clean
@@ -1155,7 +1199,7 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
       marketError: fleet?.marketError ?? null,
       presets: state.availablePresets ?? [],
       activePreset: state.activePreset ?? 'default',
-      presetLocked: Boolean(state.presetLocked),
+      presetLocked: Boolean(state.presetLocked) || (state.transcript?.some((m) => m?.kind === 'user') ?? false),
       permissionMode: state.permissionPreset ?? 'workspace-write',
       permissionPresetOptions: state.permissionPresetOptions ?? [],
       registeredToolNames: state.registeredToolNames ?? [],
@@ -1181,13 +1225,15 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
       let stateOverrides: { readonly marketPlugins?: readonly PluginMarketRow[] } | undefined
 
       switch (action) {
-        case 'setPermissionMode': {
+        case 'setPermissionMode':
+        case 'setPermissionPreset': {
           const preset =
             (typeof payload.mode === 'string' ? payload.mode : undefined)
             ?? (typeof payload.preset === 'string' ? payload.preset : undefined)
-            ?? (typeof payload.permissionMode === 'string' ? payload.permissionMode : '')
+            ?? (typeof payload.permissionMode === 'string' ? payload.permissionMode : undefined)
+            ?? (typeof payload.permissionPreset === 'string' ? payload.permissionPreset : '')
           if (preset.trim().length === 0) {
-            return errorResponse(400, 'BadRequest', 'setPermissionMode requires a non-empty mode/preset.')
+            return errorResponse(400, 'BadRequest', `${action} requires a non-empty mode/preset.`)
           }
           const resolvedPreset = resolvePermissionPresetName(
             preset,
@@ -1199,7 +1245,11 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
           if (typeof permErr === 'string' && permErr.length > 0) {
             return errorResponse(400, 'PermissionPresetError', permErr)
           }
-          resultData = { permissionMode: shared.bridge.state.permissionPreset ?? resolvedPreset }
+          const effectivePreset = shared.bridge.state.permissionPreset ?? resolvedPreset
+          resultData = {
+            permissionMode: effectivePreset,
+            permissionPreset: effectivePreset,
+          }
           break
         }
 
@@ -1366,8 +1416,15 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
             ?? (typeof payload.archivePath === 'string' ? payload.archivePath : '')
           shared.bridge.clearInlineError?.('prompt')
           await shared.bridge.importDeepseekChatArchive?.(archivePath.trim())
-          const err = shared.bridge.state.inlineErrors?.prompt
-          if (typeof err === 'string' && err.length > 0) return errorResponse(400, 'ImportError', err)
+          const rawErr = shared.bridge.state.inlineErrors?.prompt
+          if (typeof rawErr === 'string' && rawErr.length > 0) {
+            const localizedErr = /manifest\.json|conversations\.json/i.test(rawErr)
+              ? '导入失败：归档中缺少 manifest.json 或 conversations.json 清单文件'
+              : /not a zip|invalid zip|end of central directory|corrupt/i.test(rawErr)
+                ? '导入失败：文件不是有效的 DeepSeek .zip 导出归档'
+                : rawErr
+            return errorResponse(400, 'ImportError', localizedErr)
+          }
           resultData = { imported: true }
           break
         }

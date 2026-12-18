@@ -7,7 +7,6 @@ import { modelPreferenceKey } from "../model-preference"
 import { DialogSelect } from "../ui/dialog-select"
 import { FavoriteMarker, ModelDetail, isFreeModel, prioritizeFavorites } from "./model-options"
 
-/** Model picker for users without a connected provider, under the "new-designs" experiment. */
 export function DialogFreeModels(props: {
   onSelect: (providerID: string, modelID: string) => void
   onConnect: () => void
@@ -16,7 +15,6 @@ export function DialogFreeModels(props: {
   const data = useData()
   const location = useLocation()
   const [query, setQuery] = createSignal("")
-  // Favoriting does not reorder the list until the dialog is reopened.
   const favoritePriority = new Set(local.model.favorite().map(modelPreferenceKey))
   const recentRank = new Map(local.model.recent().map((item, index) => [modelPreferenceKey(item), index]))
   const isFavorite = (value: { providerID: string; modelID: string } | undefined) =>
@@ -42,7 +40,6 @@ export function DialogFreeModels(props: {
         fuzzysort.go(needle, all, { key: "title" }).map((item) => item.obj),
         favoritePriority,
       )
-    // Favorites first, then most recently used, then the server's order.
     const rank = (option: (typeof all)[number]) => recentRank.get(modelPreferenceKey(option.value)) ?? Infinity
     return prioritizeFavorites(
       all.toSorted((a, b) => rank(a) - rank(b)),
@@ -52,19 +49,20 @@ export function DialogFreeModels(props: {
 
   return (
     <DialogSelect
-      title="Free models"
-      description="Connect a provider for access to more models"
+      title="切换模型"
+      description="登录 DeepSeek 账号或配置密钥以解锁全部模型"
+      placeholder="搜索模型或提供商…"
       options={options()}
       actions={[
         {
           command: "model.dialog.provider",
-          title: "connect provider",
+          title: "配置密钥",
           selection: "none",
           onTrigger: props.onConnect,
         },
         {
           command: "model.dialog.favorite",
-          title: (option) => (isFavorite(option?.value) ? "unfavorite" : "favorite"),
+          title: (option) => (isFavorite(option?.value) ? "取消收藏" : "收藏"),
           onTrigger: (option) => local.model.toggleFavorite(option.value),
         },
       ]}

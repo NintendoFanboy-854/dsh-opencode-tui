@@ -13,10 +13,10 @@ type ProjectedFile = Readonly<
 >
 
 function attachmentKind(uri: string) {
-  if (uri.startsWith("data:image/")) return "Image"
+  if (uri.startsWith("data:image/")) return "图片"
   if (uri.startsWith("data:application/pdf;")) return "PDF"
   // A pasted local video stays a file until the prompt is sent.
-  if (uri.startsWith("data:video/") || /^file:.*\.(mp4|mov|m4v)$/i.test(uri)) return "Video"
+  if (uri.startsWith("data:video/") || /^file:.*\.(mp4|mov|m4v)$/i.test(uri)) return "视频"
   return undefined
 }
 
@@ -78,10 +78,10 @@ export function deduplicateVisibleImages<T extends ProjectedFile>(files: readonl
 
 export function promptAttachmentLabel(files: readonly PromptFile[] | undefined, file: PromptFileIdentity) {
   const kind = attachmentKind(file.uri)
-  if (!kind) throw new Error(`Unsupported inline attachment: ${file.uri}`)
+  if (!kind) throw new Error(`不支持的内联附件：${file.uri}`)
   const metadata = attachmentMetadata(file)
   const existing =
-    kind === "Image"
+    kind === "图片"
       ? files?.find(
           (candidate) =>
             candidate.uri === file.uri && attachmentMetadata(candidate) === metadata && candidate.mention?.text,
@@ -89,7 +89,8 @@ export function promptAttachmentLabel(files: readonly PromptFile[] | undefined, 
       : undefined
   if (existing) return existing
 
-  const pattern = new RegExp(`^\\[${kind} (\\d+)\\]$`)
+  const legacy = kind === "图片" ? "|Image" : kind === "视频" ? "|Video" : ""
+  const pattern = new RegExp(`^\\[(?:${kind}${legacy}) (\\d+)\\]$`)
   const count =
     files?.reduce((highest, candidate) => {
       const match = candidate.mention?.text.match(pattern)

@@ -8,12 +8,11 @@ import {
 } from "@opentui/core"
 import { useRenderer } from "@opentui/solid"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
-import { batch, createEffect, createMemo, createResource, createSignal, on, onCleanup, Show } from "solid-js"
+import { batch, createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js"
 import { useConfig } from "../config"
 import { useData } from "../context/data"
 import { Keymap } from "../context/keymap"
 import { InteractivityProvider } from "../context/interactivity"
-import { useSessionTerminals } from "../context/session-terminals"
 import { usePromptRef } from "../context/prompt"
 import { usePanel } from "../context/panel"
 import { useStorage } from "../context/storage"
@@ -24,17 +23,14 @@ import { clampSessionPaneWidth, SESSION_SIDEBAR_WIDTH } from "../ui/layout"
 import { createPaneResize } from "../ui/pane-resize"
 import { PaneResizeHandle } from "../ui/pane-resize-handle"
 import { useToast } from "../ui/toast"
-import { TerminalPane } from "./terminal-pane"
 import { PanelHost } from "./panel-host"
 import { useMedia } from "../context/media"
 
 export function SessionFrame(props: { sessionID: string; verticalTabsWidth: number }) {
-  const sessions = useSessionTerminals()
   const prompt = usePromptRef()
   const config = useConfig()
   const data = useData()
   const toast = useToast()
-  const terminalError = () => toast.show({ variant: "error", message: "Unable to load terminal" })
   const renderer = useRenderer()
   const dimensions = useTerminalDimensions()
   const panels = usePanel()
@@ -71,38 +67,20 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
   const [sidebarOpen, setSidebarOpen] = createSignal(false)
   const [sessionWidth, setSessionWidth] = createSignal<number>()
   const [activePane, setActivePane] = createSignal<"session" | "right">("session")
-  const [restoreTerminalFocus, setRestoreTerminalFocus] = createSignal(false)
-  let focusTerminal: (() => void) | undefined
-  let showTerminals: (() => void) | undefined
   let sessionScroll: ScrollBoxRenderable | undefined
   let sessionNode: BoxRenderable | undefined
   let rightNode: BoxRenderable | undefined
   let panelNode: BoxRenderable | undefined
-  createResource(
-    () => (sessions.available() ? props.sessionID : undefined),
-    (sessionID) => sessions.refresh(sessionID).catch(() => undefined),
-  )
-  const session = () => sessions.get(props.sessionID)
-  const selectedTerminal = () => {
-    if (!sessions.available()) return
-    const value = session()
-    return value.terminals.find((terminal) => terminal.id === value.selectedTerminalID)
-  }
+
   const activePanel = createMemo(() => {
     const current = panels.current()
     if (current?.sessionID === props.sessionID) return current
   })
   const fullscreen = () => activePanel() !== undefined && panels.presentation() === "fullscreen"
   createEffect(
-    on([activePanel, () => selectedTerminal()?.id], ([panel, terminal], previous) => {
-      if (panel && panel !== previous?.[0]) {
+    on(activePanel, (panel, previous) => {
+      if (panel && panel !== previous) {
         setSidebarOpen(false)
-        if (terminal) void sessions.selectTerminal(props.sessionID, null).catch(toast.error)
-        return
-      }
-      if (terminal && terminal !== previous?.[1]) {
-        setSidebarOpen(false)
-        if (panel) panels.close()
       }
     }),
   )
@@ -115,7 +93,6 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
   const rightPane = createMemo(() => {
     if (activePanel()) return "panel"
     if (sidebarOpen() && sidebarVisible()) return "sidebar"
-    if (selectedTerminal()) return "terminal"
     if (sidebarVisible()) return "sidebar"
   })
   const toggleSidebar = () => {
@@ -128,7 +105,6 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
         .catch(toast.error)
       setSidebarOpen(!visible)
       if (!visible && activePanel()) panels.close()
-      if (!visible && selectedTerminal()) void sessions.selectTerminal(props.sessionID, null).catch(toast.error)
     })
   }
   const focusSession = () => {
@@ -142,9 +118,7 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
     setActivePane("right")
     if (activePanel()) {
       panelNode?.focus()
-      return
     }
-    focusTerminal?.()
   }
   const onFocused = () => {
     const current = renderer.currentFocusedRenderable
@@ -157,27 +131,22 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
     if (fullscreen()) focusRightPane()
   })
   createEffect(() => {
-    if (rightPane() !== "terminal" && rightPane() !== "panel") setActivePane("session")
+    if (rightPane() !== "panel") setActivePane("session")
   })
-  createEffect(() => {
-    if (!restoreTerminalFocus() || selectedTerminal()) return
-    setRestoreTerminalFocus(false)
-    focusSession()
-  })
+
   Keymap.createLayer(() => ({
     mode: "global",
-    enabled: () =>
-      (rightPane() === "terminal" || activePanel() !== undefined) && dialog.stack.length === 0 && !media.viewer(),
+    enabled: () => activePanel() !== undefined && dialog.stack.length === 0 && !media.viewer(),
     commands: [
       {
         id: "pane.focus.left",
-        title: "Focus session pane",
+        title: "聚焦会话面板",
         enabled: () => !fullscreen(),
         run: focusSession,
       },
       {
         id: "pane.focus.right",
-        title: "Focus right pane",
+        title: "聚焦右侧面板",
         run: focusRightPane,
       },
     ],
@@ -189,8 +158,8 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
     commands: [
       {
         id: "session.sidebar.toggle",
-        title: rightPane() === "sidebar" ? "Hide sidebar" : "Show sidebar",
-        group: "Session",
+        title: rightPane() === "sidebar" ? "隐藏侧边栏" : "显示侧边栏",
+        group: "会话",
         palette: true,
         bind: false,
         run: () => {
@@ -198,72 +167,6 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
           dialog.clear()
         },
       },
-      ...(sessions.available()
-        ? [
-            {
-              id: "terminal.toggle",
-              title: rightPane() === "terminal" ? "Hide terminal pane" : "Show terminal pane",
-              group: "Session",
-              palette: true as const,
-              bind: false as const,
-              run: () => {
-                dialog.clear()
-                if (rightPane() === "terminal") {
-                  focusSession()
-                  void sessions.selectTerminal(props.sessionID, null).catch(toast.error)
-                  return
-                }
-                void sessions
-                  .refresh(props.sessionID)
-                  .then(async () => {
-                    const terminal = sessions.get(props.sessionID).terminals.at(-1)
-                    if (terminal) return sessions.selectTerminal(props.sessionID, terminal.id)
-                    await sessions.newTerminal(props.sessionID)
-                  })
-                  .catch(terminalError)
-              },
-            },
-            {
-              id: "terminal.select",
-              title: "Select terminal",
-              group: "Session",
-              palette: true as const,
-              bind: false as const,
-              run: () => {
-                dialog.clear()
-                if (fullscreen()) panels.close()
-                focusSession()
-                showTerminals?.()
-                void sessions.refresh(props.sessionID).catch(terminalError)
-              },
-            },
-            {
-              id: "terminal.close",
-              title: "Close terminal pane",
-              group: "Session",
-              palette: true as const,
-              bind: false as const,
-              enabled: rightPane() === "terminal",
-              run: () => {
-                dialog.clear()
-                focusSession()
-                void sessions.selectTerminal(props.sessionID, null).catch(toast.error)
-              },
-            },
-            {
-              id: "session.terminal",
-              title: "New terminal",
-              group: "Session",
-              palette: true as const,
-              bind: false as const,
-              slash: { name: "terminal" },
-              run: async () => {
-                dialog.clear()
-                await sessions.newTerminal(props.sessionID).catch(terminalError)
-              },
-            },
-          ]
-        : []),
     ],
   }))
 
@@ -271,10 +174,7 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
   Keymap.createLayer(() => ({
     mode: "global",
     enabled: () => !media.viewer(),
-    bindings: [
-      "session.sidebar.toggle",
-      ...(sessions.available() ? ["terminal.toggle", "terminal.select", "terminal.close", "session.terminal"] : []),
-    ],
+    bindings: ["session.sidebar.toggle"],
   }))
 
   return (
@@ -310,9 +210,8 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
             promptMuted={activePane() !== "session"}
             sidebarVisible={rightPane() === "sidebar"}
             onToggleSidebar={toggleSidebar}
-            terminals={sessions.available()}
-            visibleTerminalID={rightPane() === "terminal" ? selectedTerminal()?.id : undefined}
-            onTerminalPicker={(show) => (showTerminals = show)}
+            terminals={false}
+            visibleTerminalID={undefined}
             width={sessionWidth()}
           />
         </InteractivityProvider>
@@ -341,7 +240,7 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
           />
         </Show>
       </box>
-      <Show when={rightPane() === "terminal" || rightPane() === "panel" || (rightPane() === "sidebar" && wide())}>
+      <Show when={rightPane() === "panel" || (rightPane() === "sidebar" && wide())}>
         <box
           ref={(value: BoxRenderable) => (rightNode = value)}
           flexShrink={0}
@@ -354,27 +253,7 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
           <Show
             when={rightPane() === "sidebar"}
             fallback={
-              <Show
-                keyed
-                when={activePanel()}
-                fallback={
-                  <Show keyed when={selectedTerminal()?.id}>
-                    {(ptyID) => (
-                      <TerminalPane
-                        ptyID={ptyID}
-                        resizing={paneResize.resizing()}
-                        autoFocus={restoreTerminalFocus() || sessions.shouldFocus(ptyID)}
-                        onAutoFocus={() => {
-                          sessions.clearFocus(ptyID)
-                          setRestoreTerminalFocus(false)
-                        }}
-                        onFocusRequest={(value) => (focusTerminal = value)}
-                        onDisconnect={() => setRestoreTerminalFocus(true)}
-                      />
-                    )}
-                  </Show>
-                }
-              >
+              <Show keyed when={activePanel()}>
                 {(item) => (
                   <PanelHost
                     panel={item}
@@ -398,7 +277,7 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
           </Show>
         </box>
       </Show>
-      <Show when={!fullscreen() && (rightPane() === "terminal" || rightPane() === "panel") && availableWidth() >= 3}>
+      <Show when={!fullscreen() && rightPane() === "panel" && availableWidth() >= 3}>
         <PaneResizeHandle resize={paneResize} left={availableWidth() - paneResize.size() - 1} highlight="right" />
       </Show>
       <Show when={rightPane() === "sidebar" && !wide()}>

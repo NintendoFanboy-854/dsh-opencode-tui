@@ -10,15 +10,15 @@ export function DialogHelp() {
   Keymap.createLayer(() => ({
     mode: "modal",
     commands: [
-      { bind: "return", title: "Close help", group: "Dialog", run: () => dialog.clear() },
-      { bind: "escape", title: "Close help", group: "Dialog", run: () => dialog.clear() },
+      { bind: "return", title: "关闭帮助", group: "对话框", run: () => dialog.clear() },
+      { bind: "escape", title: "关闭帮助", group: "对话框", run: () => dialog.clear() },
     ],
   }))
 
   return (
     <DialogLayout
-      header={<DialogHeader title="Help" closeLabel="esc/enter" />}
-      footer={{ actions: { primary: [{ title: "ok", key: "enter", onTrigger: () => dialog.clear() }] } }}
+      header={<DialogHeader title="快捷键与命令帮助" closeLabel="关闭 esc/enter" />}
+      footer={{ actions: { primary: [{ title: "关闭", key: "enter", onTrigger: () => dialog.clear() }] } }}
       legacyFooter={
         <box flexDirection="row" justifyContent="flex-end">
           <box
@@ -27,13 +27,13 @@ export function DialogHelp() {
             backgroundColor={theme.background.action.primary.focused}
             onMouseUp={() => dialog.clear()}
           >
-            <text fg={theme.text.action.primary.focused}>ok</text>
+            <text fg={theme.text.action.primary.focused}>关闭</text>
           </box>
         </box>
       }
     >
       <text fg={theme.text.muted}>
-        Press {shortcuts.get("command.palette.show")} to see all available actions and commands in any context.
+        在任意界面按下 {shortcuts.get("command.palette.show") ?? "Ctrl+P"} 即可打开命令面板，查看并搜索所有可用命令、功能与快捷键。
       </text>
     </DialogLayout>
   )

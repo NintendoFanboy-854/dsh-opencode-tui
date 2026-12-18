@@ -100,12 +100,12 @@ export function RunFormBody(props: {
   })
 
   const action = createMemo(() => {
-    if (confirm()) return "submit"
-    if (textual() || state().editing) return "save"
+    if (confirm()) return "提交"
+    if (textual() || state().editing) return "保存"
     const field = externalField()
-    if (!field) return "choose"
-    if (state().answers[field.key] === true) return formSingle(props.request) ? "submit" : "next"
-    return state().externalReady[field.key] ? (size().width < 24 ? "done" : "acknowledge") : "open URL"
+    if (!field) return "选择"
+    if (state().answers[field.key] === true) return formSingle(props.request) ? "提交" : "下一步"
+    return state().externalReady[field.key] ? (size().width < 24 ? "完成" : "确认完成") : "打开链接"
   })
 
   createEffect(() => {
@@ -200,7 +200,7 @@ export function RunFormBody(props: {
     const field = current()
     if (field?.type === "external") {
       if (state().answers[field.key] !== true) {
-        setState((previous) => formSetError(previous, `Acknowledge ${formLabel(field)}`))
+        setState((previous) => formSetError(previous, `请先确认：${formLabel(field)}`))
         return
       }
     } else if (field) {
@@ -236,7 +236,7 @@ export function RunFormBody(props: {
       setState((previous) => formSetExternalReady(previous, field.key))
     } catch {
       setState((previous) => formSetExternalReady(previous, field.key))
-      setState((previous) => formSetError(previous, "Could not open the URL. Open it manually, then press enter."))
+      setState((previous) => formSetError(previous, "无法自动打开链接，请手动访问后按回车确认。"))
     }
   }
 
@@ -327,7 +327,7 @@ export function RunFormBody(props: {
         <Show when={!unsupported() && !formSingle(props.request)}>
           <text fg={props.theme.muted} wrapMode="none" flexShrink={0}>
             {confirm()
-              ? "Review"
+              ? "确认提交"
               : `${Math.min(state().field + 1, props.request.fields.length)}/${props.request.fields.length}`}
           </text>
         </Show>
@@ -375,7 +375,7 @@ export function RunFormBody(props: {
                   {value()}
                 </text>
                 <text width="100%" fg={props.theme.muted} flexShrink={0}>
-                  This request remains pending until you dismiss it.
+                  在关闭前该请求将保持待处理状态。
                 </text>
               </box>
             )}
@@ -395,10 +395,10 @@ export function RunFormBody(props: {
                   flexShrink={0}
                 >
                   {state().answers[field().key] === true
-                    ? "Acknowledged"
+                    ? "已确认"
                     : state().externalReady[field().key]
-                      ? "Press enter to acknowledge completion"
-                      : "Press enter to open the URL"}
+                      ? "按回车确认已完成操作"
+                      : "按回车打开链接"}
                 </text>
               </box>
             )}
@@ -407,8 +407,8 @@ export function RunFormBody(props: {
             <box width="100%" flexDirection="column" flexShrink={0} gap={compact() ? 0 : 1}>
               <text width="100%" fg={props.theme.text} wrapMode="word" flexShrink={0}>
                 {answerField()!.description ?? formLabel(answerField()!)}
-                {answerField()!.required ? " (required)" : ""}
-                {multiple() ? " (select all that apply)" : ""}
+                {answerField()!.required ? "（必填）" : ""}
+                {multiple() ? "（可多选）" : ""}
               </text>
               <Show when={!textual() && !state().editing}>
                 <box width="100%" flexDirection="column" flexShrink={0}>
@@ -515,7 +515,7 @@ export function RunFormBody(props: {
                             : props.theme.formfieldText
                         }
                       >
-                        Type your own answer
+                        自定义输入回答
                       </text>
                     </box>
                   </Show>
@@ -531,9 +531,9 @@ export function RunFormBody(props: {
                     {formLabel(field)}:{" "}
                     {field.type === "external"
                       ? state().answers[field.key] === true
-                        ? "acknowledged"
-                        : "required"
-                      : formDisplay(field, state().answers[field.key]) || "(not answered)"}
+                        ? "已确认"
+                        : "待确认"
+                      : formDisplay(field, state().answers[field.key]) || "（未填写）"}
                   </text>
                 )}
               </For>
@@ -598,18 +598,18 @@ export function RunFormBody(props: {
               minWidth={0}
             >
               {state().submitting
-                ? "submitting…"
+                ? "提交中…"
                 : unsupported()
-                  ? "esc dismiss"
+                  ? "esc 关闭"
                   : confirm()
-                    ? "enter submit   esc dismiss"
+                    ? "enter 提交   esc 取消"
                     : editing()
-                      ? "enter save   esc dismiss"
+                      ? "enter 保存   esc 取消"
                       : externalField()
-                        ? `enter ${action()}   esc dismiss`
+                        ? `enter ${action()}   esc 取消`
                         : props.mono
-                          ? "up/down select   enter choose   tab next   esc dismiss"
-                          : "↑↓ select   enter choose   tab next   esc dismiss"}
+                          ? "up/down 选择   enter 确认   tab 下一项   esc 取消"
+                          : "↑↓ 选择   enter 确认   tab 下一项   esc 取消"}
             </text>
             <Show when={state().error}>
               <text fg={props.theme.error} wrapMode="none" truncate flexShrink={1}>
@@ -627,18 +627,18 @@ export function RunFormBody(props: {
               wrapMode="none"
               flexShrink={0}
             >
-              {state().submitting ? "submitting…" : `enter ${action()}`}
+              {state().submitting ? "提交中…" : `enter ${action()}`}
             </text>
           </Show>
           <Show when={!state().submitting}>
             <text height={1} fg={props.theme.muted} wrapMode="none" flexShrink={0}>
-              esc dismiss
+              esc 取消
             </text>
           </Show>
           <Show when={!state().submitting && size().height >= 10}>
             <text fg={props.theme.muted} wrapMode="word" maxWidth="100%" flexShrink={0}>
-              {size().width >= 56 && rows().length > 0 && !state().editing ? "up/down select  tab next  " : ""}pgup/pgdn
-              scroll
+              {size().width >= 56 && rows().length > 0 && !state().editing ? "up/down 选择  tab 下一项  " : ""}pgup/pgdn
+              翻页
             </text>
           </Show>
         </box>

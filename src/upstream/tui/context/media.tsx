@@ -24,12 +24,8 @@ export type MediaPipRequest = Readonly<{ item: MediaItem } & MediaPlayback>
 export const MEDIA_PIP_Z_INDEX = 2000
 export const MEDIA_VIEWER_Z_INDEX = 2500
 
-// Each frame redraws every cell of a block thumbnail and re-encodes a Sixel one, so those play slower than Kitty.
 const THUMBNAIL_FPS = { kitty: 15, sixel: 10, blocks: 12 }
-// Each poster player holds a decoder of about 86 MB and a dozen threads.
 const POSTER_LIMIT = 4
-// A tile that drops out keeps its player this long: opening one and seeking it to the poster blocks for about 70 ms
-// on a 1080p clip, so a tile scrolled out and back would stall each time.
 const POSTER_GRACE_MS = 2_000
 
 const MediaContext = createContext<ReturnType<typeof init>>()
@@ -45,16 +41,18 @@ function init(directory: string) {
   const [durations, setDurations] = createSignal<ReadonlyMap<string, number>>(new Map())
   const read = () => {
     const resolution = renderer.resolution
-    const protocol = resolveImageRenderProtocol("auto", renderer.capabilities, resolution !== null)
+    const hasValidResolution = Boolean(resolution && resolution.width > 0 && resolution.height > 0)
+    const protocol = resolveImageRenderProtocol("auto", renderer.capabilities, hasValidResolution)
     const cellWidth =
-      resolution && resolution.width > 0 && resolution.height > 0 ? resolution.width / renderer.width : 0
-    return { protocol, cellWidth, cellAspect: cellWidth ? resolution!.height / renderer.height / cellWidth : 2 }
+      hasValidResolution && renderer.width > 0 ? resolution!.width / renderer.width : 0
+    const rawAspect =
+      cellWidth > 0 && renderer.height > 0 ? resolution!.height / renderer.height / cellWidth : 2
+    const cellAspect = Number.isFinite(rawAspect) && rawAspect > 0 ? rawAspect : 2
+    return { protocol, cellWidth, cellAspect }
   }
   const [terminal, setTerminal] = createSignal(read(), {
     equals: (a, b) => a.protocol === b.protocol && a.cellAspect === b.cellAspect && a.cellWidth === b.cellWidth,
   })
-  // OpenTUI learns the pixel resolution after startup and after every resize, without an event. Some terminals never
-  // report it, so stop asking 10 seconds after startup, a resize, or enabling rich media.
   let poll: TimerHandle | undefined
   let polls = 0
   const stop = () => {
@@ -80,19 +78,13 @@ function init(directory: string) {
     stop()
   })
 
-  // Kitty frames pass through temporary files instead of base64 in the output. OpenTUI keeps sending them inline
-  // until a probe shows the terminal reads the files, and always in a remote session or a multiplexer.
   const transport = renderer.kittyImageTransport
   createEffect(() => (renderer.kittyImageTransport = richMedia() ? "file" : transport))
   onCleanup(() => (renderer.kittyImageTransport = transport))
 
-  // A tile moves when a scroll box around it scrolls or resizes, the terminal resizes, or tiles come and go, so the
-  // frame after one of those measures the tracked tiles again.
   const tracked = new Map<string, Renderable>()
   let boxes = new Set<ScrollBoxRenderable>()
-  // The tiles keeping a player, each with when it dropped out of the ranking; Infinity while it ranks.
   let players = new Map<string, number>()
-  // Where each tile was at the last placement, and whether a layout change could have moved one since.
   let placed: Placed[] = []
   let relaid = false
   const relayout = () => (relaid = true)
@@ -109,9 +101,6 @@ function init(directory: string) {
     box.viewport[method]("resize", invalidate)
     box.content[method]("resize", invalidate)
   }
-  // Hiding or showing an ancestor fires none of those events, and nor does a tile moving in a scroll box whose content
-  // keeps its size, as when it is shorter than the box. So a frame after the layout changed looks for a tile that moved,
-  // hid or showed; other frames only test the flag.
   const check = () => {
     if (relaid && !measuring && placed.some(moved)) place()
     relaid = false
@@ -128,8 +117,6 @@ function init(directory: string) {
       y: element.y,
       hidden: underHidden(element),
     }))
-    // Fully visible tiles rank first, then those showing more of themselves. Tiles under the viewer do not rank. Each
-    // new player blocks its frame for about 100 ms on a 1080p clip, so one opens per frame, the best ranked first.
     const best = viewer() ? [] : near.toSorted((a, b) => b.share - a.share).slice(0, POSTER_LIMIT)
     const fresh = best.filter((tile) => !players.has(tile.key))
     const ranked = best.filter((tile) => players.has(tile.key) || tile === fresh[0])
@@ -200,18 +187,18 @@ function init(directory: string) {
     /** How many times taller than wide a cell is; twice as tall without a known pixel resolution. */
     cellAspect: () => terminal().cellAspect,
     /** Terminal pixels across a cell. Blocks draw two per cell; a pixel protocol without a resolution guesses 10. */
-    cellPixels: () => (terminal().protocol === "blocks" ? 2 : terminal().cellWidth || 10),
+    cellPixels: () => (terminal().protocol === "blocks" ? 2 : terminal().cellWidth > 0 ? terminal().cellWidth : 10),
     viewer,
     /** Opens the viewer over a gallery at `index`; inline tiles stop playing. */
     openViewer(items: readonly MediaItem[], index: number, playback?: MediaPlayback) {
+      if (items.length === 0) return
+      const safeIndex = Math.max(0, Math.min(items.length - 1, index))
       setActiveTile(undefined)
-      setViewer({ items, index, ...playback })
+      setViewer({ items, index: safeIndex, ...playback })
     },
     closeViewer: () => setViewer(undefined),
-    /** The key of the one inline tile allowed to play. */
     activeTile,
     setActiveTile,
-    /** Follows where an inline video tile is, until the returned function stops it. */
     trackPoster(key: string, element: Renderable) {
       if (tracked.size === 0) {
         renderer.on(CliRenderEvents.RESIZE, invalidate)
@@ -230,16 +217,8 @@ function init(directory: string) {
         invalidate()
       }
     },
-    /** Whether the tile is on screen, or within half a scroll box of it, so it shows before it scrolls in. */
     posterShown: (key: string) => shown().has(key),
-    /**
-     * Whether the tile keeps a player open for its poster frame: one of the POSTER_LIMIT tiles showing the most of
-     * themselves, or one of up to POSTER_LIMIT more that dropped out of those less than POSTER_GRACE_MS ago, so
-     * scrolling back and forth opens no player again. Tiles under the viewer rank no more, so they keep their players
-     * only as long. When several tiles rank at once, they get their players one per frame.
-     */
     posterOpen: (key: string) => open().has(key),
-    /** The duration of a video some player has opened, so a filmstrip card can show it without a decoder of its own. */
     duration: (item: MediaItem) => durations().get(durationKey(item)),
     noteDuration(item: MediaItem, seconds: number) {
       const key = durationKey(item)
@@ -251,7 +230,6 @@ function init(directory: string) {
   }
 }
 
-/** Media coordination for the app. `directory` holds video files copied out of refs and data URIs for playback. */
 export function MediaProvider(props: { directory: string; children: JSX.Element }) {
   return <MediaContext.Provider value={init(props.directory)}>{props.children}</MediaContext.Provider>
 }
@@ -262,10 +240,6 @@ export function useMedia() {
   return value
 }
 
-/**
- * The share of the tile inside the screen and every scroll box around it, whether it is within half a scroll box of
- * them. Adds those scroll boxes to `boxes`.
- */
 function measure(element: Renderable, screen: { width: number; height: number }, boxes: Set<ScrollBoxRenderable>) {
   if (underHidden(element)) return { share: 0, near: false }
   const clips = [{ x: 0, y: 0, width: screen.width, height: screen.height }]
@@ -297,7 +271,6 @@ function underHidden(element: Renderable) {
   return false
 }
 
-// A file however it is spelled, or a hash of other URIs, so a data: URI of many megabytes is not kept as a key.
 function durationKey(item: MediaItem) {
   return mediaFileKey(item) ?? createHash("sha256").update(item.uri).digest("hex").slice(0, 16)
 }
@@ -306,7 +279,6 @@ function sameKeys(a: ReadonlySet<string>, b: ReadonlySet<string>) {
   return a.size === b.size && [...a].every((key) => b.has(key))
 }
 
-/** Renders the viewer and PiP. Mount it once, inside the dialog provider and above the routes. */
 export function MediaHost() {
   const media = useMedia()
   return (

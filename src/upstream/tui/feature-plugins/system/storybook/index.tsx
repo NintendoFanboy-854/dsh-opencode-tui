@@ -38,9 +38,9 @@ function Commands(props: { context: Plugin.Context }) {
     commands: [
       {
         id: "app.storybook",
-        title: "Open storybook",
-        group: "Debug",
-        palette: true,
+        title: "打开组件预览沙盒",
+        group: "调试",
+        palette: undefined,
         run() {
           props.context.ui.router.navigate({ type: "plugin", name: "storybook" })
           props.context.ui.dialog.clear()
@@ -48,9 +48,9 @@ function Commands(props: { context: Plugin.Context }) {
       },
       ...stories.map((story) => ({
         id: `app.storybook.${story.id}`,
-        title: `Storybook: ${story.title}`,
-        group: "Debug",
-        palette: true as const,
+        title: `组件预览：${story.title}`,
+        group: "调试",
+        palette: undefined,
         run() {
           props.context.ui.router.navigate({ type: "plugin", name: "storybook", data: { story: story.id } })
           props.context.ui.dialog.clear()
@@ -72,34 +72,34 @@ function StorybookIndex(props: { context: Plugin.Context }) {
     commands: [
       {
         bind: "escape",
-        title: "Back home",
-        group: "Storybook",
+        title: "返回主页",
+        group: "组件预览",
         run() {
           props.context.ui.router.navigate({ type: "home" })
         },
       },
       {
         bind: "up,k",
-        title: "Previous story",
-        group: "Storybook",
+        title: "上一个示例",
+        group: "组件预览",
         run: () => setSelected((current) => (current + stories.length - 1) % stories.length),
       },
       {
         bind: "down,j",
-        title: "Next story",
-        group: "Storybook",
+        title: "下一个示例",
+        group: "组件预览",
         run: () => setSelected((current) => (current + 1) % stories.length),
       },
       {
         bind: "return",
-        title: "Open story",
-        group: "Storybook",
+        title: "打开示例",
+        group: "组件预览",
         run: () => open(stories[selected()]),
       },
       ...stories.map((story, index) => ({
         bind: String(index + 1),
-        title: `Open ${story.title}`,
-        group: "Storybook",
+        title: `打开 ${story.title}`,
+        group: "组件预览",
         run: () => open(story),
       })),
     ],
@@ -113,8 +113,8 @@ function StorybookIndex(props: { context: Plugin.Context }) {
       backgroundColor={theme.background.base}
     >
       <box paddingTop={2} paddingLeft={2} flexDirection="column">
-        <text fg={theme.text.base}>storybook</text>
-        <text fg={theme.text.muted}>fixture-driven simulations of production components</text>
+        <text fg={theme.text.base}>组件预览沙盒</text>
+        <text fg={theme.text.muted}>生产环境终端组件的交互式仿真演示</text>
         <box height={1} />
         <For each={stories}>
           {(story, index) => (
@@ -128,11 +128,11 @@ function StorybookIndex(props: { context: Plugin.Context }) {
       <box flexGrow={1} />
       <StoryFooter
         context={props.context}
-        title="storybook"
+        title="组件预览"
         controls={[
-          { shortcut: "↑/↓", label: "select" },
-          { shortcut: "enter", label: "open" },
-          { shortcut: "esc", label: "home" },
+          { shortcut: "↑/↓", label: "选择" },
+          { shortcut: "enter", label: "打开" },
+          { shortcut: "esc", label: "主页" },
         ]}
       />
     </box>

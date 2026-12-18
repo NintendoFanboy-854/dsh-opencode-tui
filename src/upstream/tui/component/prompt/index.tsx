@@ -24,7 +24,7 @@ import { useRoute } from "../../context/route"
 import { usePromptRef } from "../../context/prompt"
 import { useSessionTabs } from "../../context/session-tabs"
 import { useEvent } from "../../context/event"
-import { editorSelectionKey, useEditorContext, type EditorSelection } from "../../context/editor"
+import { useEditorContext, type EditorSelection } from "../../context/editor"
 import { normalizePromptContent, openEditor } from "../../editor"
 import { useExit } from "../../context/exit"
 import { expandPromptInputPastedText, realignPromptInputMentions } from "../../prompt/mention"
@@ -99,7 +99,7 @@ import { useDirectoryRecents } from "../../prompt/directory-recents"
 import { directoryRecentValue } from "../../prompt/directory-completion"
 import { useWorkingDirectoryActions } from "../../ui/working-directory-actions"
 import { truncateFilePath } from "../../ui/file-path"
-import { PromptMetadataRow } from "./metadata"
+import { formatAgentDisplayName, PromptMetadataRow } from "./metadata"
 import { limitLabel, useUsageLimits } from "../usage"
 
 export type PromptProps = {
@@ -169,7 +169,7 @@ export function PromptInterruptStatus(props: {
     <text fg={props.armed ? armedColor() : props.text} wrapMode="none" truncate flexShrink={1}>
       esc{" "}
       <span style={{ fg: props.armed ? armedColor() : props.subdued }}>
-        {props.armed ? "again to interrupt" : "interrupt"}
+        {props.armed ? "再按一次中断" : "中断"}
       </span>
     </text>
   )
@@ -256,12 +256,7 @@ export function Prompt(props: PromptProps) {
   const list = createMemo(() => props.placeholders?.normal ?? [])
   const shell = createMemo(() => props.placeholders?.shell ?? [])
   const fileContextEnabled = createMemo(() => config.prompt?.editor ?? true)
-  const [dismissedEditorSelectionKey, setDismissedEditorSelectionKey] = createSignal<string>()
-  const editorContext = createMemo(() => {
-    const selection = fileContextEnabled() ? editor.selection() : undefined
-    if (!selection) return
-    return editorSelectionKey(selection) === dismissedEditorSelectionKey() ? undefined : selection
-  })
+  const editorContext = createMemo(() => (fileContextEnabled() ? editor.selection() : undefined))
   const editorPath = createMemo(() => editorContext()?.filePath)
   const editorSelectionLabel = createMemo(() => {
     const ranges = editorContext()?.ranges
@@ -300,11 +295,14 @@ export function Prompt(props: PromptProps) {
     commands: [
       {
         id: "session.cd",
-        title: "Change working directory",
-        slash: { name: "cd", arguments: true },
+        title: "切换工作目录",
+        group: "会话",
+        palette: true,
+        slash: { name: "cd", aliases: ["open", "project", "projects", "目录"], arguments: true },
         run: async (input) => {
           if (!input?.trim()) {
-            toast.show({ message: "Directory is required", variant: "error" })
+            dialog.clear()
+            keymap.dispatch("open.menu")
             return
           }
           const sessionID = props.sessionID
@@ -317,30 +315,37 @@ export function Prompt(props: PromptProps) {
             session?.location.directory ?? currentLocation.current?.directory ?? data.location.default().directory,
             expanded,
           )
-          if (!sessionID) {
-            setPendingDirectory(directory)
-            const location = await client.api.location.get({ location: { directory } }).catch((error) => {
-              toast.show({ title: "Failed to change directory", message: errorMessage(error), variant: "error" })
-              return undefined
-            })
-            if (!location) {
-              setPendingDirectory(undefined)
-              return
-            }
-            if (sourceProjectID) directoryRecents.touch(sourceProjectID, location.directory)
-            currentLocation.set(location)
+          setPendingDirectory(directory)
+          const location = await client.api.location.get({ location: { directory } }).catch((error) => {
+            toast.show({ title: "切换工作目录失败", message: errorMessage(error), variant: "error" })
+            return undefined
+          })
+          if (!location) {
             setPendingDirectory(undefined)
             return
           }
-          const error = await client.api.session.move({ sessionID, directory: input }).then(
+          const targetDir = location.directory
+          if (!sessionID) {
+            if (sourceProjectID) directoryRecents.touch(sourceProjectID, targetDir)
+            currentLocation.set(location)
+            setPendingDirectory(undefined)
+            dialog.clear()
+            toast.show({ variant: "success", message: `已切换工作目录至 ${targetDir}` })
+            return
+          }
+          const error = await client.api.session.move({ sessionID, directory: targetDir }).then(
             () => undefined,
             (error) => error,
           )
+          setPendingDirectory(undefined)
           if (error) {
-            toast.show({ title: "Failed to change directory", message: errorMessage(error), variant: "error" })
+            toast.show({ title: "切换工作目录失败", message: errorMessage(error), variant: "error" })
             return
           }
-          if (sourceProjectID) directoryRecents.touch(sourceProjectID, directory)
+          currentLocation.set(location)
+          if (sourceProjectID) directoryRecents.touch(sourceProjectID, targetDir)
+          dialog.clear()
+          toast.show({ variant: "success", message: `已切换工作目录至 ${targetDir}` })
         },
       },
     ],
@@ -351,7 +356,7 @@ export function Prompt(props: PromptProps) {
   function promptModelWarning() {
     toast.show({
       variant: "warning",
-      message: "Connect an integration to send prompts",
+      message: "请先通过 /account 配置账号或 API 密钥",
       duration: 3000,
     })
     if (!connected()) {
@@ -359,10 +364,6 @@ export function Prompt(props: PromptProps) {
     }
   }
 
-  function dismissEditorContext() {
-    setDismissedEditorSelectionKey(editorSelectionKey(editorContext()))
-    editor.clearSelection()
-  }
   const fileStyleId = syntax().getStyleId("extmark.file")!
   const agentStyleId = syntax().getStyleId("extmark.agent")!
   const skillStyleId = syntax().getStyleId("extmark.skill")!
@@ -395,8 +396,6 @@ export function Prompt(props: PromptProps) {
     extmarkToPart: new Map(),
     interrupt: 0,
   })
-  // A single escape arms the interrupt for five seconds. The arm belongs to the run it was
-  // pressed in, so leaving that run clears it and the next run starts unarmed.
   createEffect(
     on(
       status,
@@ -433,21 +432,15 @@ export function Prompt(props: PromptProps) {
   }
 
   const restorePrompt = usePromptRestore()
-  // Interrupting before the model has answered with text or a tool call takes the prompt back, as /undo does: the
-  // likeliest reason to stop that early is to reword what was just sent. A draft or a pending prompt means the user
-  // has moved on to something else, so those keep the plain interrupt.
   async function interrupt(sessionID: string) {
     const takeBack = !store.prompt.text.trim() && data.session.pending.list(sessionID).length === 0
     const result = await client.api.session.interrupt({ sessionID, resume: true })
-    // A repeated press finds the execution already stopping and reports nothing interrupted.
     if (!takeBack || !result.interrupted) return
     await client.api.experimental.session.wait({ sessionID })
     const messages = data.session.message.list(sessionID)
     const index = messages.findLastIndex((message) => message.type === "user")
     const message = messages[index]
     if (message?.type !== "user") return
-    // A shell command, a compaction and a synthetic prompt each start a run of their own, so the one just stopped
-    // wasn't this prompt's.
     const answered = messages.slice(index + 1).some((item) => {
       if (item.type === "shell" || item.type === "compaction" || item.type === "synthetic") return true
       return (
@@ -457,10 +450,7 @@ export function Prompt(props: PromptProps) {
     })
     if (answered) return
     const restored = await restorePrompt(message)
-    // The model called no tool, so any file that changed meanwhile is the user's own edit.
     await client.api.session.revert.stage({ sessionID, messageID: message.id, files: false })
-    // Nothing of an answer is lost and the prompt is back in the composer, so drop it for good instead of leaving a
-    // "reverted" notice to redo from.
     await client.api.session.revert.commit({ sessionID })
     appendToSessionPrompt(sessionID, restored, renderer.widthMethod, { redoable: false })
   }
@@ -478,8 +468,6 @@ export function Prompt(props: PromptProps) {
     dialog.replace(() => <DialogImagePreview images={images} initial={initial} />)
   }
 
-  // Draft images and videos. Keeping the items that show the same file keeps their tiles as the prompt changes. A
-  // `file://` uri names a file this terminal can read only when the server runs on this machine.
   const draftMedia = createMemo<readonly MediaItem[]>(
     (previous) =>
       keepMediaItems(
@@ -510,9 +498,9 @@ export function Prompt(props: PromptProps) {
   const promptCommands = createMemo(() =>
     [
       {
-        title: "Clear prompt",
+        title: "清空输入框",
         name: "prompt.clear",
-        category: "Prompt",
+        category: "输入",
         palette: undefined,
         run: () => {
           clearPrompt()
@@ -520,9 +508,9 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: "Submit prompt",
+        title: "发送消息",
         name: "prompt.submit",
-        category: "Prompt",
+        category: "输入",
         palette: undefined,
         run: async (_input: string | undefined, event?: KeyEvent) => {
           event?.preventDefault()
@@ -535,9 +523,9 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: "Queue prompt",
+        title: "加入待发队列",
         name: "prompt.queue",
-        category: "Prompt",
+        category: "输入",
         run: async (_input: string | undefined, event?: KeyEvent) => {
           event?.preventDefault()
           event?.stopPropagation()
@@ -549,19 +537,9 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: "Remove editor context",
-        name: "prompt.editor_context.clear",
-        category: "Prompt",
-        enabled: Boolean(editorContext()),
-        run: () => {
-          dismissEditorContext()
-          dialog.clear()
-        },
-      },
-      {
-        title: "Paste",
+        title: "粘贴",
         name: "prompt.paste",
-        category: "Prompt",
+        category: "输入",
         palette: undefined,
         run: (_input: string | undefined, event?: KeyEvent) => {
           event?.preventDefault()
@@ -583,9 +561,9 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: richMedia() ? "View media attachments" : "View image attachments",
+        title: richMedia() ? "预览媒体附件" : "预览图片附件",
         name: "prompt.images.view",
-        category: "Prompt",
+        category: "输入",
         enabled: richMedia() ? draftMedia().length > 0 : imageAttachments().length > 0,
         run: () => {
           if (!richMedia()) return openImagePreview(0)
@@ -594,15 +572,14 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: "Interrupt session",
+        title: "中断当前会话执行",
         name: "session.interrupt",
-        category: "Session",
+        category: "会话",
         palette: undefined,
         enabled: status() === "running",
         run: () => {
           if (auto()?.visible) return
           if (!input.focused) return
-          // TODO: this should be its own command
           if (store.mode === "shell") {
             setStore("mode", "normal")
             return
@@ -625,25 +602,8 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: "Background blocking tools",
-        name: "session.background",
-        category: "Session",
-        palette: undefined,
-        enabled: status() === "running",
-        run: () => {
-          if (auto()?.visible) return
-          if (!input.focused) return
-          if (!props.sessionID) return
-
-          void client.api.session.background({
-            sessionID: props.sessionID,
-          })
-          dialog.clear()
-        },
-      },
-      {
-        title: "Open editor",
-        category: "Session",
+        title: "外部编辑器编写",
+        category: "输入",
         name: "prompt.editor",
         slash: { name: "editor" },
         run: async () => {
@@ -659,7 +619,7 @@ export function Prompt(props: PromptProps) {
               data.location.default().directory ||
               paths.cwd,
           }).catch((error) => {
-            toast.show({ title: "Failed to open editor", message: errorMessage(error), variant: "error" })
+            toast.show({ title: "打开外部编辑器失败", message: errorMessage(error), variant: "error" })
           })
           if (!content) return
           const normalized = normalizePromptContent(content)
@@ -675,9 +635,9 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: "Skills",
+        title: "技能目录",
         name: "prompt.skills",
-        category: "Prompt",
+        category: "输入",
         slash: { name: "skills" },
         run: () => {
           dialog.replace(() => (
@@ -712,16 +672,6 @@ export function Prompt(props: PromptProps) {
           ))
         },
       },
-      {
-        title: "Manage workspaces",
-        desc: "Manage workspaces",
-        name: "session.move",
-        category: "Session",
-        slash: { name: "worktrees" },
-        run: () => {
-          move.open()
-        },
-      },
     ].map(
       ({ name, category, ...command }) =>
         ({
@@ -740,7 +690,6 @@ export function Prompt(props: PromptProps) {
     commands: promptCommands(),
   }))
 
-  // `prompt.images.view` shares its default key with `session.media.view`; the draft's attachments come first.
   Keymap.createLayer(() => ({
     priority: 1,
     enabled: !disabled(),
@@ -752,14 +701,11 @@ export function Prompt(props: PromptProps) {
     bindings: [
       "prompt.submit",
       "prompt.editor",
-      "prompt.editor_context.clear",
       "prompt.stash",
       "prompt.stash.pop",
       "prompt.stash.list",
       "prompt.skills",
       "session.interrupt",
-      "session.background",
-      "session.move",
     ],
   }))
 
@@ -808,9 +754,6 @@ export function Prompt(props: PromptProps) {
     input.clear()
   }
 
-  // Captured once: the session route is keyed by sessionID, so this Prompt
-  // instance belongs to exactly one tab. Reading props.sessionID lazily would
-  // observe the *next* route during onCleanup and stash under the wrong tab.
   const stashSessionID = props.sessionID
 
   onMount(() => {
@@ -843,8 +786,6 @@ export function Prompt(props: PromptProps) {
     }
 
     input.focusable = true
-    // Slot/plugin updates can remount the background prompt while a dialog is open.
-    // Keep focus with the dialog and let the prompt reclaim it after the dialog closes.
     if (!input.focused) input.focus()
   })
 
@@ -912,8 +853,6 @@ export function Prompt(props: PromptProps) {
     readKeptImages(prompt)
   }
 
-  // A kept image goes back to its bytes, as pasted, so its preview and deduplication see it again. Its path names its
-  // content, so the bytes go to the files of that path in whatever prompt the composer holds once they are read.
   function readKeptImages(prompt: PromptInfo) {
     const images = (prompt.files ?? []).filter(
       (file) => file.uri.startsWith("file:") && Boolean(file.path && localFileMime(file.path).startsWith("image/")),
@@ -930,15 +869,11 @@ export function Prompt(props: PromptProps) {
     })
   }
 
-  // A local server's unmentioned `file://` video, such as one an undo restored, gets its path at once, so history and the
-  // stash keep the file and sending reads it again and notices when it is gone. An `@` mention keeps the server's read,
-  // as an `@` image does.
   function localizeVideos(prompt: PromptInfo) {
     if (terminalEnvironment.localServer !== true) return
     const local = (file: PromptFile) =>
       file.path || file.mention?.text.startsWith("@") ? undefined : videoFilePath(file.uri)
     if (!prompt.files?.some(local)) return
-    // A new array, so the entry the prompt came from is left as it was.
     setStore("prompt", "files", (files) =>
       files?.map((file) => {
         const value = local(file)
@@ -947,13 +882,11 @@ export function Prompt(props: PromptProps) {
     )
   }
 
-  // Undo restores a deleted chip's mark, with its data, after its part left the prompt.
   function rebindChip(prompt: PromptInfo, data: ChipData | undefined): PromptPartRef | undefined {
     const copy = <T extends { mention?: object }>(part: T) => ({
       ...part,
       mention: part.mention && { ...part.mention },
     })
-    // A second chip for an attached file moves the first part's mention instead of adding one.
     if (data?.file && !prompt.files?.some((file) => file.uri === data.file?.uri))
       return { type: "file", index: (prompt.files ??= []).push(copy(data.file)) - 1 }
     if (data?.agent) return { type: "agent", index: (prompt.agents ??= []).push(copy(data.agent)) - 1 }
@@ -972,7 +905,6 @@ export function Prompt(props: PromptProps) {
         const pasted: PromptInfo["pasted"] = []
 
         for (const extmark of allExtmarks) {
-          // Undo restores the extmark after its entry in the live prompt has been removed.
           if (typeof extmark.data?.pasted === "string" && typeof extmark.data?.label === "string") {
             if (input.getTextRange(extmark.start, extmark.end) !== extmark.data.label) {
               input.extmarks.delete(extmark.id)
@@ -1024,7 +956,6 @@ export function Prompt(props: PromptProps) {
           if (index !== undefined) newMap.set(extmark, { type: "file", index })
         }
 
-        // Each content change syncs; replace a list only when its parts changed, so typing notifies no reader.
         const same = <T,>(next: T[], prev: T[] | undefined) =>
           next.length === (prev?.length ?? 0) && next.every((part, index) => part === prev?.[index])
         draft.extmarkToPart = newMap
@@ -1044,9 +975,9 @@ export function Prompt(props: PromptProps) {
   const stashCommands = createMemo(() =>
     [
       {
-        title: "Stash prompt",
+        title: "暂存当前草稿",
         name: "prompt.stash",
-        category: "Prompt",
+        category: "输入",
         enabled: !!store.prompt.text,
         run: () => {
           if (!store.prompt.text) return
@@ -1060,9 +991,9 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: "Stash pop",
+        title: "恢复最近暂存草稿",
         name: "prompt.stash.pop",
-        category: "Prompt",
+        category: "输入",
         enabled: stash.list().length > 0,
         run: () =>
           enqueuePaste(async (changed) => {
@@ -1073,9 +1004,9 @@ export function Prompt(props: PromptProps) {
           }),
       },
       {
-        title: "Stash list",
+        title: "查看暂存草稿列表",
         name: "prompt.stash.list",
-        category: "Prompt",
+        category: "输入",
         enabled: stash.list().length > 0,
         run: () => {
           dialog.replace(() => <DialogStash onSelect={(entry) => restoreStash(entry.prompt)} />)
@@ -1131,8 +1062,8 @@ export function Prompt(props: PromptProps) {
       commands: [
         {
           bind: "!",
-          title: "Shell mode",
-          group: "Prompt",
+          title: "终端命令模式",
+          group: "输入",
           run: () => {
             setStore("placeholder", randomIndex(shell().length))
             setStore("mode", "shell")
@@ -1148,11 +1079,11 @@ export function Prompt(props: PromptProps) {
       target: inputTarget,
       enabled: inputTarget() !== undefined && !disabled() && store.mode === "shell",
       commands: [
-        { bind: "escape", title: "Exit shell mode", group: "Prompt", run: () => setStore("mode", "normal") },
+        { bind: "escape", title: "退出终端命令模式", group: "输入", run: () => setStore("mode", "normal") },
         {
           bind: "ctrl+c",
-          title: "Exit shell mode",
-          group: "Prompt",
+          title: "退出终端命令模式",
+          group: "输入",
           enabled: () => store.prompt.text === "",
           run: () => setStore("mode", "normal"),
         },
@@ -1168,7 +1099,7 @@ export function Prompt(props: PromptProps) {
         return inputTarget() !== undefined && !disabled() && store.mode === "shell" && input?.visualCursor.offset === 0
       })(),
       commands: [
-        { bind: "backspace", title: "Exit shell mode", group: "Prompt", run: () => setStore("mode", "normal") },
+        { bind: "backspace", title: "退出终端命令模式", group: "输入", run: () => setStore("mode", "normal") },
       ],
     }
   })
@@ -1184,8 +1115,8 @@ export function Prompt(props: PromptProps) {
       commands: [
         {
           id: "prompt.history.previous",
-          title: "Previous prompt history",
-          group: "Prompt",
+          title: "上一条历史输入",
+          group: "输入",
           run() {
             if (input.cursorOffset !== 0) {
               if (input.scrollY + input.visualCursor.visualRow === 0) {
@@ -1220,8 +1151,8 @@ export function Prompt(props: PromptProps) {
       commands: [
         {
           id: "prompt.history.next",
-          title: "Next prompt history",
-          group: "Prompt",
+          title: "下一条历史输入",
+          group: "输入",
           run() {
             const end = measure(input.plainText)
             if (input.cursorOffset !== end) {
@@ -1249,7 +1180,6 @@ export function Prompt(props: PromptProps) {
     }
   })
 
-  // Down also toggles the subagent picker; keep it moving through a multi-line prompt when history doesn't claim it.
   Keymap.createLayer(() => ({
     priority: 1,
     target: inputTarget,
@@ -1265,12 +1195,6 @@ export function Prompt(props: PromptProps) {
   let submitting = false
   async function submit(delivery: SessionInbox.Delivery = "steer") {
     if (disabled()) return false
-    // Prevent overlapping invocations (e.g. a double-pressed Enter, or the
-    // input's native onSubmit racing another dispatch). Without this guard,
-    // a second call slips past the empty-input check before the first call
-    // clears `store.prompt.text`, then awaits its own `session.create` and
-    // ultimately reads the now-empty store — sending a phantom empty prompt
-    // to a freshly created session.
     if (submitting) return false
     submitting = true
     try {
@@ -1281,9 +1205,6 @@ export function Prompt(props: PromptProps) {
   }
 
   async function submitInner(delivery: SessionInbox.Delivery) {
-    // IME: double-defer may fire before onContentChange flushes the last
-    // composed character (e.g. Korean hangul) to the store, so read
-    // plainText directly and sync before any downstream reads.
     if (input && !input.isDestroyed && input.plainText !== store.prompt.text) {
       setStore("prompt", "text", input.plainText)
       syncExtmarksWithPromptParts()
@@ -1307,7 +1228,7 @@ export function Prompt(props: PromptProps) {
     )
     const slash = argumentSlash(inputText, keymapCommands())
     if (delivery === "queue" && (store.mode === "shell" || exitWord || slash)) {
-      toast.show({ message: "This prompt cannot be queued", variant: "warning" })
+      toast.show({ message: "当前输入不支持加入待发队列", variant: "warning" })
       return false
     }
     if (exitWord) {
@@ -1326,7 +1247,7 @@ export function Prompt(props: PromptProps) {
     const editorSelection = editorContext()
     const pendingEditorSelection = editorSelection && editor.labelState() === "pending" ? editorSelection : undefined
     if (delivery === "queue" && pendingEditorSelection) {
-      toast.show({ message: "Editor context cannot be queued", variant: "warning" })
+      toast.show({ message: "携带编辑器选区时不支持加入待发队列", variant: "warning" })
       return false
     }
     const agent = local.agent.current()
@@ -1337,25 +1258,18 @@ export function Prompt(props: PromptProps) {
       return false
     }
     const usesModel = !props.sessionID || store.mode !== "shell"
-    // A provider that uses an identity has no models while signed out; the server's answer asks for the sign-in.
     const identity = (data.location.provider.list(currentLocation.ref) ?? []).find(
       (provider) => provider.id === selection.providerID,
     )?.experimental?.identity
     if (usesModel && !identity && !local.model.available(selection)) {
       toast.show({
-        title: "Model unavailable",
-        message: `${selection.providerID}/${selection.modelID} is not available in this session's location`,
+        title: "模型不可用",
+        message: `当前会话目录不可用模型 ${selection.providerID}/${selection.modelID}`,
         variant: "warning",
       })
       return false
     }
 
-    // Snapshot the composer and clear it synchronously, before the first await.
-    // Everything below reads the snapshot: text typed while a request is in
-    // flight lands in the already-empty composer and survives, and prompt
-    // history records exactly what was submitted instead of the live store
-    // (which may have absorbed mid-flight typing). Failure paths restore the
-    // snapshot unless the user has started typing something new.
     const currentMode = store.mode
     const entry = { ...store.prompt, mode: currentMode }
     if (trimmed) {
@@ -1388,7 +1302,6 @@ export function Prompt(props: PromptProps) {
     let sessionID = props.sessionID
     let session = sessionID ? data.session.get(sessionID) : undefined
     let finishMoveProgress = false
-    // New-session sends wait for creation and environment setup.
     let newSession: { gate: Promise<unknown>; recover: (error: unknown) => void } | undefined
     if (sessionID == null) {
       const directory = await move.getDirectory()
@@ -1397,15 +1310,8 @@ export function Prompt(props: PromptProps) {
         return false
       }
       finishMoveProgress = Boolean(move.progress())
-      // The location context is where the next session is created: seeded by the home
-      // route (launch cwd, inherited session location, or picked project) and updated
-      // by /cd before a session exists.
       const location = currentLocation.ref ?? data.location.default()
 
-      // Optimistic create: the data layer mints the ID client-side and admits
-      // a local session record synchronously, so the navigation below happens
-      // immediately — enter feels sent even while the create round-trip is in
-      // flight. Sends against the new session gate on the request.
       const newSessionID = args.takeNewSessionID()
       const created = data.session.create({
         id: newSessionID,
@@ -1421,14 +1327,14 @@ export function Prompt(props: PromptProps) {
       sessionID = created.id
       session = data.session.get(created.id)
       newSession = {
-        gate: created.request.then(async (info) => {
+        gate: created.request.then(async () => {
           if (terminalEnvironment.variables !== undefined) {
             await client.api.session.environment({ sessionID: created.id, variables: terminalEnvironment.variables })
           }
         }),
         recover: (error) => {
           toast.show({
-            title: data.session.get(created.id) ? "Failed to set up session" : "Creating a session failed",
+            title: data.session.get(created.id) ? "初始化会话失败" : "创建会话失败",
             message: errorMessage(error),
             variant: "error",
           })
@@ -1464,7 +1370,7 @@ export function Prompt(props: PromptProps) {
       const cancelCommit = local.model.trackSessionCommit(target, model, agent.id)
       return client.api.session.switchModel({ sessionID: target, model }).catch((error) => {
         cancelCommit()
-        throw new Error(`Failed to switch model: ${errorMessage(error)}`, { cause: error })
+        throw new Error(`切换模型失败：${errorMessage(error)}`, { cause: error })
       })
     }
     const commitSelection = async () => {
@@ -1472,16 +1378,13 @@ export function Prompt(props: PromptProps) {
       await commitModel()
     }
     if (!trimmed) {
-      // Blank Enter in an existing session commits the composer's agent and
-      // model selection, then hands off to the route (queued prompt promotion).
-      await attempt("Failed to prepare session", async () => {
+      await attempt("准备会话失败", async () => {
         await commitSelection()
         await props.onEmptySubmit?.()
       })
       return true
     }
     history.append(entry)
-    // Files history or the stash kept as local paths are sent as the bytes read now, never as this machine's paths.
     const localServer = terminalEnvironment.localServer === true
     const server = richMedia() ? promptServer(client.url) : undefined
     const kept = entry.files?.some((file) => isKeptAttachment(file, localServer, server))
@@ -1489,20 +1392,18 @@ export function Prompt(props: PromptProps) {
       : undefined
     if (kept?.unreadable.length)
       toast.show({
-        message: `Could not read ${kept.unreadable.join(", ")} again, so the prompt was sent without ${kept.unreadable.length === 1 ? "it" : "them"}`,
+        message: `无法重新读取附件 ${kept.unreadable.join(", ")}，已忽略并继续发送`,
         variant: "warning",
       })
     if (currentMode === "shell") {
       move.startSubmit()
       const send = () => client.api.session.shell({ sessionID: target, command: inputText })
       void (newSession ? newSession.gate.then(send) : send()).catch((error) =>
-        newSession ? newSession.recover(error) : fail("Failed to run shell command", error),
+        newSession ? newSession.recover(error) : fail("执行终端命令失败", error),
       )
       setStore("mode", "normal")
     } else if (slashHead && isCommand) {
       const send = async () => {
-        // Commands inherit the composer selection; command-specific overrides
-        // remain server-owned and run after this preparation.
         await commitSelection()
         return client.api.session.command({
           sessionID: target,
@@ -1515,36 +1416,26 @@ export function Prompt(props: PromptProps) {
         })
       }
       void (newSession ? newSession.gate.then(send) : send()).catch((error) =>
-        newSession ? newSession.recover(error) : fail("Failed to run command", error),
+        newSession ? newSession.recover(error) : fail("执行斜杠命令失败", error),
       )
     } else {
       move.startSubmit()
-      if (!(await attempt("Failed to prepare session", prepareAgent))) return true
-      // Revert must settle before optimistic admission: its committed echo
-      // splices every local row at or after the boundary, which would include
-      // a freshly admitted prompt.
+      if (!(await attempt("准备会话失败", prepareAgent))) return true
       if (
         session?.revert &&
-        !(await attempt("Failed to commit revert", () => client.api.session.revert.commit({ sessionID: target })))
+        !(await attempt("提交撤销状态失败", () => client.api.session.revert.commit({ sessionID: target })))
       )
         return false
       if (pendingEditorSelection) {
-        // Keep editor context hidden while admitting it before the corresponding user prompt.
         const send = () =>
           client.api.session.synthetic({
             sessionID: target,
             text: formatEditorContext(pendingEditorSelection),
             resume: false,
           })
-        // Fold into the setup gate so the context still admits before the
-        // user prompt once the session exists.
         if (newSession) newSession.gate = newSession.gate.then(send)
-        else if (!(await attempt("Failed to send editor context", send))) return false
+        else if (!(await attempt("发送编辑器上下文失败", send))) return false
       }
-      // The data layer admits optimistically: the prompt renders immediately
-      // and rolls back if the server rejects it, so submission does not wait
-      // on the network. On rejection the row is already rolled back; restore
-      // the composer unless the user has started typing something new.
       data.session
         .prompt({
           sessionID: target,
@@ -1554,26 +1445,15 @@ export function Prompt(props: PromptProps) {
           skills: entry.skills?.length ? entry.skills : undefined,
           delivery,
           gate: newSession?.gate,
-          // Commit the captured selection after earlier admissions, including
-          // compaction setup. Cached state may still precede their SSE echoes;
-          // the server makes an unchanged selection a no-op.
           prepare: commitModel,
         })
-        .catch((error) => (newSession ? newSession.recover(error) : fail("Failed to send prompt", error)))
+        .catch((error) => (newSession ? newSession.recover(error) : fail("发送消息失败", error)))
       if (pendingEditorSelection) editor.markSelectionSent()
     }
 
-    // Optimistic admission puts the message in the store synchronously, so
-    // the session view renders it on arrival.
     if (!props.sessionID) {
       if (pendingEditorSelection) editor.preserveSelectionFromNewSession()
-      // Text typed while session creation was in flight lives in this (home)
-      // prompt, which unmounts on navigation and would stash it under the
-      // home key. Re-stash it under the new session so that composer restores
-      // it, and clear it here so onCleanup does not also stash it for home.
       if (!disposed && !input.isDestroyed && store.prompt.text) {
-        // Copy before clearing: unwrap returns the live store target, and the
-        // resetComposer store write merges into that same object.
         saveDraft(sessionID, { prompt: { ...unwrap(store.prompt) }, cursor: input.cursorOffset })
         resetComposer()
       }
@@ -1635,13 +1515,13 @@ export function Prompt(props: PromptProps) {
     if (changed()) return
     if (oversized)
       toast.show({
-        message: `${path.basename(oversized)} is over the attachment size limit, so its path was pasted as text`,
+        message: `${path.basename(oversized)} 超过附件大小限制，已作为文本路径粘贴`,
         variant: "warning",
       })
     if (attachments) {
       attachments.forEach((attachment) => {
         if (attachment.type === "text") {
-          pasteText(attachment.content, `[SVG: ${attachment.filename || "image"}]`)
+          pasteText(attachment.content, `[SVG: ${attachment.filename || "图像"}]`)
           return
         }
         pasteAttachment(attachment)
@@ -1660,7 +1540,7 @@ export function Prompt(props: PromptProps) {
         )
       })
       if (extmark && expandPastedText(extmark.id)) return
-      pasteText(pastedContent, `[Pasted ~${lineCount} lines]`)
+      pasteText(pastedContent, `[已粘贴约 ${lineCount} 行]`)
       return
     }
 
@@ -1720,8 +1600,6 @@ export function Prompt(props: PromptProps) {
     resetComposer()
   }
 
-  // Keep the last resolved prompt display visible while destination catalogs load;
-  // availability and submission still use the live location-scoped catalog.
   const promptDisplay = createMemo<{
     agentLabel: string | undefined
     agentColor: RGBA | undefined
@@ -1742,7 +1620,7 @@ export function Prompt(props: PromptProps) {
       const agent = local.agent.current()
       const model = local.model.parsed()
       return {
-        agentLabel: agent ? Locale.titlecase(agent.id) : undefined,
+        agentLabel: agent ? formatAgentDisplayName(agent.id) : undefined,
         agentColor: agent ? local.agent.color(agent.id) : undefined,
         modelLabel: model.model,
         providerLabel: model.provider,
@@ -1757,8 +1635,6 @@ export function Prompt(props: PromptProps) {
       variant: undefined,
     },
   )
-  // What the workspace's limits leave for the selected model, once it is running low. Only OpenCode Console limits
-  // models, so only a model it serves loads them.
   const limits = useUsageLimits()
   createEffect(() => {
     const selected = local.model.current()
@@ -1774,11 +1650,10 @@ export function Prompt(props: PromptProps) {
   const highlight = createMemo(() => {
     if (muted()) return theme.border.base
     if (store.mode === "shell")
-      // The new designs' interactive color matches the first agent's, so shell takes the second categorical color.
       return newDesigns() ? (theme.categorical[1] ?? theme.categorical[0])[400] : theme.text.action.primary.selected
     return promptDisplay().agentColor ?? theme.border.base
   })
-  const agentLabel = createMemo(() => (store.mode === "shell" ? "Shell" : promptDisplay().agentLabel))
+  const agentLabel = createMemo(() => (store.mode === "shell" ? "终端" : promptDisplay().agentLabel))
   const animateMetadata = !revealedPromptMetadata.has(local)
   const metadataAnimationsEnabled = () => animationsEnabled() && animateMetadata
   const agentMetaAlpha = createFadeIn(() => !!agentLabel(), metadataAnimationsEnabled)
@@ -1803,19 +1678,17 @@ export function Prompt(props: PromptProps) {
   const placeholderText = createMemo(() => {
     const value = (() => {
       if (store.mode === "shell") {
-        if (!shell().length) return undefined
-        return `Run a command… "${shell()[store.placeholder % shell().length]}"`
+        if (!shell().length) return "输入终端命令，按 Esc 退出终端模式…"
+        return `输入终端命令… 例如 "${shell()[store.placeholder % shell().length]}"`
       }
-      if (!list().length) return undefined
-      return `Ask anything… "${list()[store.placeholder % list().length]}"`
+      if (!list().length) return "输入问题，@ 引用文件/图片，/ 调用命令…"
+      return `输入问题，@ 引用文件/图片，/ 调用命令… 例如 "${list()[store.placeholder % list().length]}"`
     })()
-    if (!value) return undefined
     const width = dimensions().width < 44 ? dimensions().width - 5 : Math.min(75, dimensions().width - 4) - 5
     return Locale.takeWidth(value, Math.max(1, width)).trimEnd()
   })
   const footerLocation = createMemo(() => {
     if (!props.sessionID) {
-      // No session yet: show where the next session will be created.
       return currentLocation.ref ?? data.location.default()
     }
     if (status() !== "idle") return
@@ -1837,7 +1710,6 @@ export function Prompt(props: PromptProps) {
   })
   const locationActions = useWorkingDirectoryActions({
     directory: () => footerLocation()?.directory,
-    onMove: () => void move.open(),
   })
 
   const spinnerDef = createMemo(() => {
@@ -1847,14 +1719,12 @@ export function Prompt(props: PromptProps) {
         color,
         style: "blocks",
         inactiveFactor: 0.6,
-        // enableFading: false,
         minAlpha: 0.3,
       }),
       color: createColors({
         color,
         style: "blocks",
         inactiveFactor: 0.6,
-        // enableFading: false,
         minAlpha: 0.3,
       }),
     }
@@ -1930,7 +1800,7 @@ export function Prompt(props: PromptProps) {
                           when={!failed()}
                           fallback={
                             <box width="100%" height="100%" alignItems="center" justifyContent="center">
-                              <text fg={theme.text.muted}>No preview</text>
+                              <text fg={theme.text.muted}>无预览</text>
                             </box>
                           }
                         >
@@ -1963,7 +1833,7 @@ export function Prompt(props: PromptProps) {
                     }}
                   >
                     <text fg={theme.text.muted} wrapMode="none" truncate>
-                      +{imageAttachments().length - visibleImageAttachments().length} more
+                      +{imageAttachments().length - visibleImageAttachments().length} 更多
                     </text>
                   </box>
                 </Show>
@@ -1994,8 +1864,6 @@ export function Prompt(props: PromptProps) {
               }}
               onSubmit={() => {
                 if (disabled()) return
-                // IME: double-defer so the last composed character (e.g. Korean
-                // hangul) is flushed to plainText before we read it for submission.
                 setTimeout(() => setTimeout(() => submit(), 0), 0)
               }}
               onPaste={(event: PasteEvent) => {
@@ -2004,20 +1872,13 @@ export function Prompt(props: PromptProps) {
                   return
                 }
 
-                // Normalize line endings at the boundary
-                // Windows ConPTY/Terminal often sends CR-only newlines in bracketed paste
-                // Replace CRLF first, then any remaining CR
                 const normalizedText = decodePasteBytes(event.bytes).replace(/\r\n/g, "\n").replace(/\r/g, "\n")
 
-                // Windows Terminal <1.25 can surface image-only clipboard as an
-                // empty bracketed paste. Windows Terminal 1.25+ does not.
                 if (event.bytes.byteLength === 0) {
                   keymap.dispatch("prompt.paste")
                   return
                 }
 
-                // Once we cross an async boundary below, the terminal may perform its
-                // default paste unless we suppress it first and handle insertion ourselves.
                 event.preventDefault()
 
                 void enqueuePaste((changed) => pasteInputText(normalizedText, changed))
@@ -2027,7 +1888,6 @@ export function Prompt(props: PromptProps) {
                 Object.assign(r, {
                   getClipboardText: (text: string) => {
                     const range = r.getSelection()
-                    // A selection spanning other renderables is not indexed relative to this textarea.
                     if (!range || text !== r.getSelectedText()) {
                       return expandPastedTextPlaceholders(text, store.prompt.pasted)
                     }
@@ -2149,7 +2009,7 @@ export function Prompt(props: PromptProps) {
                   <Match when={move.pendingNew()}>
                     <box paddingLeft={3} height={1} minHeight={0} flexShrink={1}>
                       <text fg={theme.hue.accent[500]} wrapMode="none" truncate>
-                        (new worktree)
+                        （新工作目录）
                       </text>
                     </box>
                   </Match>
@@ -2206,13 +2066,13 @@ export function Prompt(props: PromptProps) {
             return {
               display: value,
               value,
-              description: "recent",
+              description: "最近使用",
               isDirectory: true,
               path: value,
               absolute: item.directory,
               destructive: {
                 id: item.directory,
-                confirm: "Press ctrl+d to confirm",
+                confirm: "按 Ctrl+D 确认移除",
                 run: () => directoryRecents.remove(projectID, item.directory),
               },
             }

@@ -1,10 +1,9 @@
-import { batch, createEffect, createMemo, createResource, createSignal, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, onCleanup, Show } from "solid-js"
 import type { OpenCodeEvent, SessionInfo } from "@opencode/client"
 import path from "path"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
 import { DIALOG_LIST_INSET, dialogWidth, useDialog } from "../ui/dialog"
-import { DialogSelect, dialogSelectContentWidth, type DialogSelectRef } from "../ui/dialog-select"
-import { DialogPrompt } from "../ui/dialog-prompt"
+import { DialogSelect, dialogSelectContentWidth } from "../ui/dialog-select"
 import { useRoute } from "../context/route"
 import { useData } from "../context/data"
 import { useClient } from "../context/client"
@@ -20,7 +19,7 @@ import { useToast } from "../ui/toast"
 import { errorMessage } from "../util/error"
 import { stringWidth } from "../util/string-width"
 import { parseSessionID } from "@opencode/util/session-mention"
-import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
+import { isFallbackTitle } from "@opencode/util/session-title-fallback"
 import { sessionStatusGutter } from "./dialog-session-list"
 import { Spinner } from "./spinner"
 import { projectName } from "../util/project"
@@ -30,11 +29,26 @@ export const DialogOpenKey = Symbol("DialogOpen")
 
 type OpenTarget =
   | { type: "session"; sessionID: string }
-  | { type: "project"; directory: string; projectID?: string }
+  | { type: "project"; directory: string }
+  | { type: "directory"; directory: string }
 
-type OpenView = { type: "projects" } | { type: "worktrees"; projectID: string }
+function formatOpenSessionTitle(session: Pick<SessionInfo, "title" | "parentID">) {
+  if (session.title && !isFallbackTitle(session.title)) return session.title
+  return session.parentID ? "子会话" : "新会话"
+}
 
-type OpenSelection = { view: OpenView; filter: string; selected?: OpenTarget }
+function looksLikePathInput(input: string): boolean {
+  return (
+    input === "~" ||
+    input.startsWith("~/") ||
+    input.startsWith("/") ||
+    input.startsWith("./") ||
+    input.startsWith("../") ||
+    input === "." ||
+    input === ".." ||
+    input.includes("/")
+  )
+}
 
 export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: SessionInfo[]) => void }) {
   const dialog = useDialog()
@@ -50,12 +64,13 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
   const shortcuts = Keymap.useShortcuts()
   const [filter, setFilter] = createSignal("")
   const [selectionMoved, setSelectionMoved] = createSignal(false)
+  const [switching, setSwitching] = createSignal(false)
   let closed = false
   onCleanup(() => {
     closed = true
   })
+
   const [recent] = createResource(() => {
-    // A late read must not overwrite deletion or placement facts observed in flight.
     const changed = new Map<string, Extract<OpenCodeEvent, { type: "session.deleted" | "session.moved" }>>()
     const unsubscribe = client.event.listen((message) => {
       const event = message.details
@@ -79,64 +94,12 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
       .catch(() => false)
       .finally(unsubscribe)
   })
+
   const [projects] = createResource(() =>
     data.project.sync().then(
       () => true,
       () => false,
     ),
-  )
-  const [view, setView] = createSignal<OpenView>({ type: "projects" })
-  const projectID = () => {
-    const current = view()
-    return current.type === "worktrees" ? current.projectID : undefined
-  }
-  const [focus, setFocus] = createSignal<OpenTarget>()
-  const [creation, setCreation] = createSignal<OpenSelection>()
-  const [creating, setCreating] = createSignal(false)
-  let projectsSelection: OpenSelection | undefined
-  let select: DialogSelectRef<OpenTarget> | undefined
-  let pending: OpenSelection | undefined
-  function snapshot(): OpenSelection {
-    return { view: view(), filter: select?.filter ?? "", selected: select?.selected?.value }
-  }
-  function restore(next: OpenSelection) {
-    batch(() => {
-      setView(next.view)
-      setSelectionMoved(false)
-      setFocus(next.selected)
-      select?.setFilter(next.filter)
-    })
-    if (next.selected) select?.moveTo(next.selected)
-  }
-  function back() {
-    if (projectsSelection) restore(projectsSelection)
-  }
-  function newWorktree() {
-    if (!projectID()) return
-    setCreation(snapshot())
-  }
-  function cancelCreation() {
-    pending = creation()
-    setCreation(undefined)
-  }
-  const [worktrees, worktreeActions] = createResource(projectID, (projectID) =>
-    client.api.worktree.list({ projectID }).catch((error: unknown) => {
-      toast.show({ title: "Loading worktrees failed", message: errorMessage(error), variant: "error" })
-      return []
-    }),
-  )
-
-  const refreshed = new Set<string>()
-  createEffect(() => {
-    const id = projectID()
-    if (!id || worktrees.latest === undefined || refreshed.has(id)) return
-    refreshed.add(id)
-    void client.api.worktree.refresh({ projectID: id }).catch(() => undefined)
-  })
-  onCleanup(
-    client.event.on("worktree.updated", (event) => {
-      if (event.data.projectID === projectID()) void worktreeActions.refetch()
-    }),
   )
 
   const [matched] = createResource(
@@ -193,18 +156,59 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
     })
   })
 
+  const switchToDirectory = async (directory: string) => {
+    if (switching()) return
+    setSwitching(true)
+    try {
+      const resolved = await client.api.location.get({ location: { directory } }).catch((error: unknown) => {
+        toast.show({ title: "切换工作目录失败", message: errorMessage(error), variant: "error" })
+        return undefined
+      })
+      if (!resolved) return
+
+      if (route.data.type === "session") {
+        const activeSessionID = route.data.sessionID
+        const moved = await client.api.session
+          .move({ sessionID: activeSessionID, directory: resolved.directory })
+          .then(
+            () => true,
+            (error: unknown) => {
+              toast.show({ title: "切换工作目录失败", message: errorMessage(error), variant: "error" })
+              return false
+            },
+          )
+        if (!moved) return
+        location.set({ directory: resolved.directory })
+        dialog.clear()
+        toast.show({
+          variant: "success",
+          message: `已切换工作目录至 ${abbreviateHome(resolved.directory, paths.home)}`,
+        })
+        return
+      }
+
+      const target = { directory: resolved.directory }
+      dialog.clear()
+      location.set(target)
+      route.navigate({ type: "home", location: target })
+      toast.show({
+        variant: "success",
+        message: `已切换工作目录至 ${abbreviateHome(resolved.directory, paths.home)}`,
+      })
+    } finally {
+      setSwitching(false)
+    }
+  }
+
   const options = createMemo(() => {
     const tabs = openTabs()
     const currentID = currentSessionID()
-    // With an empty query the menu shows what is not already one keystroke away: open tabs are
-    // visible in the strip, so recents exclude them unless a background session is awaiting input.
-    // Typing widens the pool to every session so matching a loaded tab by name still switches to it.
     const candidates = sessions().filter(
       (session) => !tabs.has(session.id) || (attention(session.id) && session.id !== currentID),
     )
     const attentionCount = candidates.filter((session) => attention(session.id)).length
-    const recent = filter().trim() ? sessions() : candidates.slice(0, Math.max(RECENT_LIMIT, attentionCount))
-    const sessionOptions = recent.map((session) => {
+    const recentList = filter().trim() ? sessions() : candidates.slice(0, Math.max(RECENT_LIMIT, attentionCount))
+    const sessionOptions = recentList.map((session) => {
       const project = data.project.get(session.projectID)
       const name = projectName(project)
       const basename = path.basename(session.location.directory)
@@ -217,13 +221,13 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
         !state &&
         (data.session.status(session.id) === "running" ||
           data.session.family(session.id).some((id) => data.session.status(id) === "running"))
+      const title = formatOpenSessionTitle(session)
       return {
-        title: withTimestampedFallback(session),
-        searchText: `${session.id} ${session.location.directory}`,
+        title,
+        searchText: `${title} ${session.id} ${session.location.directory}`,
         value: { type: "session", sessionID: session.id } as OpenTarget,
-        category: "Sessions",
+        category: "最近会话",
         footer: `${label ? `${Locale.truncate(label, 30)} · ` : ""}${timeAgo(session.time.updated)}`,
-        onSelect: () => location.set(session.location),
         gutter: sessionStatusGutter(
           theme,
           state,
@@ -234,251 +238,137 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
     })
 
     const current = location.ref ?? data.location.default()
+    const knownDirectories = new Set<string>()
     const projectOptions = data.project
       .list()
       .filter((project) => project.canonical !== "/")
-      // Historical project identities can share a checkout. The list is newest-active first.
-      .filter((project, index, projects) => projects.findIndex((item) => item.canonical === project.canonical) === index)
+      .filter((project, index, list) => list.findIndex((item) => item.canonical === project.canonical) === index)
       .map((project) => ({ directory: project.canonical, project }))
       .map((item) => {
+        knownDirectories.add(item.directory)
         const title =
           item.directory === item.project?.canonical
             ? (projectName(item.project) ?? path.basename(item.directory))
             : path.basename(item.directory)
         const footer = abbreviateHome(item.directory, paths.home)
-        const git = item.project?.vcs === "git"
         const width =
-          dialogSelectContentWidth(Math.min(dialogWidth("large"), dimensions().width - 2)) -
-          stringWidth(title) -
-          (git ? 2 : 0)
+          dialogSelectContentWidth(Math.min(dialogWidth("large"), dimensions().width - 2)) - stringWidth(title)
         return {
           title,
-          footer: `${truncateFilePath(footer, width)}${git ? " →" : ""}`,
-          searchText: `${footer} ${projectName(item.project) ?? ""}`,
+          footer: truncateFilePath(footer, width),
+          searchText: `${footer} ${item.directory} ${projectName(item.project) ?? ""}`,
           value: {
             type: "project",
             directory: item.directory,
-            ...(git ? { projectID: item.project!.id } : {}),
           } as OpenTarget,
-          category: "Projects",
+          category: "项目工作区",
           gutter:
-            item.directory === current.directory ||
-            item.directory === location.current?.project.canonical
+            item.directory === current.directory || item.directory === location.current?.project.canonical
               ? () => <text fg={theme.text.formfield.selected}>●</text>
               : undefined,
         }
       })
 
-    return [...sessionOptions, ...projectOptions]
-  })
-
-  const worktreeOptions = createMemo(() => {
-    const id = projectID()
-    if (!id) return []
-    const project = data.project.get(id)
-    if (!project) return []
-    const current = location.ref ?? data.location.default()
-    const directories = [
-      project.canonical,
-      ...(worktrees.loading ? [] : (worktrees() ?? [])).map((worktree) => worktree.directory),
-    ]
-    const width = Math.max(
-      0,
-      dialogSelectContentWidth(Math.min(dialogWidth("large"), dimensions().width - 2)) -
-        Math.max(
-          ...directories.map((directory) =>
-            stringWidth(
-              directory === project.canonical
-                ? (projectName(project) ?? path.basename(directory))
-                : path.basename(directory),
-            ),
-          ),
-        ),
-    )
-    return directories
-      .filter((directory, index) => directories.indexOf(directory) === index)
-      .toSorted((a, b) => {
-        if (a === project.canonical) return -1
-        if (b === project.canonical) return 1
-        if (a === current.directory) return -1
-        if (b === current.directory) return 1
-        return 0
-      })
-      .map((directory) => {
-        const title =
-          directory === project.canonical
-            ? (projectName(project) ?? path.basename(directory))
-            : path.basename(directory)
-        const footer = truncateFilePath(abbreviateHome(directory, paths.home), width)
-        return {
+    const trimmed = filter().trim()
+    const customDirOptions: typeof projectOptions = []
+    if (trimmed && !parseSessionID(trimmed)) {
+      const expanded =
+        trimmed === "~"
+          ? paths.home
+          : trimmed.startsWith("~/")
+            ? path.join(paths.home, trimmed.slice(2))
+            : trimmed
+      const resolvedDir = path.resolve(current.directory, expanded)
+      if (!knownDirectories.has(resolvedDir) || looksLikePathInput(trimmed)) {
+        const displayPath = abbreviateHome(resolvedDir, paths.home)
+        const title = `切换至目录：${displayPath}`
+        const width = Math.max(
+          10,
+          dialogSelectContentWidth(Math.min(dialogWidth("large"), dimensions().width - 2)) - stringWidth(title),
+        )
+        customDirOptions.push({
           title,
-          footer: footer + " ".repeat(Math.max(0, width - stringWidth(footer))),
-          value: { type: "project", directory } as OpenTarget,
+          footer: truncateFilePath(resolvedDir, width),
+          searchText: `${trimmed} ${resolvedDir} ${displayPath}`,
+          value: {
+            type: "directory",
+            directory: resolvedDir,
+          } as OpenTarget,
+          category: "指定工作目录",
           gutter:
-            directory === current.directory ? () => <text fg={theme.text.formfield.selected}>●</text> : undefined,
-        }
-      })
+            resolvedDir === current.directory
+              ? () => <text fg={theme.text.formfield.selected}>●</text>
+              : undefined,
+        })
+      }
+    }
+
+    return [...customDirOptions, ...sessionOptions, ...projectOptions]
   })
 
   return (
     <box>
-      <Show
-        when={creation()}
-        fallback={
-          <DialogSelect
-            ref={(value) => {
-              select = value
-              dialog.setSize("large")
-              if (!pending) return
-              const previous = pending
-              pending = undefined
-              restore(previous)
-            }}
-            title={projectID() ? `${projectName(data.project.get(projectID()!)) ?? "Project"} / Worktrees` : "Open"}
-            placeholder={projectID() ? "Search worktrees…" : "Search sessions and projects…"}
-            options={projectID() ? worktreeOptions() : options()}
-            current={
-              currentSessionID() ? ({ type: "session", sessionID: currentSessionID()! } as OpenTarget) : undefined
-            }
-            focusTarget={focus()}
-            focusCurrent={focus() !== undefined}
-            sectionNavigation={true}
-            preserveSelection={selectionMoved()}
-            onMove={() => {
-              setSelectionMoved(true)
-            }}
-            onCancel={view().type === "projects" ? undefined : back}
-            onFilter={setFilter}
-            emptyView={
-              <Show when={!recent.loading && !projects.loading}>
-                <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
-                  <text fg={theme.text.muted}>No recent sessions or projects</text>
-                </box>
-              </Show>
-            }
-            footer={
-              <Show
-                when={
-                  projectID()
-                    ? worktrees.loading
-                    : recent.loading || projects.loading || recent() === false || projects() === false
-                }
-              >
-                <box>
-                  <Show when={projectID() && worktrees.loading}>
-                    <Spinner color={theme.text.muted}>Loading worktrees…</Spinner>
-                  </Show>
-                  <Show when={!projectID() && (recent.loading || projects.loading)}>
-                    <Spinner color={theme.text.muted}>Refreshing sessions and projects…</Spinner>
-                  </Show>
-                  <Show when={!projectID() && (recent() === false || projects() === false)}>
-                    <text fg={theme.text.feedback.error.base}>
-                      Could not refresh{" "}
-                      {recent() === false ? (projects() === false ? "sessions and projects" : "sessions") : "projects"}.
-                    </text>
-                  </Show>
-                </box>
-              </Show>
-            }
-            bindings={[
-              ...(!projectID()
-                ? [
-                    {
-                      bind: "right",
-                      title: "Show project worktrees",
-                      group: "Dialog",
-                      run: () => {
-                        const target = select?.selected?.value
-                        if (target?.type !== "project" || !target.projectID) return
-                        projectsSelection = snapshot()
-                        restore({
-                          view: { type: "worktrees", projectID: target.projectID },
-                          filter: "",
-                          selected: {
-                            type: "project",
-                            directory: target.directory,
-                          },
-                        })
-                      },
-                    },
-                  ]
-                : []),
-              ...(projectID()
-                ? [
-                    {
-                      bind: "left",
-                      title: "Return to projects",
-                      group: "Dialog",
-                      run: back,
-                    },
-                    { bind: "ctrl+n", title: "New worktree", group: "Dialog", run: newWorktree },
-                  ]
-                : []),
-            ]}
-            footerHints={[...(projectID() ? [{ title: "new worktree", label: "ctrl+n" }] : [])]}
-            noMatchView={
-              <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
-                <text fg={theme.text.muted}>
-                  {projectID()
-                    ? worktrees.loading
-                      ? "Loading worktrees…"
-                      : "No matching worktrees"
-                    : recent.loading || projects.loading || matched.loading
-                      ? "Searching sessions and projects…"
-                      : shortcuts.get("session.list")
-                        ? `No matches · search all sessions with ${shortcuts.get("session.list")}`
-                        : "No matches"}
-                </text>
-              </box>
-            }
-            onSelect={(option) => {
-              dialog.clear()
-              if (option.value.type === "session") {
-                route.navigate({ type: "session", sessionID: option.value.sessionID })
-                return
-              }
-              const target = {
-                directory: option.value.directory,
-              }
-              route.navigate({ type: "home", location: target })
-              location.set(target)
-            }}
-          />
+      <DialogSelect
+        ref={() => {
+          dialog.setSize("large")
+        }}
+        title="切换会话或工作目录"
+        placeholder="搜索最近会话、项目，或直接输入目录路径…"
+        options={options()}
+        locked={switching()}
+        current={
+          currentSessionID() ? ({ type: "session", sessionID: currentSessionID()! } as OpenTarget) : undefined
         }
-      >
-        <DialogPrompt
-          size="large"
-          title={`${projectName(data.project.get(projectID()!)) ?? "Project"} / New worktree`}
-          placeholder="Worktree name (optional)"
-          description={() => <text fg={theme.text.muted}>Leave blank for a random name.</text>}
-          busy={creating()}
-          busyText="Creating worktree…"
-          onCancel={cancelCreation}
-          onConfirm={(value) => {
-            const id = projectID()!
-            const previous = creation()
-            setCreating(true)
-            void client.api.worktree
-              .create({
-                projectID: id,
-                ...(value.trim() ? { name: value.trim() } : {}),
-              })
-              .then((created) => {
-                if (closed || creation() !== previous) return
-                const target = {
-                  directory: created.directory,
-                }
-                dialog.clear()
-                route.navigate({ type: "home", location: target })
-                location.set(target)
-              })
-              .catch((error: unknown) =>
-                toast.show({ title: "Creating worktree failed", message: errorMessage(error), variant: "error" }),
-              )
-              .finally(() => setCreating(false))
-          }}
-        />
-      </Show>
+        sectionNavigation={true}
+        preserveSelection={selectionMoved()}
+        onMove={() => {
+          setSelectionMoved(true)
+        }}
+        onFilter={setFilter}
+        emptyView={
+          <Show when={!recent.loading && !projects.loading}>
+            <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
+              <text fg={theme.text.muted}>暂无最近会话或项目目录，可直接输入路径切换工作目录</text>
+            </box>
+          </Show>
+        }
+        footer={
+          <Show when={recent.loading || projects.loading || recent() === false || projects() === false}>
+            <box>
+              <Show when={recent.loading || projects.loading}>
+                <Spinner color={theme.text.muted}>正在刷新会话与项目列表…</Spinner>
+              </Show>
+              <Show when={recent() === false || projects() === false}>
+                <text fg={theme.text.feedback.error.base}>
+                  刷新{recent() === false ? (projects() === false ? "会话与项目" : "会话") : "项目"}失败。
+                </text>
+              </Show>
+            </box>
+          </Show>
+        }
+        noMatchView={
+          <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
+            <text fg={theme.text.muted}>
+              {recent.loading || projects.loading || matched.loading
+                ? "正在搜索会话与项目…"
+                : shortcuts.get("session.list")
+                  ? `未找到匹配项 · 按 ${shortcuts.get("session.list")} 可搜索全部历史会话`
+                  : "未找到匹配项"}
+            </text>
+          </box>
+        }
+        onSelect={(option) => {
+          const val = option.value
+          if (val.type === "session") {
+            const targetSession = sessions().find((entry) => entry.id === val.sessionID)
+            if (targetSession) location.set(targetSession.location)
+            dialog.clear()
+            route.navigate({ type: "session", sessionID: val.sessionID })
+            return
+          }
+          void switchToDirectory(val.directory)
+        }}
+      />
     </box>
   )
 }
@@ -495,13 +385,13 @@ export function moveOpenSession(session: SessionInfo, event: Extract<OpenCodeEve
 
 function timeAgo(timestamp: number) {
   const minutes = Math.floor((Date.now() - timestamp) / 60_000)
-  if (minutes < 1) return "now"
-  if (minutes < 60) return `${minutes}m`
+  if (minutes < 1) return "刚刚"
+  if (minutes < 60) return `${minutes} 分钟前`
   const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours}h`
+  if (hours < 24) return `${hours} 小时前`
   const days = Math.floor(hours / 24)
-  if (days < 30) return `${days}d`
+  if (days < 30) return `${days} 天前`
   const months = Math.floor(days / 30)
-  if (months < 12) return `${months}mo`
-  return `${Math.floor(days / 365)}y`
+  if (months < 12) return `${months} 个月前`
+  return `${Math.floor(days / 365)} 年前`
 }

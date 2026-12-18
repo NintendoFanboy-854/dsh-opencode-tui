@@ -12,8 +12,13 @@ export function prioritizeFavorites<T extends { value: { providerID: string; mod
   )
 }
 
-// The server owns model order (`Model.available()`: preferred free models first when signed out, newest first
-// otherwise). This only applies the picker's grouping and keeps the server's order for everything else.
+function providerRank(providerID: string | undefined): number {
+  if (!providerID) return 99
+  if (providerID === "deepseek-account") return 0
+  if (providerID === "deepseek-official" || providerID === "deepseek") return 1
+  return 10
+}
+
 export function sortModelOptions<
   T extends {
     providerID?: string
@@ -22,13 +27,10 @@ export function sortModelOptions<
   },
 >(options: T[], grouped = true) {
   return options.toSorted((a, b) => {
-    const provider = grouped
-      ? Number(b.providerID === "opencode-go") - Number(a.providerID === "opencode-go") ||
-        Number(b.providerID === "opencode") - Number(a.providerID === "opencode")
-      : 0
+    const provider = grouped ? providerRank(a.providerID) - providerRank(b.providerID) : 0
     if (provider !== 0) return provider
 
-    const name = grouped ? (a.providerName ?? "").localeCompare(b.providerName ?? "") : 0
+    const name = grouped ? (a.providerName ?? "").localeCompare(b.providerName ?? "", "zh-CN") : 0
     if (name !== 0) return name
 
     return Number(b.free === true) - Number(a.free === true)
@@ -39,16 +41,19 @@ export function isFreeModel(model: { cost: ReadonlyArray<{ input: number }> }) {
   return model.cost.length > 0 && model.cost.every((cost) => cost.input === 0)
 }
 
-/** The favorite marker. A styled span keeps its color on the highlighted row, where plain trailing text turns secondary. */
 export function FavoriteMarker() {
   const theme = useTheme().surface("dialog")
-  return <span style={{ fg: theme.text.formfield.selected }}>*</span>
+  return <span style={{ fg: theme.text.formfield.selected }}>★</span>
 }
 
-/**
- * Price, input modalities, context window and reasoning support for the selected model, after what its usage limits
- * leave when `usage` says so.
- */
+const MODALITY_NAMES: Record<string, string> = {
+  text: "文本",
+  image: "图片",
+  pdf: "PDF",
+  audio: "音频",
+  video: "视频",
+}
+
 export function ModelDetail(props: {
   model: ModelInfo
   price?: boolean
@@ -56,16 +61,16 @@ export function ModelDetail(props: {
 }) {
   const theme = useTheme().surface("dialog")
   const price = () => {
-    if (isFreeModel(props.model)) return "Free"
+    if (isFreeModel(props.model)) return "免费"
     const cost = props.model.cost[0]
     if (!cost) return ""
     return `$${dollars(cost.input)}/$${dollars(cost.output)}`
   }
   const facts = () =>
     [
-      props.model.capabilities.input.map(modality).join(", "),
-      tokens(props.model.limit.context),
-      ...(props.model.variants.length > 0 ? ["Reasoning"] : []),
+      props.model.capabilities.input.map(modality).join("、"),
+      `${tokens(props.model.limit.context)} 上下文`,
+      ...(props.model.variants.length > 0 ? ["支持深度思考"] : []),
     ].filter(Boolean)
   const list = (items: string[]) => (
     <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>
@@ -98,7 +103,7 @@ export function ModelDetail(props: {
           <text fg={usage().danger ? theme.text.feedback.error.base : theme.text.muted} wrapMode="none">
             {usage().text}
           </text>
-          {list([...(price() && price() !== "Free" ? [`${price()} per 1M`] : [price()]), ...facts()].filter(Boolean))}
+          {list([...(price() && price() !== "免费" ? [`${price()} / 百万 Token`] : [price()]), ...facts()].filter(Boolean))}
         </box>
       )}
     </Show>
@@ -110,7 +115,9 @@ function dollars(value: number) {
 }
 
 function modality(value: string) {
-  if (value === "pdf") return "PDF"
+  const lower = value.toLowerCase()
+  if (MODALITY_NAMES[lower]) return MODALITY_NAMES[lower]!
+  if (lower === "pdf") return "PDF"
   return value.charAt(0).toUpperCase() + value.slice(1)
 }
 

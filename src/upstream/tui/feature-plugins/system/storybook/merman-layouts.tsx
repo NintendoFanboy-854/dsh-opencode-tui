@@ -9,48 +9,48 @@ import { StoryFooter } from "./footer"
 const fixtures = [
   {
     id: "deployment",
-    title: "Deployment architecture",
+    title: "部署架构图",
     source: `flowchart LR
-  Client[OpenCode client]
+  Client[DeepSeek client]
 
-  subgraph CF[Cloudflare]
-    DNS[opencode.ai]
+  subgraph CF[Edge Gateway]
+    DNS[deepseek.com]
     Web[Console frontend Worker]
     Proxy[Console API proxy Worker]
     Infer[inference-next Worker]
     KV[Model registry KV]
-    Redis[Upstash Redis]
-    Logs[Axiom / Cloudflare logs]
-    Lake[Pipeline to R2 data lake]
+    Redis[Session cache]
+    Logs[Telemetry logs]
+    Lake[Pipeline to data lake]
   end
 
-  subgraph AWS[AWS]
-    EKS[EKS cluster]
+  subgraph Cluster[Compute]
+    EKS[Inference cluster]
     API[Console API pod<br/>1 replica]
     OTEL[OTel collector]
-    ECR[ECR]
+    ECR[Registry]
   end
 
-  DB[(PlanetScale)]
-  Models[Anthropic / OpenAI / other providers]
+  DB[(Primary DB)]
+  Models[DeepSeek-V3 / DeepSeek-R1 / providers]
 
   Client -->|/inference/*| DNS --> Infer
   Client -->|/console/*| DNS --> Web
   Web -->|/console/api, /auth, etc.| Proxy
-  Proxy -->|Cloudflare VPC service| API
-  Infer -->|public DATABASE_URL| DB
+  Proxy -->|VPC service| API
+  Infer -->|DATABASE_URL| DB
   Infer --> KV
   Infer --> Redis
   Infer --> Models
   Infer --> Logs
   Infer --> Lake
-  API -->|private DATABASE_AWS_URL| DB
+  API -->|PRIVATE_DB_URL| DB
   API --> OTEL
   ECR --> API`,
   },
   {
     id: "nested-flow",
-    title: "Nested directed groups",
+    title: "嵌套有向分组",
     source: `flowchart LR
   Input([Input]) --> Parse
   subgraph Outer[Outer orchestration]
@@ -69,7 +69,7 @@ const fixtures = [
   },
   {
     id: "state-feedback",
-    title: "Dense state feedback",
+    title: "高密度状态流转",
     source: `stateDiagram-v2
   direction TB
   [*] --> Root
@@ -87,7 +87,7 @@ const fixtures = [
   },
   {
     id: "state-composite",
-    title: "Nested composite lifecycle",
+    title: "嵌套复合生命周期",
     source: `stateDiagram-v2
   direction LR
   state Session {
@@ -123,26 +123,26 @@ function MermanLayoutsStory(props: { context: Plugin.Context }) {
     commands: [
       {
         bind: "escape",
-        title: "Back to storybook",
-        group: "Storybook",
+        title: "返回组件预览",
+        group: "组件预览",
         run: () => props.context.ui.router.navigate({ type: "plugin", name: "storybook" }),
       },
       {
         bind: "left,k",
-        title: "Previous fixture",
-        group: "Storybook",
+        title: "上一个示例",
+        group: "组件预览",
         run: () => move(-1),
       },
       {
         bind: "right,j",
-        title: "Next fixture",
-        group: "Storybook",
+        title: "下一个示例",
+        group: "组件预览",
         run: () => move(1),
       },
       {
         bind: "r",
-        title: "Reset fixture",
-        group: "Storybook",
+        title: "重置示例",
+        group: "组件预览",
         run: () => {
           setSelected(0)
           setGeneration((current) => current + 1)
@@ -181,12 +181,12 @@ function MermanLayoutsStory(props: { context: Plugin.Context }) {
       </Show>
       <StoryFooter
         context={props.context}
-        title="storybook / Mermaid layouts"
+        title="组件预览 / Mermaid 布局"
         details={[`${selected() + 1}/${fixtures.length}`, fixture().id, `${dimensions().width}x${dimensions().height}`]}
         controls={[
-          { shortcut: "j/k or ←/→", label: "fixture" },
-          { shortcut: "r", label: "reset" },
-          { shortcut: "esc", label: "back" },
+          { shortcut: "j/k 或 ←/→", label: "切换示例" },
+          { shortcut: "r", label: "重置" },
+          { shortcut: "esc", label: "返回" },
         ]}
       />
     </box>
@@ -195,6 +195,6 @@ function MermanLayoutsStory(props: { context: Plugin.Context }) {
 
 export const mermanLayoutsStory: Story = {
   id: "merman-layouts",
-  title: "Mermaid layouts",
+  title: "Mermaid 布局",
   render: (context) => <MermanLayoutsStory context={context} />,
 }

@@ -2,20 +2,20 @@ export function errorDetails(input: { title: string; error: string; context?: st
   const text = [
     input.title,
     ...(input.context ? [input.context] : []),
-    `Error: ${input.error}`,
-    ...(input.diagnosticRef ? [`Reference: ${input.diagnosticRef}`] : []),
+    `错误: ${input.error}`,
+    ...(input.diagnosticRef ? [`诊断编号: ${input.diagnosticRef}`] : []),
   ].join("\n")
   return {
     text,
     prompt: [
-      "Investigate why this OpenCode component failed in the current project.",
+      "请排查当前项目中该 DeepSeek Harness 组件发生故障的根本原因。",
       text,
       ...(input.diagnosticRef
         ? [
-            `Find the server log entry matching reference ${input.diagnosticRef} and inspect its original cause. If the server logs are not accessible from this session, say so and ask for the matching log entry; do not infer the cause from the reference alone.`,
+            `请查找与诊断编号 ${input.diagnosticRef} 匹配的运行日志并分析触发原因。若当前会话无法读取对应日志，请明确说明并请求提供该日志条目，不要仅凭编号猜测原因。`,
           ]
         : []),
-      "Inspect the relevant project and global OpenCode configuration, startup or loading behavior, required environment variables or credentials, dependencies, and logs. Identify the root cause and recommend a fix. Do not expose credentials.",
+      "请检查相关的项目配置、启动加载流程、所需环境变量与凭证状态、依赖项以及日志，定位问题根因并给出修复建议。注意切勿泄露任何密钥或敏感凭证。",
     ].join("\n\n"),
   }
 }

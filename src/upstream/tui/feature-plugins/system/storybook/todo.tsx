@@ -10,10 +10,10 @@ import { StoryFooter } from "./footer"
 const statuses: TodoStatus[] = ["pending", "in_progress", "completed", "cancelled"]
 
 const initial = [
-  { content: "Read the existing sidebar plugins", status: "completed" as TodoStatus },
-  { content: "Derive the current list from the latest todowrite call", status: "in_progress" as TodoStatus },
-  { content: "Render the todowrite tool part like V1", status: "pending" as TodoStatus },
-  { content: "Add a database table for todos", status: "cancelled" as TodoStatus },
+  { content: "读取现有侧栏插件实现", status: "completed" as TodoStatus },
+  { content: "从最新 todowrite 调用推导任务清单", status: "in_progress" as TodoStatus },
+  { content: "渲染待办事项工具卡片", status: "pending" as TodoStatus },
+  { content: "新增独立的待办数据表", status: "cancelled" as TodoStatus },
 ]
 
 function TodoStory(props: { context: Plugin.Context }) {
@@ -67,43 +67,43 @@ function TodoStory(props: { context: Plugin.Context }) {
     commands: [
       {
         bind: "escape",
-        title: "Back to storybook",
-        group: "Storybook",
+        title: "返回组件预览",
+        group: "组件预览",
         run: () => props.context.ui.router.navigate({ type: "plugin", name: "storybook" }),
       },
       {
         bind: "up,k",
-        title: "Previous todo",
-        group: "Storybook",
+        title: "上一项待办",
+        group: "组件预览",
         run: () => setSelected((index) => Math.max(0, index - 1)),
       },
       {
         bind: "down,j",
-        title: "Next todo",
-        group: "Storybook",
+        title: "下一项待办",
+        group: "组件预览",
         run: () => setSelected((index) => Math.min(todos().length - 1, index + 1)),
       },
-      { bind: "s", title: "Cycle status", group: "Storybook", run: cycle },
+      { bind: "s", title: "切换状态", group: "组件预览", run: cycle },
       {
         bind: "a",
-        title: "Add todo",
-        group: "Storybook",
+        title: "新增待办",
+        group: "组件预览",
         run: () =>
           setTodos((list) => [
             ...list,
-            { content: `Follow-up task ${list.length + 1} with a longer description that wraps`, status: "pending" },
+            { content: `后续任务 ${list.length + 1}（用于测试侧栏自动换行的较长描述文本）`, status: "pending" },
           ]),
       },
       {
         bind: "c",
-        title: "Complete all",
-        group: "Storybook",
+        title: "全部完成",
+        group: "组件预览",
         run: () => setTodos((list) => list.map((todo) => ({ ...todo, status: "completed" as TodoStatus }))),
       },
       {
         bind: "x",
-        title: "Clear todos",
-        group: "Storybook",
+        title: "清空待办",
+        group: "组件预览",
         run: () => {
           setTodos([])
           setSelected(0)
@@ -111,8 +111,8 @@ function TodoStory(props: { context: Plugin.Context }) {
       },
       {
         bind: "r",
-        title: "Reset",
-        group: "Storybook",
+        title: "重置示例",
+        group: "组件预览",
         run: () => {
           setTodos(initial)
           setSelected(0)
@@ -125,7 +125,7 @@ function TodoStory(props: { context: Plugin.Context }) {
     <box width={dimensions().width} height={dimensions().height} backgroundColor={theme.background.base}>
       <box flexDirection="row" flexGrow={1} paddingTop={1} paddingLeft={2} paddingRight={2} gap={4}>
         <box flexGrow={1} flexDirection="column">
-          <text fg={theme.text.base}>Fixture todowrite input</text>
+          <text fg={theme.text.base}>示例 todowrite 输入</text>
           <box height={1} />
           <For each={todos()}>
             {(todo, index) => (
@@ -142,17 +142,17 @@ function TodoStory(props: { context: Plugin.Context }) {
       </box>
       <StoryFooter
         context={props.context}
-        title="storybook / todo sidebar"
-        details={[`${todos().length} todos`]}
-        message="Hidden when there are no pending or in-progress todos"
+        title="组件预览 / 待办侧栏"
+        details={[`${todos().length} 项待办`]}
+        message="无待处理或进行中任务时自动隐藏"
         controls={[
-          { shortcut: "↑↓", label: "select" },
-          { shortcut: "s", label: "cycle status" },
-          { shortcut: "a", label: "add" },
-          { shortcut: "c", label: "complete all" },
-          { shortcut: "x", label: "clear" },
-          { shortcut: "r", label: "reset" },
-          { shortcut: "esc", label: "back" },
+          { shortcut: "↑↓", label: "选择" },
+          { shortcut: "s", label: "切换状态" },
+          { shortcut: "a", label: "新增" },
+          { shortcut: "c", label: "全部完成" },
+          { shortcut: "x", label: "清空" },
+          { shortcut: "r", label: "重置" },
+          { shortcut: "esc", label: "返回" },
         ]}
       />
     </box>
@@ -161,6 +161,6 @@ function TodoStory(props: { context: Plugin.Context }) {
 
 export const todoStory: Story = {
   id: "todo",
-  title: "Todo sidebar",
+  title: "侧栏任务清单",
   render: (context) => <TodoStory context={context} />,
 }

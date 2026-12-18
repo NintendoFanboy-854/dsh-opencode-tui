@@ -60,7 +60,7 @@ export function DialogSessionList() {
       try {
         if (!data.location.info(location)) await data.location.sync(location)
         const current = data.location.info(location)
-        if (!current) throw new Error("Location unavailable")
+        if (!current) throw new Error("工作目录不可用")
         const exactID = parseSessionID(query)
         const [listed, exact] = await Promise.all([
           client.api.session.list({
@@ -88,8 +88,6 @@ export function DialogSessionList() {
         const sessions = exact ? [exact, ...listed.data.filter((session) => session.id !== exact.id)] : listed.data
         return { query, allProjects, sessions, error: undefined }
       } catch (error) {
-        // A transient transport failure must degrade search, not crash the TUI
-        // through the root ErrorBoundary when the errored resource is read.
         return { query, allProjects, sessions: [] as SessionInfo[], error }
       }
     },
@@ -132,14 +130,14 @@ export function DialogSessionList() {
   const searchState = createMemo(() => {
     const query = filter().trim()
     if (query !== search().trim() || searchResults.loading)
-      return { message: query ? "Searching sessions…" : "Loading sessions…", error: false }
+      return { message: query ? "正在搜索会话…" : "正在加载历史会话…", error: false }
     const result = searchResults()
     if (result?.query === query && result.error)
       return {
-        message: query ? "Could not search sessions. Change the search to try again." : "Could not load sessions.",
+        message: query ? "搜索会话失败，请修改关键词重试。" : "无法加载历史会话列表。",
         error: true,
       }
-    return { message: query ? "No sessions found" : "No sessions available", error: false }
+    return { message: query ? "未找到匹配的会话" : "暂无历史会话", error: false }
   })
 
   const quickSwitchHint = createMemo(() => {
@@ -151,7 +149,7 @@ export function DialogSessionList() {
   })
   const quickSwitchFooterHints = createMemo(() => {
     const hint = quickSwitchHint()
-    return hint && local.session.slots().length > 0 ? [{ title: "switch", label: hint }] : []
+    return hint && local.session.slots().length > 0 ? [{ title: "切换", label: hint }] : []
   })
   const currentProjectName = createMemo(() => {
     const current = data.location.info(pickerLocation())
@@ -187,7 +185,7 @@ export function DialogSessionList() {
       const attention = sessionTabs.status(session.id).attention
       return {
         title: deleting
-          ? `Press ${shortcuts.get("session.delete")} again to confirm`
+          ? `确认删除该会话？再次按 ${shortcuts.get("session.delete") ?? "Ctrl+D"} 确认`
           : withTimestampedFallback(session),
         value: session.id,
         category,
@@ -208,32 +206,36 @@ export function DialogSessionList() {
     const remaining = sessions()
       .filter((session) => visible(session) && !pinnedSet.has(session.id))
       .map((session) => {
-        const date = new Date(session.time.updated).toDateString()
-        return option(session, date === today ? "Today" : date)
+        const d = new Date(session.time.updated)
+        const category = d.toDateString() === today ? "今天" : d.toLocaleDateString("zh-CN", { month: "short", day: "numeric", year: "numeric" })
+        return option(session, category)
       })
 
-    return [...pinned.map((sessionID) => option(sessionMap.get(sessionID)!, "Pinned")), ...remaining]
+    return [...pinned.map((sessionID) => option(sessionMap.get(sessionID)!, "置顶会话")), ...remaining]
   })
 
   onMount(() => dialog.setSize("large"))
 
   return (
     <DialogSelect
-      title="Sessions"
+      title="历史会话列表"
       titleView={
         <box flexDirection="row">
           <text fg={theme.text.base} attributes={TextAttributes.BOLD}>
-            Sessions
+            历史会话列表
           </text>
           <Show when={!allProjects() && currentProjectName()}>
-            <text fg={theme.text.muted}> for {currentProjectName()}</text>
+            <text fg={theme.text.muted}> · {currentProjectName()}</text>
           </Show>
         </box>
       }
       searchInTitle
       titlePlaceholder={
-        !allProjects() && currentProjectName() ? `Search sessions in ${currentProjectName()}` : "Search sessions"
+        !allProjects() && currentProjectName()
+          ? `搜索 ${currentProjectName()} 中的会话标题或对话内容…`
+          : "搜索会话标题或对话内容…"
       }
+      placeholder="搜索会话标题或对话内容…"
       options={options()}
       skipFilter={true}
       current={currentSessionID()}
@@ -246,8 +248,8 @@ export function DialogSessionList() {
       bindings={[
         {
           bind: "ctrl+a",
-          title: allProjects() ? "Show current directory sessions" : "Show all project sessions",
-          group: "Dialog",
+          title: allProjects() ? "仅显示当前目录会话" : "显示全部项目会话",
+          group: "对话框",
           run: () => {
             void updatePrefs((draft) => {
               draft.allProjects = !draft.allProjects
@@ -279,13 +281,13 @@ export function DialogSessionList() {
       actions={[
         {
           command: "session.pin.toggle",
-          title: "pin/unpin",
+          title: "置顶/取消",
           hidden: sessionTabs.enabled(),
           onTrigger: (option) => local.session.togglePin(option.value),
         },
         {
           command: "session.delete",
-          title: "delete",
+          title: "删除",
           onTrigger: (option: { value: string }) => {
             if (toDelete() !== option.value) {
               setToDelete(option.value)
@@ -303,7 +305,7 @@ export function DialogSessionList() {
               .catch((error) => {
                 setToDelete(undefined)
                 toast.show({
-                  message: `Failed to delete session: ${errorMessage(error)}`,
+                  message: `删除会话失败: ${errorMessage(error)}`,
                   variant: "error",
                   duration: 5000,
                 })
@@ -312,9 +314,8 @@ export function DialogSessionList() {
         },
         {
           command: "session.rename",
-          title: "rename",
+          title: "重命名",
           onTrigger: (option: { value: string }) => {
-            // The row title may be the delete confirmation prompt, so prefill from the session itself.
             const session = sessions().find((session) => session.id === option.value)
             DialogSessionRename.show(dialog, option.value, session && withTimestampedFallback(session))
           },
@@ -322,7 +323,7 @@ export function DialogSessionList() {
       ]}
       footerHints={[
         ...(newDesigns() ? [] : quickSwitchFooterHints()),
-        { title: allProjects() ? "current directory" : "all projects", label: "ctrl+a", side: "right" },
+        { title: allProjects() ? "当前目录" : "全部项目", label: "ctrl+a", side: "right" },
       ]}
     />
   )
@@ -331,7 +332,7 @@ export function DialogSessionList() {
 function quickSwitchRange(first: string, last: string) {
   const prefix = first.slice(0, -1)
   if (first.endsWith("1") && last === `${prefix}9`) return `${prefix}1-9`
-  return `${first} through ${last}`
+  return `${first} 至 ${last}`
 }
 
 export function sessionStatusGutter(

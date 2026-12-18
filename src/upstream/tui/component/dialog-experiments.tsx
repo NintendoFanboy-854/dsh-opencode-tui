@@ -21,35 +21,32 @@ type Experiment = {
   flag?: ConfigFlag.Key
 }
 
-// In-flight features anyone can opt into. Each entry is temporary: an
-// experiment either graduates (delete the entry, make the behavior
-// unconditional) or dies (delete the entry and the branch it gated).
 export const experiments: Experiment[] = [
   {
     id: "new-designs",
-    title: "New designs",
-    description: "Preview the new TUI designs",
+    title: "新版界面设计",
+    description: "启用新版终端界面视觉与弹窗排版",
     default: true,
   },
   {
     id: "client-mcp",
-    title: "TUI tools",
-    description: "Let the agent open terminals in this TUI (requires server support)",
+    title: "内置终端工具联动",
+    description: "允许代理在当前 TUI 界面中直接打开内嵌终端（需服务端支持）",
   },
   {
     id: "session-find",
-    title: "Find in session",
-    description: "Search the open session's messages with /find or <leader>f",
+    title: "会话内全文查找",
+    description: "使用 /find 或 <leader>f 在当前会话记录中搜索文本",
   },
   {
     id: "compaction_fold",
-    title: "Fold compactions",
-    description: "Show a finished compaction as one line that opens its summary",
+    title: "折叠上下文压缩摘要",
+    description: "将已完成的上下文压缩折叠为单行摘要条目，点击可展开查看",
   },
   {
     id: "rich_media",
-    title: "Rich media",
-    description: "Inline video, a fullscreen media viewer and picture-in-picture",
+    title: "富媒体预览增强",
+    description: "支持内联图片与视频缩略图、全屏媒体查看器及画中画",
     flag: "rich_media",
   },
 ]
@@ -71,19 +68,18 @@ export function DialogExperiments() {
   const options = createMemo(() =>
     experiments.map((experiment) => ({
       title: experiment.title,
-      searchText: experiment.description,
-      footer: enabled(experiment) ? "on" : "off",
+      searchText: `${experiment.id} ${experiment.description}`,
+      footer: enabled(experiment) ? "开启" : "关闭",
       value: experiment,
     })),
   )
 
-  // All experiments are booleans, so either direction toggles.
   async function change(experiment = selected()) {
     if (saving()) return
     if (!experiment) return
     if (experiment.flag && flagState(experiment.flag, config.data.experimental, app.channel).source === "env")
       return toast.show({
-        message: `OPENCODE_FLAGS sets ${experiment.title}, so this setting cannot change it`,
+        message: `环境变量已锁定「${experiment.title}」，无法在此处修改`,
         variant: "warning",
       })
     const next = !enabled(experiment)
@@ -99,30 +95,30 @@ export function DialogExperiments() {
 
   return (
     <DialogSelect
-      title="Experiments"
+      title="实验性功能"
       options={options()}
       renderFilter={experiments.length > 0}
       onMove={(option) => setSelected(option.value)}
       onSelect={(option) => void change(option.value)}
       emptyView={
         <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
-          <text fg={theme.text.muted}>No experiments available</text>
+          <text fg={theme.text.muted}>暂无可用的实验性功能</text>
         </box>
       }
-      footerHints={experiments.length > 0 && !newDesigns() ? [{ title: "change", label: "←/→" }] : []}
+      footerHints={experiments.length > 0 && !newDesigns() ? [{ title: "切换", label: "←/→" }] : []}
       bindings={
         experiments.length > 0
           ? [
               {
                 bind: "left",
-                title: "Previous value",
-                group: "Experiments",
+                title: "切换上一状态",
+                group: "实验性功能",
                 run: () => void change(),
               },
               {
                 bind: "right",
-                title: "Next value",
-                group: "Experiments",
+                title: "切换下一状态",
+                group: "实验性功能",
                 run: () => void change(),
               },
             ]

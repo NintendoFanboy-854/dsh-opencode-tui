@@ -22,35 +22,34 @@ export function DialogHighlights(props: { version: string; items: ReadonlyArray<
   Keymap.createLayer(() => ({
     mode: "modal",
     commands: [
-      { bind: "return", title: "Close highlights", group: "Dialog", run: () => dialog.clear() },
-      ...["up", "k"].map((bind) => ({ bind, title: "Scroll up", group: "Dialog", run: () => scroll?.scrollBy(-1) })),
-      ...["down", "j"].map((bind) => ({ bind, title: "Scroll down", group: "Dialog", run: () => scroll?.scrollBy(1) })),
-      { bind: "pageup", title: "Previous page", group: "Dialog", run: () => scroll?.scrollBy(-maxHeight()) },
-      { bind: "pagedown", title: "Next page", group: "Dialog", run: () => scroll?.scrollBy(maxHeight()) },
-      { bind: "home", title: "Scroll to top", group: "Dialog", run: () => scroll?.scrollTo(0) },
-      { bind: "end", title: "Scroll to bottom", group: "Dialog", run: () => scroll?.scrollTo(Infinity) },
+      { bind: "return", title: "关闭版本更新亮点", group: "弹窗", run: () => dialog.clear() },
+      ...["up", "k"].map((bind) => ({ bind, title: "向上滚动", group: "弹窗", run: () => scroll?.scrollBy(-1) })),
+      ...["down", "j"].map((bind) => ({ bind, title: "向下滚动", group: "弹窗", run: () => scroll?.scrollBy(1) })),
+      { bind: "pageup", title: "上一页", group: "弹窗", run: () => scroll?.scrollBy(-maxHeight()) },
+      { bind: "pagedown", title: "下一页", group: "弹窗", run: () => scroll?.scrollBy(maxHeight()) },
+      { bind: "home", title: "滚动到顶部", group: "弹窗", run: () => scroll?.scrollTo(0) },
+      { bind: "end", title: "滚动到底部", group: "弹窗", run: () => scroll?.scrollTo(Infinity) },
     ],
   }))
 
   return (
     <DialogLayout
-      header={<DialogHeader title={`What's new in ${props.version}`} />}
-      footer={{ actions: { primary: [{ title: "ok", key: "enter", onTrigger: () => dialog.clear() }] } }}
+      header={<DialogHeader title={`${props.version} 版本更新亮点`} />}
+      footer={{ actions: { primary: [{ title: "知道了", key: "enter", onTrigger: () => dialog.clear() }] } }}
       legacyFooter={
         <box flexDirection="row" justifyContent="space-between" alignItems="center">
-          <DialogFooter actions={{ secondary: [{ title: "scroll", key: "↑/↓" }] }} />
+          <DialogFooter actions={{ secondary: [{ title: "滚动", key: "↑/↓" }] }} />
           <box
             paddingLeft={3}
             paddingRight={3}
             backgroundColor={theme.background.action.primary.focused}
             onMouseUp={() => dialog.clear()}
           >
-            <text fg={theme.text.action.primary.focused}>ok</text>
+            <text fg={theme.text.action.primary.focused}>知道了</text>
           </box>
         </box>
       }
     >
-      {/* The band owns the vertical padding so it stays visible while the highlights scroll. */}
       <DialogBleed>
         <box backgroundColor={overlay.background.raised.high} paddingTop={1} paddingBottom={1}>
           <scrollbox
@@ -68,7 +67,6 @@ export function DialogHighlights(props: { version: string; items: ReadonlyArray<
                     <text attributes={TextAttributes.BOLD} fg={overlay.text.base}>
                       {item.title}
                     </text>
-                    {/* Backticks mark code spans, which stand out from the muted description. */}
                     <text fg={overlay.text.muted} wrapMode="word">
                       <For each={item.body.split("`")}>
                         {(part, index) =>

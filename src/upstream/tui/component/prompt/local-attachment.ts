@@ -96,12 +96,6 @@ export async function oversizedPastedVideo(text: string, platform: string) {
 
 type KeptFile = { uri: string; path?: string; name?: string; server?: string }
 
-/**
- * Whether sending reads `file` here: a `file://` file with a local path, which a draft, history, or the stash kept. A
- * remote server gets a `file://` uri history or the stash recalled without a path only when it is the `server` the uri
- * came from: one from another server, or from an entry that did not record it, may name a file on another machine, so
- * there that file is left out. Without rich media, `server` is undefined and such a uri is sent as it is.
- */
 export function isKeptAttachment(file: KeptFile, localServer: boolean, server: string | undefined) {
   if (!file.uri.startsWith("file:")) return false
   return !!file.path || (!localServer && server !== undefined && file.server !== undefined && file.server !== server)
@@ -131,8 +125,6 @@ export async function readKeptAttachments<T extends KeptFile>(
   }
 }
 
-// Keep the captured bytes: a local server may not have the terminal's access to the source file. A file under
-// `keptDirectory` is the TUI's own copy of a restored video, not a source, so it goes without one.
 export function promptFilesForServer<T extends KeptFile>(
   files: readonly T[] | undefined,
   localServer: boolean,
@@ -169,7 +161,6 @@ export function localFileMime(filepath: string): string {
   return mimeTypes[path.extname(filepath).toLowerCase()] ?? (lookupMime(filepath) || "application/octet-stream")
 }
 
-/** The extension history and the stash name a kept image's or video's file with; `readKeptAttachments` reads the type back. */
 export function keptVideoExtension(mime: string) {
   const type = mime.toLowerCase()
   const known = Object.keys(mimeTypes).find((key) => mimeTypes[key] === type)
@@ -178,8 +169,8 @@ export function keptVideoExtension(mime: string) {
 
 async function readFileBounded(file: string, maxBytes: number) {
   const info = await stat(file).catch(() => undefined)
-  if (!info?.isFile()) throw new Error("Attachment does not exist")
-  if (info.size > maxBytes) throw new Error("Attachment exceeds the local file limit")
+  if (!info?.isFile()) throw new Error("附件文件不存在")
+  if (info.size > maxBytes) throw new Error("附件超过本地文件大小限制")
   const handle = await open(file, "r")
   try {
     const limit = Math.min(info.size + 1, maxBytes + 1)
@@ -190,7 +181,7 @@ async function readFileBounded(file: string, maxBytes: number) {
       if (bytesRead === 0) break
       offset += bytesRead
     }
-    if (offset > maxBytes) throw new Error("Attachment exceeds the local file limit")
+    if (offset > maxBytes) throw new Error("附件超过本地文件大小限制")
     return buf.subarray(0, offset)
   } finally {
     await handle.close().catch(() => {})

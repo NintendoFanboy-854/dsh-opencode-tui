@@ -19,7 +19,7 @@ const appImageEnv = Object.fromEntries(["APPIMAGE", "APPDIR", "ARGV0", "OWD"].ma
 const windowsIllegalInstruction = 0xc000001d
 // An illegal instruction at startup almost always means the CPU lacks instructions the Bun runtime needs.
 const unsupportedCpuHint =
-  ". If this happens on every start, this CPU may be too old for OpenCode: https://opencode.ai/docs/troubleshooting#illegal-instruction-at-startup"
+  "。若每次启动均出现此错误，当前 CPU 可能不支持 DeepSeek CLI 所需指令集：https://api-docs.deepseek.com/"
 
 export function spawnServiceContender(
   command: string,
@@ -45,7 +45,7 @@ export function spawnServiceContender(
   child.stderr?.on("data", onStderr)
   if (child.stderr !== null && "unref" in child.stderr && typeof child.stderr.unref === "function") child.stderr.unref()
   child.once("error", (cause) => {
-    error = new Error("Failed to start server", { cause })
+    error = new Error("启动本地服务失败", { cause })
   })
   child.once("exit", () => {
     setTimeout(() => {
@@ -137,12 +137,12 @@ function contenderFailure(contender: ServiceContender) {
   if (error !== undefined) return error
   if (contender.child.exitCode !== null && contender.child.exitCode !== 0)
     return startupError(
-      `Server process exited with code ${contender.child.exitCode}${contender.child.exitCode === windowsIllegalInstruction ? unsupportedCpuHint : ""}`,
+      `本地服务进程已退出（退出码 ${contender.child.exitCode}）${contender.child.exitCode === windowsIllegalInstruction ? unsupportedCpuHint : ""}`,
       contender.stderr(),
     )
   if (contender.child.signalCode !== null)
     return startupError(
-      `Server process terminated by ${contender.child.signalCode}${contender.child.signalCode === "SIGILL" ? unsupportedCpuHint : ""}`,
+      `本地服务进程因信号 ${contender.child.signalCode} 终止${contender.child.signalCode === "SIGILL" ? unsupportedCpuHint : ""}`,
       contender.stderr(),
     )
   return undefined

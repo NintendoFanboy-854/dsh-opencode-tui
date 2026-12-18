@@ -16,9 +16,11 @@ import { DialogFreeModels } from "./dialog-model-free"
 import { FavoriteMarker, isFreeModel, prioritizeFavorites, sortModelOptions } from "./model-options"
 import { Spinner } from "./spinner"
 
-const signInDefaults = new Map([["google-ai-plan", { modelID: "gemini-4-hydrogen", variant: "high" }]])
+const signInDefaults = new Map([
+  ["deepseek-account", { modelID: "deepseek-chat", variant: "high" }],
+  ["deepseek-official", { modelID: "deepseek-chat", variant: "high" }],
+])
 
-/** After a sign-in: selects the provider's recommended model, or lists the models the integration just connected. */
 export function openAfterSignIn(
   local: ReturnType<typeof useLocal>,
   dialog: ReturnType<typeof useDialog>,
@@ -64,7 +66,7 @@ export function DialogModel(props: { integrationID?: string }) {
 
   return (
     <Show
-      when={newDesigns() && !connected() && !props.integrationID}
+      when={newDesigns() && !connected() && !props.integrationID && (local.model.current() === undefined)}
       fallback={<DialogConnectedModels integrationID={props.integrationID} onSelect={select} onConnect={connect} />}
     >
       <DialogFreeModels onSelect={select} onConnect={connect} />
@@ -73,7 +75,6 @@ export function DialogModel(props: { integrationID?: string }) {
 }
 
 function DialogConnectedModels(props: {
-  // Lists only the models of this integration's providers, such as OpenCode's workspace and OpenCode Go.
   integrationID?: string
   onSelect: (providerID: string, modelID: string) => void
   onConnect: () => void
@@ -83,20 +84,20 @@ function DialogConnectedModels(props: {
   const data = useData()
   const location = useLocation()
   const [query, setQuery] = createSignal("")
-  // Under new designs, favoriting does not reorder the list until the dialog is reopened.
   const favoritesAtOpen = [...local.model.favorite()]
   const favoritePriority = new Set(favoritesAtOpen.map(modelPreferenceKey))
   const isFavorite = (value: { providerID: string; modelID: string } | undefined) =>
     value !== undefined &&
     local.model.favorite().some((item) => item.providerID === value.providerID && item.modelID === value.modelID)
-  // Under new designs the detail row shows the price, so the trailing slot only marks favorites.
-  const trailing = (model: ModelInfo, favorite: boolean) => {
-    if (newDesigns()) return favorite ? <FavoriteMarker /> : undefined
-    return isFreeModel(model) ? "Free" : undefined
+  const isCurrent = (value: { providerID: string; modelID: string } | undefined) => {
+    const cur = local.model.current()
+    return Boolean(value && cur && cur.providerID === value.providerID && cur.modelID === value.modelID)
   }
-  // OpenCode's own free models get their own group at the end of the list instead of joining "OpenCode".
-  const freeGroup = (model: ModelInfo) =>
-    newDesigns() && !props.integrationID && model.providerID === "opencode" && isFreeModel(model)
+  const trailing = (model: ModelInfo, favorite: boolean, activeModel: boolean) => {
+    if (activeModel) return "当前模型"
+    if (newDesigns()) return favorite ? <FavoriteMarker /> : undefined
+    return isFreeModel(model) ? "免费" : undefined
+  }
 
   const connected = useConnected()
   const providers = createMemo(
@@ -104,10 +105,8 @@ function DialogConnectedModels(props: {
   )
   const models = createMemo(() => data.location.model.list(location.ref) ?? [])
 
-  const showExtra = createMemo(() => connected() && !props.integrationID)
+  const showExtra = createMemo(() => (connected() || models().length > 0) && !props.integrationID)
 
-  // Right after a sign-in, some providers are still discovering their models, such as a LiteLLM proxy's deployments,
-  // so an empty list says it is loading for a while before saying it is empty.
   const renderer = useRenderer()
   const [discovering, setDiscovering] = createSignal(props.integrationID !== undefined)
   if (props.integrationID) {
@@ -115,12 +114,15 @@ function DialogConnectedModels(props: {
     onCleanup(() => renderer.clock.clearTimeout(timer))
   }
 
-  // Built apart from the query so that typing reuses the same options and the list keeps its rows instead of
-  // rebuilding one per model on every key.
+  const formatProviderLabel = (rawName: string | undefined, providerID: string): string => {
+    const clean = (rawName ?? providerID).replace(/OpenCode(?:\s+Zen|\s+Go|\s+Console)?/gi, "DeepSeek").trim()
+    return clean || providerID
+  }
+
   const modelOptions = createMemo(() =>
     sortModelOptions(
       models()
-        .filter((model) => model.status !== "deprecated")
+        .filter((model) => model.status !== "deprecated" && model.providerID !== "opencode" && model.providerID !== "opencode-go")
         .filter(
           (model) =>
             !props.integrationID ||
@@ -129,28 +131,29 @@ function DialogConnectedModels(props: {
         )
         .map((model) => {
           const provider = providers().get(model.providerID)
+          const providerLabel = formatProviderLabel(provider?.name, model.providerID)
           const value = { providerID: model.providerID, modelID: model.id }
           const favorite = isFavorite(value)
+          const activeModel = isCurrent(value)
           return {
             value,
             providerID: model.providerID,
-            providerName: provider?.name ?? model.providerID,
+            providerName: providerLabel,
             title: model.name,
             releaseDate: model.time.released,
-            description: newDesigns() ? undefined : favorite ? "(Favorite)" : undefined,
-            category: connected() ? (freeGroup(model) ? "Free" : (provider?.name ?? model.providerID)) : undefined,
-            footer: trailing(model, favorite),
-            // Search results name the provider inline. The trailing slot keeps the favorite marker instead of
-            // falling back to the provider name.
-            searchDescription: newDesigns() ? (provider?.name ?? model.providerID) : undefined,
-            searchFooter: newDesigns() ? (trailing(model, favorite) ?? "") : undefined,
+            description: newDesigns() ? undefined : favorite ? "(已收藏)" : undefined,
+            category: `${providerLabel} · 已连接提供商`,
+            footer: trailing(model, favorite, activeModel),
+            searchText: `${model.id} ${model.name} ${model.providerID} ${providerLabel}`,
+            searchDescription: newDesigns() ? providerLabel : undefined,
+            searchFooter: newDesigns() ? (trailing(model, favorite, activeModel) ?? "") : undefined,
             free: isFreeModel(model),
             onSelect() {
               props.onSelect(model.providerID, model.id)
             },
           }
         }),
-      connected(),
+      true,
     ),
   )
 
@@ -159,31 +162,33 @@ function DialogConnectedModels(props: {
     if (needle)
       return prioritizeFavorites(
         sortModelOptions(
-          fuzzysort.go(needle, modelOptions(), { keys: ["title", "category"] }).map((item) => item.obj),
+          fuzzysort.go(needle, modelOptions(), { keys: ["title", "category", "searchText"] }).map((item) => item.obj),
           false,
         ),
         favoritePriority,
       )
 
     const showSections = showExtra()
-    const favorites = connected() ? (newDesigns() ? favoritesAtOpen : local.model.favorite()) : []
+    const current = local.model.current()
+    const favorites = showSections ? (newDesigns() ? favoritesAtOpen : local.model.favorite()) : []
     const recents = local.model.recent()
 
-    function toOptions(items: typeof favorites, category: string) {
+    function toOptions(items: ReadonlyArray<{ providerID: string; modelID: string }>, category: string) {
       if (!showSections) return []
       return items.flatMap((item) => {
-        const model = models().find((model) => model.providerID === item.providerID && model.id === item.modelID)
-        if (!model) return []
+        const model = models().find((m) => m.providerID === item.providerID && m.id === item.modelID)
+        if (!model || model.providerID === "opencode" || model.providerID === "opencode-go") return []
         const provider = providers().get(model.providerID)
+        const providerLabel = formatProviderLabel(provider?.name, model.providerID)
         return [
           {
             key: item,
             value: { providerID: model.providerID, modelID: model.id },
             title: model.name,
             releaseDate: model.time.released,
-            description: provider?.name ?? model.providerID,
+            description: providerLabel,
             category,
-            footer: trailing(model, isFavorite(item)),
+            footer: trailing(model, isFavorite(item), isCurrent(item)),
             onSelect: () => {
               props.onSelect(model.providerID, model.id)
             },
@@ -192,63 +197,49 @@ function DialogConnectedModels(props: {
       })
     }
 
-    const favoriteOptions = toOptions(favorites, "Favorites")
-    const recentOptions = toOptions(
-      recents.filter(
-        (item) => !favorites.some((fav) => fav.providerID === item.providerID && fav.modelID === item.modelID),
-      ),
-      "Recent",
+    const currentOptions = current ? toOptions([current], "当前模型") : []
+    const usedKeys = new Set(currentOptions.map((o) => modelPreferenceKey(o.value)))
+
+    const favoriteOptions = toOptions(
+      favorites.filter((item) => !usedKeys.has(modelPreferenceKey(item))),
+      "已收藏",
     )
+    for (const o of favoriteOptions) usedKeys.add(modelPreferenceKey(o.value))
 
-    const listed = modelOptions().filter((option) => {
-      if (!showSections) return true
-      if (
-        favorites.some((item) => item.providerID === option.value.providerID && item.modelID === option.value.modelID)
-      )
-        return false
-      if (recents.some((item) => item.providerID === option.value.providerID && item.modelID === option.value.modelID))
-        return false
-      return true
-    })
+    const recentOptions = toOptions(
+      recents.filter((item) => !usedKeys.has(modelPreferenceKey(item))),
+      "最近使用",
+    )
+    for (const o of recentOptions) usedKeys.add(modelPreferenceKey(o.value))
 
-    if (!connected()) return prioritizeFavorites(listed, favoritePriority)
+    const listed = modelOptions().filter((option) => !showSections || !usedKeys.has(modelPreferenceKey(option.value)))
 
-    return [
-      ...favoriteOptions,
-      ...recentOptions,
-      ...listed.filter((option) => option.category !== "Free"),
-      ...listed.filter((option) => option.category === "Free"),
-    ]
+    return [...currentOptions, ...favoriteOptions, ...recentOptions, ...listed]
   })
 
-  const title = createMemo(
-    () =>
-      (props.integrationID &&
-        data.location.integration.list(location.ref)?.find((item) => item.id === props.integrationID)?.name) ||
-      "Select model",
-  )
+  const title = createMemo(() => {
+    const matched =
+      props.integrationID &&
+      data.location.integration.list(location.ref)?.find((item) => item.id === props.integrationID)?.name
+    return matched ? `${matched} · 切换模型` : "切换模型"
+  })
 
   return (
     <DialogSelect<ReturnType<typeof options>[number]["value"]>
       searchInTitle
-      titlePlaceholder="Search models"
+      titlePlaceholder="搜索模型或提供商…"
+      placeholder="搜索模型或提供商…"
       options={options()}
       actions={[
         {
           command: "model.dialog.provider",
-          title: newDesigns()
-            ? connected()
-              ? "connect integration"
-              : "view all integrations"
-            : connected()
-              ? "Connect an integration"
-              : "View all integrations",
+          title: "配置密钥",
           selection: "none",
           onTrigger: props.onConnect,
         },
         {
           command: "model.dialog.favorite",
-          title: newDesigns() ? (option) => (isFavorite(option?.value) ? "unfavorite" : "favorite") : "Favorite",
+          title: newDesigns() ? (option) => (isFavorite(option?.value) ? "取消收藏" : "收藏") : "收藏",
           onTrigger: (option) => {
             local.model.toggleFavorite(option.value as { providerID: string; modelID: string })
           },
@@ -258,7 +249,7 @@ function DialogConnectedModels(props: {
       emptyView={
         discovering() ? (
           <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
-            <Spinner>Loading models…</Spinner>
+            <Spinner>正在发现可用模型…</Spinner>
           </box>
         ) : undefined
       }

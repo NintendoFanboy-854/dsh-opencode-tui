@@ -26,7 +26,7 @@ function Mcp(props: { context: Plugin.Context }) {
           <Switch>
             <Match when={failed()}>
               <span style={{ fg: props.context.theme.text.feedback.error.base }}>⊙ </span>
-              {failed()} MCP failed
+              {failed()} 个 MCP 异常
             </Match>
             <Match when={true}>
               <span
@@ -37,12 +37,12 @@ function Mcp(props: { context: Plugin.Context }) {
               >
                 ⊙{" "}
               </span>
-              {count()} MCP
+              {count()} 个 MCP
             </Match>
           </Switch>
         </text>
         <Show when={visibility().mcpCommand}>
-          <text fg={props.context.theme.text.muted}>/mcps</text>
+          <text fg={props.context.theme.text.muted}>/mcp</text>
         </Show>
       </box>
     </Show>
@@ -61,13 +61,13 @@ function Plugins(props: { context: Plugin.Context }) {
 
   return (
     <Show when={failed()}>
-      <box gap={1} flexDirection="row" flexShrink={0} onMouseUp={() => props.context.keymap.dispatch("plugins.list")}>
+      <box gap={1} flexDirection="row" flexShrink={0} onMouseUp={() => props.context.keymap.dispatch("dsh.market")}>
         <text fg={props.context.theme.text.base}>
           <span style={{ fg: props.context.theme.text.feedback.error.base }}>⊙ </span>
-          {failed()} plugin{failed() === 1 ? "" : "s"} failed
+          {failed()} 个插件异常
         </text>
         <Show when={visibility().pluginCommand}>
-          <text fg={props.context.theme.text.muted}>/plugins</text>
+          <text fg={props.context.theme.text.muted}>/market</text>
         </Show>
       </box>
     </Show>
@@ -107,10 +107,6 @@ function View(props: { context: Plugin.Context }) {
 export default Plugin.define({
   id: "opencode.home.footer",
   setup(context) {
-    // Root takeover: an external plugin replacing home.footer wins (last-
-    // enabled) and this builtin shows as suppressed, not silently gone.
-    // Append keeps the path open to additive plugin claims; an external
-    // replace still takes the boundary over.
     context.ui.slot({ append: "home.footer", render: () => <View context={context} /> })
   },
 })

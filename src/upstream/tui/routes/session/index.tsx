@@ -35,6 +35,8 @@ import {
   type Renderable,
 } from "@opentui/core"
 import { Prompt, type PromptRef } from "../../component/prompt"
+import { formatAgentDisplayName } from "../../component/prompt/metadata"
+import { localizeSessionTitle } from "./sidebar"
 import {
   mediaHashFromUri,
   type PromptAttachment,
@@ -99,7 +101,7 @@ import { PermissionPrompt } from "./permission"
 import { FormPrompt } from "./form"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import { DialogExportResult } from "../../ui/dialog-export-result"
-import { useCompactionFoldExperiment, useConfig, useNewDesigns, useSessionFindExperiment } from "../../config"
+import { useCompactionFoldExperiment, useConfig, useNewDesigns } from "../../config"
 import { useRichMedia } from "../../config/flag"
 import { useMedia } from "../../context/media"
 import { serverFileExists } from "../../component/media/file"
@@ -125,7 +127,6 @@ import {
   type PartRef,
   type SessionRow,
 } from "./rows"
-import { switchLabel } from "../../util/model"
 import { findMessageBoundary, messageNavigationSlack } from "./message-navigation"
 import { stringWidth } from "../../util/string-width"
 import { useArgs } from "../../context/args"
@@ -315,7 +316,7 @@ export function Session(props: {
   Keymap.createLayer(() => ({
     priority: 10,
     enabled: () => props.sidebarVisible && dimensions().width - props.verticalTabsWidth <= 120 && !disabled(),
-    commands: [{ bind: "escape,ctrl+c", title: "Close sidebar", group: "Session", run: props.onToggleSidebar }],
+    commands: [{ bind: "escape,ctrl+c", title: "关闭侧边栏", group: "会话", run: props.onToggleSidebar }],
   }))
   const contentWidth = createMemo(() => (props.width ?? dimensions().width - props.verticalTabsWidth) - 4)
   const models = createMemo(() => data.location.model.list(location()) ?? [])
@@ -407,7 +408,7 @@ export function Session(props: {
       const info = data.session.get(sessionID)
       if (!info) {
         toast.show({
-          message: `Session not found: ${sessionID}`,
+          message: `未找到会话：${sessionID}`,
           variant: "error",
           duration: 5000,
         })
@@ -741,8 +742,7 @@ export function Session(props: {
   onCleanup(() => {
     sessionDisposed = true
   })
-  // Restore the prompt when the free allowance, an OpenCode Go limit or Go's standing stops it, and offer OpenCode Go on
-  // the first free allowance hit in a day.
+  // Restore the prompt when a quota limit stops execution so the user's input is never lost.
   onCleanup(
     data.on("session.step.failed", async (event) => {
       const type = event.data.error.type
@@ -869,8 +869,8 @@ export function Session(props: {
       (error) => error,
     )
     if (!error) return true
-    const label = failureLabel ?? (action === "cancel" ? "delete" : action)
-    toast.show({ title: `Failed to ${label} pending prompt`, message: errorMessage(error), variant: "error" })
+    const label = failureLabel ?? (action === "cancel" ? "删除" : action === "steer" ? "立即发送" : "移入队列")
+    toast.show({ title: `${label}待发消息失败`, message: errorMessage(error), variant: "error" })
     return false
   }
   const mutatePending = async (action: PendingAction, inboxID: string) =>
@@ -886,13 +886,13 @@ export function Session(props: {
   const openQueuedPrompts = () =>
     dialog.replace(() => (
       <DialogSelect
-        title="Queued prompts"
+        title="待发消息队列"
         searchInTitle
-        titlePlaceholder="Search queued prompts"
+        titlePlaceholder="搜索待发消息"
         options={queuedPrompts().map((prompt, index) => ({
           title: prompt.text,
           value: prompt.id,
-          footer: `${index + 1} of ${queuedPrompts().length}`,
+          footer: `第 ${index + 1} / ${queuedPrompts().length} 条`,
         }))}
         onSelect={(option) => {
           void mutatePending("steer", option.value).then((steered) => {
@@ -902,7 +902,7 @@ export function Session(props: {
         actions={[
           {
             command: "queued_prompt.delete",
-            title: "delete",
+            title: "删除",
             onTrigger: (option) => {
               const last = queuedPrompts().length === 1
               void mutatePending("cancel", option.value).then((cancelled) => {
@@ -912,16 +912,16 @@ export function Session(props: {
           },
           {
             command: "queued_prompt.undo",
-            title: "undo",
+            title: "撤回至输入框",
             onTrigger: (option) => {
               const target = prompt()
               const queued = queuedPrompts().find((item) => item.id === option.value)
               if (!target || !queued) return
               if (target.mode === "shell" && target.current.text) {
-                toast.show({ message: "Leave shell mode before undoing a queued prompt", variant: "error" })
+                toast.show({ message: "请先退出终端命令模式再撤回待发消息", variant: "error" })
                 return
               }
-              void undoPending(queued.id, queued.payload, "undo")
+              void undoPending(queued.id, queued.payload, "撤回")
                 .then((undone) => {
                   if (!undone || sessionDisposed) return
                   dialog.clear()
@@ -929,7 +929,7 @@ export function Session(props: {
                 })
                 .catch((error) =>
                   toast.show({
-                    title: "Failed to undo pending prompt",
+                    title: "撤回待发消息失败",
                     message: errorMessage(error),
                     variant: "error",
                   }),
@@ -937,7 +937,7 @@ export function Session(props: {
             },
           },
         ]}
-        footerHints={[{ title: "steer", label: "enter", group: "primary" }]}
+        footerHints={[{ title: "立即发送", label: "enter", group: "primary" }]}
       />
     ))
   const alignMessage = (messageID: string, top: number) => {
@@ -993,7 +993,6 @@ export function Session(props: {
 
   // Find, like the web app's: plain case-insensitive text over the loaded prompts and assistant
   // text. A new query selects the first match; a selected match that goes away falls back to it.
-  const findEnabled = useSessionFindExperiment()
   const [findOpen, setFindOpen] = createSignal(false)
   const [findFocus, setFindFocus] = createSignal(0)
   const [findQuery, setFindQuery] = createSignal("")
@@ -1184,43 +1183,43 @@ export function Session(props: {
   const globalCommands = [
     {
       id: "session.page.up",
-      title: "Page up",
-      group: "Session",
+      title: "向上翻页",
+      group: "会话",
       palette: undefined,
       run: () => moveTranscript(-scroll.height / 2),
     },
     {
       id: "session.page.down",
-      title: "Page down",
-      group: "Session",
+      title: "向下翻页",
+      group: "会话",
       palette: undefined,
       run: () => moveTranscript(scroll.height / 2),
     },
     {
       id: "session.line.up",
-      title: "Line up",
-      group: "Session",
+      title: "向上滚动一行",
+      group: "会话",
       palette: undefined,
       run: () => moveTranscript(-1),
     },
     {
       id: "session.line.down",
-      title: "Line down",
-      group: "Session",
+      title: "向下滚动一行",
+      group: "会话",
       palette: undefined,
       run: () => moveTranscript(1),
     },
     {
       id: "session.half.page.up",
-      title: "Half page up",
-      group: "Session",
+      title: "向上滚动半页",
+      group: "会话",
       palette: undefined,
       run: () => moveTranscript(-scroll.height / 4),
     },
     {
       id: "session.half.page.down",
-      title: "Half page down",
-      group: "Session",
+      title: "向下滚动半页",
+      group: "会话",
       palette: undefined,
       run: () => moveTranscript(scroll.height / 4),
     },
@@ -1229,8 +1228,8 @@ export function Session(props: {
   const baseAndUnfocusedCommands = [
     {
       id: "session.first",
-      title: "First message",
-      group: "Session",
+      title: "跳至首条消息",
+      group: "会话",
       palette: undefined,
       run: () => {
         if (firstJump()) return
@@ -1297,8 +1296,8 @@ export function Session(props: {
     },
     {
       id: "session.last",
-      title: "Last message",
-      group: "Session",
+      title: "跳至最新消息",
+      group: "会话",
       palette: undefined,
       run: () => {
         toBottom()
@@ -1309,9 +1308,9 @@ export function Session(props: {
 
   const baseCommands = createMemo(() => [
     {
-      title: "Rename session",
+      title: "重命名会话",
       id: "session.rename",
-      group: "Session",
+      group: "会话",
       slash: { name: "rename", arguments: true as const },
       run: (input?: string) => {
         if (input === undefined) return DialogSessionRename.show(dialog, route.sessionID, session()?.title)
@@ -1324,19 +1323,19 @@ export function Session(props: {
       },
     },
     {
-      title: "Jump to message",
+      title: "会话时间线",
       id: "session.timeline",
-      group: "Session",
+      group: "会话",
       slash: { name: "timeline" },
       run: () => {
         dialog.replace(() => <DialogTimeline sessionID={route.sessionID} onMove={jumpToMessage} />)
       },
     },
     {
-      title: "Find in session",
+      title: "会话内搜索",
       id: "session.find",
-      group: "Session",
-      enabled: findEnabled() && !!prompt(),
+      group: "会话",
+      enabled: !!prompt(),
       slash: { name: "find" },
       run: () => {
         dialog.clear()
@@ -1347,9 +1346,9 @@ export function Session(props: {
       },
     },
     {
-      title: "Fork session",
+      title: "分叉当前会话",
       id: "session.fork",
-      group: "Session",
+      group: "会话",
       slash: { name: "fork" },
       run: () => {
         dialog.replace(() => (
@@ -1364,9 +1363,9 @@ export function Session(props: {
       },
     },
     {
-      title: "Compact session",
+      title: "压缩上下文",
       id: "session.compact",
-      group: "Session",
+      group: "会话",
       slash: {
         name: "compact",
       },
@@ -1388,16 +1387,16 @@ export function Session(props: {
       },
     },
     {
-      title: "Undo previous message",
+      title: "撤销上一轮",
       id: "session.undo",
-      group: "Session",
+      group: "会话",
       slash: { name: "undo" },
       run: () => {
         const message = messagesBeforeRevert().findLast(
           (message): message is SessionMessageUser => message.type === "user" && !!message.text.trim(),
         )
         if (!message) {
-          toast.show({ message: "Nothing to undo", variant: "error", duration: 3000 })
+          toast.show({ message: "没有可撤销的消息", variant: "error", duration: 3000 })
           dialog.clear()
           return
         }
@@ -1415,9 +1414,9 @@ export function Session(props: {
       },
     },
     {
-      title: "Redo",
+      title: "恢复撤销",
       id: "session.redo",
-      group: "Session",
+      group: "会话",
       enabled: !!session()?.revert?.messageID,
       slash: { name: "redo" },
       run: () => {
@@ -1435,11 +1434,11 @@ export function Session(props: {
     {
       title: (() => {
         const next = nextThinkingMode(thinkingMode())
-        if (next === "hide") return "Collapse thinking"
-        return "Expand thinking"
+        if (next === "hide") return "折叠思考过程"
+        return "展开思考过程"
       })(),
       id: "session.toggle.thinking",
-      group: "Session",
+      group: "会话",
       palette: undefined,
       run: () => {
         void configState
@@ -1451,9 +1450,9 @@ export function Session(props: {
       },
     },
     {
-      title: "Toggle session scrollbar",
+      title: "切换会话滚动条",
       id: "session.toggle.scrollbar",
-      group: "Session",
+      group: "会话",
       palette: undefined,
       run: () => {
         void configState
@@ -1465,9 +1464,9 @@ export function Session(props: {
       },
     },
     {
-      title: groupExploration() ? "Show tool calls individually" : "Group related tool calls",
+      title: groupExploration() ? "逐条展开工具调用" : "合并连续探索调用",
       id: "session.toggle.exploration_grouping",
-      group: "Session",
+      group: "会话",
       palette: undefined,
       run: () => {
         void configState
@@ -1479,9 +1478,9 @@ export function Session(props: {
       },
     },
     {
-      title: `Verbosity: ${Locale.titlecase(verbosity())}`,
+      title: `详情级别：${verbosity() === "low" ? "精简" : verbosity() === "medium" ? "适中" : "详细"}`,
       id: "session.verbosity.cycle",
-      group: "Session",
+      group: "会话",
       run: () => {
         const levels = ["low", "medium", "high"] as const
         const next = levels[(levels.indexOf(verbosity()) + 1) % levels.length]
@@ -1494,9 +1493,9 @@ export function Session(props: {
       },
     },
     {
-      title: "Toggle compaction summary",
+      title: "展开/折叠压缩摘要",
       id: "session.compaction.toggle",
-      group: "Session",
+      group: "会话",
       enabled: () => shownCompaction() !== undefined,
       run: () => {
         const shown = shownCompaction()
@@ -1505,9 +1504,9 @@ export function Session(props: {
       },
     },
     {
-      title: "Jump to last user message",
+      title: "跳至上一条用户消息",
       id: "session.messages_last_user",
-      group: "Session",
+      group: "会话",
       palette: undefined,
       run: () => {
         const messages = data.session.message.list(route.sessionID)
@@ -1525,37 +1524,37 @@ export function Session(props: {
       },
     },
     {
-      title: "Next message",
+      title: "下一条消息",
       id: "session.message.next",
-      group: "Session",
+      group: "会话",
       palette: undefined,
       run: () => scrollToMessage("next", dialog),
     },
     {
-      title: "Previous message",
+      title: "上一条消息",
       id: "session.message.previous",
-      group: "Session",
+      group: "会话",
       palette: undefined,
       run: () => scrollToMessage("prev", dialog),
     },
     {
-      title: "Next user message",
+      title: "下一条用户消息",
       id: "session.message.user.next",
-      group: "Session",
+      group: "会话",
       palette: undefined,
       run: () => scrollToMessage("next", dialog, true),
     },
     {
-      title: "Previous user message",
+      title: "上一条用户消息",
       id: "session.message.user.previous",
-      group: "Session",
+      group: "会话",
       palette: undefined,
       run: () => scrollToMessage("prev", dialog, true),
     },
     {
-      title: "Copy last assistant message",
+      title: "复制最新回复",
       id: "messages.copy",
-      group: "Session",
+      group: "会话",
       slash: {
         name: "copy",
       },
@@ -1564,7 +1563,7 @@ export function Session(props: {
           (msg) => msg.type === "assistant" || (msg.type === "compaction" && msg.status === "completed" && msg.summary.trim() !== ""),
         )
         if (!lastAssistantMessage) {
-          toast.show({ message: "No assistant messages found", variant: "error" })
+          toast.show({ message: "未找到助手回复", variant: "error" })
           dialog.clear()
           return
         }
@@ -1581,7 +1580,7 @@ export function Session(props: {
               : ""
         if (!text) {
           toast.show({
-            message: "No text content found in last assistant message",
+            message: "最新回复中没有可复制的文本内容",
             variant: "error",
           })
           dialog.clear()
@@ -1590,27 +1589,27 @@ export function Session(props: {
 
         clipboard
           .write(text)
-          .then(() => toast.show({ message: "Message copied to clipboard!", variant: "success" }))
-          .catch(() => toast.show({ message: "Failed to copy to clipboard", variant: "error" }))
+          .then(() => toast.show({ message: "已复制最新回复到剪贴板", variant: "success" }))
+          .catch(() => toast.show({ message: "复制到剪贴板失败", variant: "error" }))
         dialog.clear()
       },
     },
     {
-      title: "Copy session ID",
+      title: "复制会话 ID",
       id: "session.copy.id",
-      group: "Session",
+      group: "会话",
       run: () => {
         clipboard
           .write(route.sessionID)
-          .then(() => toast.show({ message: "Session ID copied to clipboard!", variant: "success" }))
-          .catch(() => toast.show({ message: "Failed to copy session ID", variant: "error" }))
+          .then(() => toast.show({ message: "已复制会话 ID 到剪贴板", variant: "success" }))
+          .catch(() => toast.show({ message: "复制会话 ID 失败", variant: "error" }))
         dialog.clear()
       },
     },
     {
-      title: "Copy session transcript",
+      title: "复制完整会话记录",
       id: "session.copy",
-      group: "Session",
+      group: "会话",
       run: async () => {
         try {
           const sessionData = session()
@@ -1618,17 +1617,17 @@ export function Session(props: {
           const transcript = await client.api.experimental.session.export({ sessionID: sessionData.id })
           const content = formatSessionTranscript(transcript.info, transcript.messages, true)
           await clipboard.write(content)
-          toast.show({ message: "Session transcript copied to clipboard!", variant: "success" })
+          toast.show({ message: "已复制完整会话记录到剪贴板", variant: "success" })
         } catch {
-          toast.show({ message: "Failed to copy session transcript", variant: "error" })
+          toast.show({ message: "复制完整会话记录失败", variant: "error" })
         }
         dialog.clear()
       },
     },
     {
-      title: "Export session transcript",
+      title: "导出会话记录",
       id: "session.export",
-      group: "Session",
+      group: "会话",
       slash: {
         name: "export",
       },
@@ -1653,7 +1652,7 @@ export function Session(props: {
           if (options.action === "copy") {
             await clipboard.write(content)
             dialog.clear()
-            toast.show({ message: "Copied to clipboard", variant: "success" })
+            toast.show({ message: "已复制到剪贴板", variant: "success" })
             return
           }
 
@@ -1663,16 +1662,16 @@ export function Session(props: {
           )
           await writeExport(filepath, content)
           await DialogExportResult.show(dialog, filepath)
-        } catch {
-          toast.show({ message: "Failed to export session", variant: "error" })
+        } catch (error) {
+          toast.show({ title: "导出会话记录失败", message: errorMessage(error), variant: "error" })
         }
         dialog.clear()
       },
     },
     {
-      title: "Background blocking tools",
+      title: "将阻塞任务转入后台",
       id: "session.background",
-      group: "Session",
+      group: "会话",
       palette: undefined,
       run: () => {
         void client.api.session.background({ sessionID: route.sessionID })
@@ -1680,9 +1679,9 @@ export function Session(props: {
       },
     },
     {
-      title: "Toggle subagent picker",
+      title: "查看子代理与后台任务面板",
       id: "session.child.first",
-      group: "Session",
+      group: "会话",
       run: (tab?: string) => {
         if (tab === "shell" || tab === "subagents" || tab === "scripts") setComposer({ open: true, tab })
         else if (composer.open || session()?.parentID) setComposer("open", false)
@@ -1691,9 +1690,10 @@ export function Session(props: {
       },
     },
     {
-      title: "View media",
+      title: "查看会话图片与媒体",
       id: "session.media.view",
-      group: "Session",
+      group: "会话",
+      palette: undefined,
       enabled: gallery().length > 0,
       run: () => {
         dialog.clear()
@@ -1702,16 +1702,16 @@ export function Session(props: {
       },
     },
     {
-      title: "View queued prompts",
+      title: "查看待发队列",
       id: "session.queued_prompts",
-      group: "Prompt",
+      group: "输入",
       enabled: queuedPrompts().length > 0,
       run: openQueuedPrompts,
     },
     {
-      title: "Go to parent session",
+      title: "返回父会话",
       id: "session.parent",
-      group: "Session",
+      group: "会话",
       palette: undefined,
       enabled: !!session()?.parentID,
       run: () => {
@@ -1888,7 +1888,7 @@ export function Session(props: {
             </box>
             <box height={1} flexShrink={0} flexDirection="row" justifyContent="flex-end">
               <Show when={firstJump()}>
-                <text fg={theme.text.feedback.info.base}>Loading session history…</text>
+                <text fg={theme.text.feedback.info.base}>正在加载会话历史…</text>
               </Show>
               <Show when={!firstJump() && awayFromBottom()}>
                 <box
@@ -1901,7 +1901,7 @@ export function Session(props: {
                   <text
                     fg={latestHovered() ? theme.text.action.secondary.hovered : theme.text.action.secondary.base}
                   >
-                    Jump to latest ↓
+                    跳转至最新 ↓
                   </text>
                 </box>
               </Show>
@@ -2103,11 +2103,13 @@ function TurnTokenUsage(props: {
       ]
     })
   })
+  const padRightWidth = (value: string, target: number) => value + " ".repeat(Math.max(0, target - stringWidth(value)))
+  const padLeftWidth = (value: string, target: number) => " ".repeat(Math.max(0, target - stringWidth(value))) + value
   const columns = createMemo(() => ({
-    step: Math.max("Step".length, ...steps().map((item) => item.finish.length)),
-    newTokens: Math.max("New".length, ...steps().map((item) => item.newTokens.toLocaleString().length)),
-    cached: Math.max("Cached".length, ...steps().map((item) => item.cached.toLocaleString().length)),
-    total: Math.max("Total".length, ...steps().map((item) => item.total.toLocaleString().length)),
+    step: Math.max(4, ...steps().map((item) => stringWidth(item.finish))),
+    newTokens: Math.max(4, ...steps().map((item) => item.newTokens.toLocaleString().length)),
+    cached: Math.max(4, ...steps().map((item) => item.cached.toLocaleString().length)),
+    total: Math.max(4, ...steps().map((item) => item.total.toLocaleString().length)),
   }))
   const summary = createMemo(() => {
     const items = steps()
@@ -2134,16 +2136,15 @@ function TurnTokenUsage(props: {
         >
           <text fg={hover() ? theme.text.base : theme.text.muted} wrapMode="none">
             <span>{expanded() ? "- " : "+ "}</span>
-            <span style={{ attributes: TextAttributes.BOLD }}>Tokens</span>
+            <span style={{ attributes: TextAttributes.BOLD }}>Token 用量</span>
             <span>
-              : {summary().count} {summary().count === 1 ? "step" : "steps"} · latest:{" "}
-              {summary().latestNewTokens.toLocaleString()} new · {summary().latestCached.toLocaleString()} cached ·{" "}
-              {summary().latestTotal.toLocaleString()} total
+              ：{summary().count} 步 · 最近一步：新增 {summary().latestNewTokens.toLocaleString()} · 缓存{" "}
+              {summary().latestCached.toLocaleString()} · 总计 {summary().latestTotal.toLocaleString()}
             </span>
             <Show when={summary().reuseDrops > 0}>
               <span style={{ fg: theme.text.feedback.warning.base }}>
                 {" "}
-                · ! {summary().reuseDrops} likely cache {summary().reuseDrops === 1 ? "bust" : "busts"}
+                · ! {summary().reuseDrops} 次疑似缓存失效
               </span>
             </Show>
           </text>
@@ -2151,12 +2152,12 @@ function TurnTokenUsage(props: {
         <Show when={expanded()}>
           <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
             <text fg={theme.text.muted} attributes={TextAttributes.ITALIC}>
-              {"Step".padEnd(columns().step + 2)}
-              {"New".padStart(columns().newTokens)}
+              {padRightWidth("步骤", columns().step + 2)}
+              {padLeftWidth("新增", columns().newTokens)}
               {"  "}
-              {"Cached".padStart(columns().cached)}
+              {padLeftWidth("缓存", columns().cached)}
               {"  "}
-              {"Total".padStart(columns().total)}
+              {padLeftWidth("总计", columns().total)}
             </text>
           </box>
           <For each={steps()}>
@@ -2175,7 +2176,7 @@ function TurnTokenUsage(props: {
                 <TurnTokenToolCalls tools={item.tools} />
                 <Show when={item.reuseDrop !== undefined}>
                   <text fg={theme.text.feedback.warning.base}>
-                    ! Likely cache bust: {item.reuseDrop?.toLocaleString()} fewer cached tokens than the previous step
+                    ! 疑似缓存失效：较上一步减少 {item.reuseDrop?.toLocaleString()} 个缓存 Token
                   </text>
                 </Show>
               </box>
@@ -2249,7 +2250,7 @@ function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
       {(value) => (
         <box marginTop={1} paddingLeft={3} flexShrink={0}>
           <text fg={theme.text.muted}>
-            Press <span style={{ fg: theme.text.base }}>{value()}</span> to move running work to the background
+            按 <span style={{ fg: theme.text.base }}>{value()}</span> 将当前运行任务转入后台
           </text>
         </box>
       )}
@@ -2297,7 +2298,7 @@ function ExecutionError(props: { error: NonNullable<Extract<SessionMessageInfo, 
   const theme = useTheme()
   return (
     <box paddingLeft={3}>
-      <text fg={theme.text.feedback.error.base}>Error: {errorMessage(props.error)}</text>
+      <text fg={theme.text.feedback.error.base}>错误：{errorMessage(props.error)}</text>
     </box>
   )
 }
@@ -2371,7 +2372,7 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
         <Switch
           fallback={
             <box paddingLeft={3}>
-              <text fg={theme.text.feedback.error.base}>Error: {errorMessage(props.message.error)}</text>
+              <text fg={theme.text.feedback.error.base}>错误：{errorMessage(props.message.error)}</text>
             </box>
           }
         >
@@ -2385,7 +2386,7 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
       <box paddingLeft={3} marginTop={props.message.retry || (props.message.error && !interrupted()) ? 1 : 0}>
         <text>
           <span style={{ fg: props.message.error ? theme.text.muted : local.agent.color(props.message.agent) }}>
-            {Locale.titlecase(props.message.agent)}
+            {formatAgentDisplayName(props.message.agent)}
           </span>
           <Show when={ctx.terminal.width >= 28}>
             <span style={{ fg: theme.text.muted }}> · {model()}</span>
@@ -2397,7 +2398,7 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
             {(value) => <span style={{ fg: theme.text.muted }}> · {value().toFixed(1)} tok/s</span>}
           </Show>
           <Show when={interrupted()}>
-            <span style={{ fg: theme.text.muted }}> · interrupted</span>
+            <span style={{ fg: theme.text.muted }}> · 已中断</span>
           </Show>
         </text>
       </box>
@@ -2412,20 +2413,27 @@ function SessionSwitchMessageV2(props: { message: SessionMessageInfo }) {
     return (
       <box paddingLeft={3}>
         <text>
-          <span style={{ fg: theme.text.muted }}>↳ Moved to </span>
+          <span style={{ fg: theme.text.muted }}>↳ 已切换目录至 </span>
           <span style={{ fg: theme.text.feedback.info.base }}>{props.message.location.directory}</span>
         </text>
       </box>
     )
   const text = () => {
     if (props.message.type === "agent-switched") {
-      const agent = Locale.titlecase(props.message.agent)
+      const agent = formatAgentDisplayName(props.message.agent)
       if (props.message.previous && props.message.previous !== props.message.agent)
-        return `Switched agent from ${Locale.titlecase(props.message.previous)} to ${agent}`
-      return `Switched agent to ${agent}`
+        return `已从 ${formatAgentDisplayName(props.message.previous)} 切换至 ${agent} 模式`
+      return `已切换至 ${agent} 模式`
     }
-    if (props.message.type === "model-switched")
-      return switchLabel(props.message.model, ctx.models(), props.message.previous)
+    if (props.message.type === "model-switched") {
+      const { model, previous } = props.message
+      if (previous?.providerID === model.providerID && previous.id === model.id) {
+        return `已切换推理强度至 ${model.variant ?? "默认"}`
+      }
+      const display = ctx.models().find((item) => item.providerID === model.providerID && item.id === model.id)?.name
+      const variant = model.variant && model.variant !== "default" ? ` (${model.variant})` : ""
+      return `已切换模型至 ${display ?? `${model.providerID}/${model.id}`}${variant}`
+    }
     return ""
   }
   return (
@@ -2447,12 +2455,12 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
   const childID = () => (source() === "subagent" ? stringValue(metadata()?.childID) : undefined)
   const state = () => stringValue(metadata()?.state)
   const actor = () => {
-    if (source() === "shell") return "Shell"
-    if (source() === "codemode") return "Script"
-    return Locale.titlecase(stringValue(metadata()?.agent) ?? "Subagent")
+    if (source() === "shell") return "终端命令"
+    if (source() === "codemode") return "脚本"
+    return formatAgentDisplayName(stringValue(metadata()?.agent) ?? "subagent")
   }
   const text = () => {
-    if (props.message.type === "system") return props.message.description ?? "Instructions updated"
+    if (props.message.type === "system") return props.message.description ?? "指令已更新"
     if (props.message.type === "synthetic") return props.message.description ?? ""
     return ""
   }
@@ -2461,11 +2469,12 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
     return source() === "shell" ? text().replace(/\s+/g, " ").trim() : text()
   }
   const status = () => {
-    if (state() === "completed") return "finished"
-    if (state() === "error") return "failed"
-    return state() ?? "finished"
+    if (state() === "completed") return "已完成"
+    if (state() === "error") return "执行失败"
+    if (state() === "cancelled") return "已取消"
+    return state() ?? "已完成"
   }
-  const heading = () => `${state() === "completed" ? "↳" : "!"} ${actor()} ${status()}`
+  const heading = () => `${state() === "completed" ? "↳" : "!"} ${actor()}${status()}`
   const suffix = () => Locale.truncateWidth(` · ${description()}`, Math.max(0, ctx.width - 3 - stringWidth(heading())))
   const color = () => {
     if (state() === "error") return theme.text.feedback.error.base
@@ -2477,7 +2486,7 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
     <Show
       when={completion()}
       fallback={
-        <InlineToolRow icon={source() === "goal" ? "◎" : "◈"} color={theme.text.muted} pending="Notice" complete={true}>
+        <InlineToolRow icon={source() === "goal" ? "◎" : "◈"} color={theme.text.muted} pending="提示" complete={true}>
           {text()}
         </InlineToolRow>
       }
@@ -2504,8 +2513,8 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
 function SessionSkillMessage(props: { message: Extract<SessionMessageInfo, { type: "skill" }> }) {
   const theme = useTheme()
   return (
-    <InlineToolRow icon="→" color={theme.text.muted} pending="Skill" complete={true}>
-      Skill {props.message.name}
+    <InlineToolRow icon="→" color={theme.text.muted} pending="技能" complete={true}>
+      已启用技能 {props.message.name}
     </InlineToolRow>
   )
 }
@@ -2537,7 +2546,7 @@ function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type:
     const input = tokens.input + tokens.cache.read + tokens.cache.write
     const output = tokens.output + tokens.reasoning
     if (input + output <= 0) return
-    return `${Locale.number(input)} in · ${Locale.number(output)} out`
+    return `输入 ${Locale.number(input)} · 输出 ${Locale.number(output)}`
   }
   return (
     <box>
@@ -2568,11 +2577,11 @@ function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type:
           </Switch>
           <text fg={labelColor()}>
             {props.message.status === "completed" && props.message.native?.messages
-              ? "Provider compaction"
-              : "Compaction"}
+              ? "服务端上下文压缩"
+              : "会话上下文已压缩"}
           </text>
           <Show when={cancelled()}>
-            <text fg={color()}>· cancelled</text>
+            <text fg={color()}>· 已取消</text>
           </Show>
           <Show when={usage()}>
             <text fg={labelColor()}>· {usage()}</text>
@@ -2581,7 +2590,7 @@ function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type:
             <text fg={labelColor()}>
               ·{" "}
               <span style={{ bg: theme.find.background.match }}>
-                {matches()} {matches() === 1 ? "match" : "matches"}
+                {matches()} 处匹配
               </span>
             </text>
           </Show>
@@ -2638,7 +2647,7 @@ function CompactionQueued() {
       <box border={["top"]} borderColor={theme.border.base} flexGrow={1} />
       <box flexDirection="row" gap={1} paddingLeft={1} paddingRight={1}>
         <text fg={theme.text.muted}>◇</text>
-        <text fg={theme.text.muted}>Compaction queued</text>
+        <text fg={theme.text.muted}>等待压缩上下文…</text>
       </box>
       <box border={["top"]} borderColor={theme.border.base} flexGrow={1} />
     </box>
@@ -2691,7 +2700,7 @@ function RevertMessage(props: {
         backgroundColor={hover() ? theme.decrease(theme.background.raised.base) : theme.background.raised.base}
       >
         <text fg={theme.text.muted}>
-          {props.count} message{props.count === 1 ? "" : "s"} reverted
+          已撤销 {props.count} 条消息
         </text>
         <Show when={props.files.length > 0}>
           <box paddingTop={1} paddingBottom={1} flexDirection="column">
@@ -2722,7 +2731,7 @@ function RevertMessage(props: {
           </box>
         </Show>
         <text fg={theme.text.muted}>
-          <span style={{ fg: theme.text.base }}>{redoKey()}</span> or /redo to restore
+          按 <span style={{ fg: theme.text.base }}>{redoKey()}</span> 或输入 /redo 恢复
         </text>
       </box>
     </box>
@@ -2731,10 +2740,10 @@ function RevertMessage(props: {
 
 function ShellMessage(props: { message: Extract<SessionMessageInfo, { type: "shell" }> }) {
   const error = createMemo(() => {
-    if (props.message.status === "killed") return "Command cancelled"
-    if (props.message.status === "timeout") return "Command timed out"
+    if (props.message.status === "killed") return "命令已终止"
+    if (props.message.status === "timeout") return "命令执行超时"
     if (props.message.exit !== undefined && props.message.exit !== 0)
-      return `Command exited with code ${props.message.exit}`
+      return `命令退出码 ${props.message.exit}`
   })
 
   return (
@@ -2802,11 +2811,11 @@ function UserMessage(props: { message: SessionMessageUser }) {
             if (delivery() === "steer") {
               dialog.replace(() => (
                 <DialogSelect
-                  title="Pending steer"
+                  title="待处理消息"
                   renderFilter={!newDesigns()}
                   options={[
-                    { title: "Move to queue", value: "queue" as const },
-                    { title: "Delete", value: "cancel" as const },
+                    { title: "移入待发队列", value: "queue" as const },
+                    { title: "删除", value: "cancel" as const },
                   ]}
                   onSelect={(option) => {
                     void updatePendingSteer(option.value)
@@ -2842,7 +2851,7 @@ function UserMessage(props: { message: SessionMessageUser }) {
                         bold: true,
                       }}
                     >
-                      {" skill "}
+                      {" 技能 "}
                     </span>
                     <span style={{ bg: theme.decrease(theme.background.raised.base), fg: theme.text.muted }}>
                       {` ${skill.name} `}
@@ -2856,7 +2865,7 @@ function UserMessage(props: { message: SessionMessageUser }) {
             <box flexDirection="row" paddingTop={1} gap={1} flexWrap="wrap">
               <For each={files()}>
                 {(file) => {
-                  const label = file.mime === "application/x-directory" ? "dir" : "file"
+                  const label = file.mime === "application/x-directory" ? "目录" : "文件"
                   return (
                     <text fg={theme.text.base}>
                       <span
@@ -2870,7 +2879,7 @@ function UserMessage(props: { message: SessionMessageUser }) {
                       </span>
                       <span style={{ bg: theme.decrease(theme.background.raised.base), fg: theme.text.muted }}>
                         {" "}
-                        {file.name ?? (file.source.type === "uri" ? file.source.uri : "attachment")}{" "}
+                        {file.name ?? (file.source.type === "uri" ? file.source.uri : "附件")}{" "}
                       </span>
                     </text>
                   )
@@ -2909,7 +2918,7 @@ function QueuedPromptDock(props: { prompts: { id: string; text: string }[]; onOp
         flexDirection="row"
       >
         <text fg={theme.text.muted} wrapMode="none" truncate flexGrow={1} flexShrink={1} minWidth={0}>
-          <span style={{ fg: theme.text.base }}>{props.prompts.length} queued</span>
+          <span style={{ fg: theme.text.base }}>{props.prompts.length} 条待发</span>
           <Show when={next()}>{(text) => <> · {text()}</>}</Show>
         </text>
       </box>
@@ -2935,9 +2944,9 @@ function FreeLimitNotice(props: { message: Pick<SessionMessageAssistant, "error"
   )
   return (
     <box paddingLeft={3} flexDirection="column">
-      <text fg={theme.text.muted}>You've used today's free messages.{reset() ? ` They reset at ${reset()}.` : ""}</text>
+      <text fg={theme.text.muted}>今日免费额度已用完{reset() ? `，将于 ${reset()} 重置` : ""}。</text>
       <text fg={theme.text.muted}>
-        Upgrade to OpenCode Go → <span style={{ fg: theme.text.base }}>/connect</span> · Switch model →{" "}
+        配置账号或密钥 → <span style={{ fg: theme.text.base }}>/account</span> · 切换模型 →{" "}
         <span style={{ fg: theme.text.base }}>/models</span>
       </text>
     </box>
@@ -2962,7 +2971,7 @@ function AssistantRetry(props: { retry: SessionMessageAssistant["retry"] }) {
       {(retry) => (
         <box paddingLeft={3}>
           <text fg={theme.text.feedback.warning.base}>
-            ⚠ {seconds() > 0 ? `Retrying in ${seconds()}s` : "Retry due"} · attempt {retry().attempt} ·{" "}
+            ⚠ {seconds() > 0 ? `${seconds()} 秒后重试` : "即将重试"} · 第 {retry().attempt} 次尝试 ·{" "}
             {retry().error.message}
           </text>
         </box>
@@ -3101,7 +3110,7 @@ function SessionImages(props: { images: readonly { uri: string }[]; paddingLeft?
                   dialog.replace(() => <DialogImagePreview images={images()} initial={index()} />)
                 }}
               >
-                <Show when={!media.failed()} fallback={<text>No preview</text>}>
+                <Show when={!media.failed()} fallback={<text>无预览</text>}>
                   <image
                     source={media.source()}
                     fit="cover"
@@ -3118,7 +3127,7 @@ function SessionImages(props: { images: readonly { uri: string }[]; paddingLeft?
         <Show when={images().length > visible().length}>
           <box width={8} height={height()} flexShrink={1} alignItems="center" justifyContent="center">
             <text wrapMode="none" truncate>
-              +{images().length - visible().length} more
+              +{images().length - visible().length} 更多
             </text>
           </box>
         </Show>
@@ -3183,7 +3192,7 @@ function GenericTool(props: ToolProps) {
             {(value) => (
               <box flexDirection="row">
                 <text flexShrink={0} fg={theme.text.muted}>
-                  output:{" "}
+                  输出：
                 </text>
                 <text flexGrow={1} fg={theme.text.base} wrapMode="word">
                   {value()}
@@ -3513,7 +3522,7 @@ function ShellDisplay(props: {
       if (props.background && !expanded()) return ""
       if (props.status === "completed" && props.output !== undefined) return stripAnsi(props.output.trim())
       const text = stripAnsi((backgroundOutput() || props.output || "").trim())
-      return outputTruncated() ? `[earlier output omitted]\n${text}` : text
+      return outputTruncated() ? `[已省略较早输出]\n${text}` : text
     }
     return stripAnsi(props.output?.trim() ?? "")
   })
@@ -3538,9 +3547,9 @@ function ShellDisplay(props: {
           when={props.command}
           fallback={
             isRunning() || props.status === "streaming" ? (
-              <Spinner color={color()}>Writing command…</Spinner>
+              <Spinner color={color()}>正在准备命令…</Spinner>
             ) : (
-              <text fg={theme.text.muted}>Writing command…</text>
+              <text fg={theme.text.muted}>正在准备命令…</text>
             )
           }
         >
@@ -3574,7 +3583,7 @@ function ShellDisplay(props: {
           </Show>
         </Show>
         <Show when={props.background}>
-          <StatusBadge raised>Background</StatusBadge>
+          <StatusBadge raised>后台运行</StatusBadge>
         </Show>
       </box>
     </BlockTool>
@@ -3593,7 +3602,7 @@ function Write(props: ToolProps) {
     <Switch>
       <Match when={props.part.state.status === "completed"}>
         <BlockTool
-          path={{ label: "# Wrote", value: pathFormatter.format(stringValue(props.input.path)) }}
+          path={{ label: "# 已写入", value: pathFormatter.format(stringValue(props.input.path)) }}
           part={props.part}
         >
           <line_number fg={theme.text.muted} minWidth={3} paddingRight={1}>
@@ -3609,8 +3618,8 @@ function Write(props: ToolProps) {
         </BlockTool>
       </Match>
       <Match when={true}>
-        <InlineTool icon="←" pending="Preparing write…" complete={stringValue(props.input.path)} part={props.part}>
-          Write {pathFormatter.format(stringValue(props.input.path))}
+        <InlineTool icon="←" pending="正在准备写入…" complete={stringValue(props.input.path)} part={props.part}>
+          写入 {pathFormatter.format(stringValue(props.input.path))}
         </InlineTool>
       </Match>
     </Switch>
@@ -3620,11 +3629,11 @@ function Write(props: ToolProps) {
 function Glob(props: ToolProps) {
   const pathFormatter = usePathFormatter()
   return (
-    <InlineTool icon="✱" pending="Finding files…" complete={stringValue(props.input.pattern)} part={props.part}>
-      Glob "{stringValue(props.input.pattern)}"{" "}
-      <Show when={stringValue(props.input.path)}>in {pathFormatter.format(stringValue(props.input.path))} </Show>
+    <InlineTool icon="✱" pending="正在查找文件…" complete={stringValue(props.input.pattern)} part={props.part}>
+      查找文件 "{stringValue(props.input.pattern)}"{" "}
+      <Show when={stringValue(props.input.path)}>（位于 {pathFormatter.format(stringValue(props.input.path))}）</Show>
       <Show when={finiteNumber(props.metadata.count)}>
-        ({finiteNumber(props.metadata.count)} {finiteNumber(props.metadata.count) === 1 ? "match" : "matches"})
+        （{finiteNumber(props.metadata.count)} 项匹配）
       </Show>
     </InlineTool>
   )
@@ -3644,12 +3653,12 @@ function Read(props: ToolProps) {
     <>
       <InlineTool
         icon="→"
-        pending="Reading file…"
+        pending="正在读取文件…"
         complete={stringValue(props.input.path)}
         spinner={isRunning()}
         part={props.part}
       >
-        Read {pathFormatter.format(stringValue(props.input.path))}
+        读取 {pathFormatter.format(stringValue(props.input.path))}
         <Show when={props.input.offset !== undefined || props.input.limit !== undefined}>
           :{finiteNumber(props.input.offset) || 1}-
           {props.input.limit ? (finiteNumber(props.input.offset) || 1) + (finiteNumber(props.input.limit) || 0) - 1 : ""}
@@ -3659,7 +3668,7 @@ function Read(props: ToolProps) {
         {(filepath) => (
           <box paddingLeft={3}>
             <text fg={theme.text.muted}>
-              ↳ Loaded {pathFormatter.format(filepath)}
+              ↳ 已加载 {pathFormatter.format(filepath)}
             </text>
           </box>
         )}
@@ -3671,11 +3680,11 @@ function Read(props: ToolProps) {
 function Grep(props: ToolProps) {
   const pathFormatter = usePathFormatter()
   return (
-    <InlineTool icon="✱" pending="Searching content…" complete={stringValue(props.input.pattern)} part={props.part}>
-      Grep "{stringValue(props.input.pattern)}"{" "}
-      <Show when={stringValue(props.input.path)}>in {pathFormatter.format(stringValue(props.input.path))} </Show>
+    <InlineTool icon="✱" pending="正在搜索内容…" complete={stringValue(props.input.pattern)} part={props.part}>
+      搜索内容 "{stringValue(props.input.pattern)}"{" "}
+      <Show when={stringValue(props.input.path)}>（位于 {pathFormatter.format(stringValue(props.input.path))}）</Show>
       <Show when={finiteNumber(props.metadata.matches)}>
-        ({finiteNumber(props.metadata.matches)} {finiteNumber(props.metadata.matches) === 1 ? "match" : "matches"})
+        （{finiteNumber(props.metadata.matches)} 处匹配）
       </Show>
     </InlineTool>
   )
@@ -3683,8 +3692,8 @@ function Grep(props: ToolProps) {
 
 function WebFetch(props: ToolProps) {
   return (
-    <InlineTool icon="%" pending="Fetching from the web…" complete={stringValue(props.input.url)} part={props.part}>
-      WebFetch {stringValue(props.input.url)}
+    <InlineTool icon="%" pending="正在抓取网页…" complete={stringValue(props.input.url)} part={props.part}>
+      网页抓取 {stringValue(props.input.url)}
     </InlineTool>
   )
 }
@@ -3693,11 +3702,11 @@ function WebSearch(props: ToolProps) {
   const ctx = use()
   const provider = createMemo(() => stringValue(props.metadata.provider))
   return (
-    <InlineTool icon="◈" pending="Searching web…" complete={stringValue(props.input.query)} part={props.part}>
-      <Show when={provider()} fallback="Web Search">
+    <InlineTool icon="◈" pending="正在搜索网页…" complete={stringValue(props.input.query)} part={props.part}>
+      <Show when={provider()} fallback="网页搜索">
         {(value) => (
           <>
-            Web Search via{" "}
+            网页搜索 ·{" "}
             <RetryProvider
               value={{
                 id: `${ctx.sessionID}:${props.part.time.created}:${props.part.id}`,
@@ -3738,14 +3747,14 @@ function Subagent(props: ToolProps) {
       spinner={isRunning()}
       running={isRunning()}
       complete={description()}
-      pending="Delegating…"
+      pending="正在委派子代理…"
       part={props.part}
       onClick={() => {
         const id = sessionID()
         if (id) navigate({ type: "session", sessionID: id })
       }}
     >
-      {`${continuation() ? "Continue subagent" : `${Locale.titlecase(stringValue(props.input.agent) ?? stringValue(props.input.subagent_type) ?? "General")} Subagent`} — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`}
+      {`${continuation() ? "继续子代理" : `${formatAgentDisplayName(stringValue(props.input.agent) ?? stringValue(props.input.subagent_type) ?? "general")} 子代理`} — ${description() ?? "子代理任务"}${model() ? ` · ${model()}` : ""}`}
     </InlineTool>
   )
 }
@@ -3842,13 +3851,13 @@ function Execute(props: ToolProps) {
         icon={hasRuntimeError() ? "✗" : props.part.state.status === "completed" ? "✓" : "│"}
         color={hasRuntimeError() ? theme.text.feedback.error.base : undefined}
         spinner={isLoading()}
-        pending="execute"
+        pending="正在执行代码…"
         complete={true}
         part={props.part}
         onClick={openDetails}
         onErrorClick={openDetails}
       >
-        execute
+        执行代码
       </InlineTool>
       <Index each={calls()}>{(call) => <ExecuteCallView call={call} />}</Index>
       <Show when={showOutput()}>
@@ -3893,7 +3902,7 @@ function Edit(props: ToolProps) {
     <Switch>
       <Match when={file()}>
         {(item) => (
-          <BlockTool path={{ label: "← Edit", value: pathFormatter.format(path()) }} part={props.part}>
+          <BlockTool path={{ label: "← 编辑", value: pathFormatter.format(path()) }} part={props.part}>
             <box paddingLeft={1} paddingRight={1}>
               <PatchDiff
                 diff={item().patch}
@@ -3924,10 +3933,10 @@ function Edit(props: ToolProps) {
         <BlockTool
           path={
             stringValue(props.input.path)
-              ? { label: "← Edit", value: pathFormatter.format(stringValue(props.input.path)) }
+              ? { label: "← 编辑", value: pathFormatter.format(stringValue(props.input.path)) }
               : undefined
           }
-          title={stringValue(props.input.path) ? undefined : "# Preparing edit…"}
+          title={stringValue(props.input.path) ? undefined : "# 正在准备编辑…"}
           part={props.part}
           spinner={props.part.state.status === "streaming"}
         />
@@ -3967,7 +3976,7 @@ function ApplyPatch(props: ToolProps) {
             {(file) => (
               <BlockTool
                 path={{
-                  label: file.type === "add" ? "# Created" : file.type === "delete" ? "# Deleted" : "← Patched",
+                  label: file.type === "add" ? "# 已创建" : file.type === "delete" ? "# 已删除" : "← 已修改",
                   value: pathFormatter.format(file.resource),
                 }}
                 part={props.part}
@@ -3987,13 +3996,13 @@ function ApplyPatch(props: ToolProps) {
           path={
             targets().length === 1
               ? {
-                  label: props.part.state.status === "error" ? "# Patch failed" : "Patching",
+                  label: props.part.state.status === "error" ? "# 补丁应用失败" : "正在应用补丁…",
                   value: pathFormatter.format(targets()[0]),
                 }
               : undefined
           }
           title={
-            targets().length === 1 ? undefined : props.part.state.status === "error" ? "# Patch failed" : "Patching"
+            targets().length === 1 ? undefined : props.part.state.status === "error" ? "# 补丁应用失败" : "正在应用补丁…"
           }
           part={props.part}
           spinner={props.part.state.status === "streaming" || props.part.state.status === "running"}
@@ -4011,7 +4020,7 @@ function TodoWrite(props: ToolProps) {
   return (
     <Switch>
       <Match when={props.part.state.status === "completed" && todos().length > 0}>
-        <BlockTool title="# Todos" part={props.part}>
+        <BlockTool title="# 任务清单" part={props.part}>
           <box>
             <For each={todos()}>{(todo) => <TodoItem theme={theme} todo={todo} />}</For>
           </box>
@@ -4020,11 +4029,11 @@ function TodoWrite(props: ToolProps) {
       <Match when={true}>
         <InlineTool
           icon="⚙"
-          pending="Updating todos…"
+          pending="正在更新任务清单…"
           complete={props.part.state.status === "completed" || props.part.state.status === "error"}
           part={props.part}
         >
-          {props.part.state.status === "error" ? "Todo update failed" : "Cleared todos"}
+          {props.part.state.status === "error" ? "更新任务清单失败" : "已清空任务清单"}
         </InlineTool>
       </Match>
     </Switch>
@@ -4038,14 +4047,14 @@ function Question(props: ToolProps) {
   const count = createMemo(() => questions().length)
 
   function format(answer?: ReadonlyArray<string>) {
-    if (!answer?.length) return "(no answer)"
+    if (!answer?.length) return "（未回答）"
     return answer.join(", ")
   }
 
   return (
     <Switch>
       <Match when={answers()}>
-        <BlockTool title="# Questions" part={props.part}>
+        <BlockTool title="# 问题确认" part={props.part}>
           <box gap={1}>
             <For each={questions()}>
               {(q, i) => (
@@ -4059,8 +4068,8 @@ function Question(props: ToolProps) {
         </BlockTool>
       </Match>
       <Match when={true}>
-        <InlineTool icon="→" pending="Asking questions…" complete={count()} part={props.part}>
-          Asked {count()} question{count() !== 1 ? "s" : ""}
+        <InlineTool icon="→" pending="正在等待确认…" complete={count()} part={props.part}>
+          已确认 {count()} 个问题
         </InlineTool>
       </Match>
     </Switch>
@@ -4070,8 +4079,8 @@ function Question(props: ToolProps) {
 function Skill(props: ToolProps) {
   const name = createMemo(() => stringValue(props.metadata.name) ?? stringValue(props.input.id))
   return (
-    <InlineTool icon="→" pending="Loading skill…" complete={name()} part={props.part}>
-      Skill "{name()}"
+    <InlineTool icon="→" pending="正在加载技能…" complete={name()} part={props.part}>
+      技能 "{name()}"
     </InlineTool>
   )
 }
@@ -4093,7 +4102,7 @@ function Diagnostics(props: { diagnostics: unknown; filePath: string }) {
         <For each={errors()}>
           {(diagnostic) => (
             <text fg={theme.text.feedback.error.base}>
-              Error [{diagnostic.range.start.line + 1}:{diagnostic.range.start.character + 1}] {diagnostic.message}
+              错误 [{diagnostic.range.start.line + 1}:{diagnostic.range.start.character + 1}] {diagnostic.message}
             </text>
           )}
         </For>
@@ -4117,13 +4126,13 @@ function formatSessionTranscript(
   tools = true,
 ) {
   const body = messages.flatMap((message) => {
-    if (message.type === "user") return [`## User\n\n${message.text}`]
+    if (message.type === "user") return [`## 用户\n\n${message.text}`]
     if (message.type === "shell")
-      return [`## Shell\n\n\`\`\`\n$ ${message.command}\n${message.output?.output ?? ""}\n\`\`\``]
+      return [`## 终端命令\n\n\`\`\`\n$ ${message.command}\n${message.output?.output ?? ""}\n\`\`\``]
     if (message.type !== "assistant") return []
     const content = message.content.flatMap((item) => {
       if (item.type === "text") return [item.text]
-      if (item.type === "reasoning") return thinking ? [`_Thinking:_\n\n${item.text}`] : []
+      if (item.type === "reasoning") return thinking ? [`_思考过程：_\n\n${item.text}`] : []
       if (!tools) return []
       const input = typeof item.state.input === "string" ? item.state.input : JSON.stringify(item.state.input, null, 2)
       const output =
@@ -4134,12 +4143,12 @@ function formatSessionTranscript(
             : toolDisplayContent(item.state)
                 .flatMap((entry) => (entry.type === "text" ? [entry.text] : [entry.name ?? entry.uri]))
                 .join("\n")
-      return [`**Tool: ${item.name}**\n\n**Input:**\n\`\`\`json\n${input}\n\`\`\`\n\n${output}`]
+      return [`**工具：${item.name}**\n\n**输入参数：**\n\`\`\`json\n${input}\n\`\`\`\n\n${output}`]
     })
     if (content.length === 0) return []
-    return [`## Assistant\n\n${content.join("\n\n")}`]
+    return [`## 助手\n\n${content.join("\n\n")}`]
   })
-  return `# ${withTimestampedFallback(session)}\n\n**Session ID:** ${session.id}\n**Created:** ${new Date(session.time.created).toLocaleString()}\n**Updated:** ${new Date(session.time.updated).toLocaleString()}\n\n---\n\n${body.join("\n\n---\n\n")}\n`
+  return `# ${localizeSessionTitle(session)}\n\n**会话 ID：** ${session.id}\n**创建时间：** ${new Date(session.time.created).toLocaleString()}\n**更新时间：** ${new Date(session.time.updated).toLocaleString()}\n\n---\n\n${body.join("\n\n---\n\n")}\n`
 }
 
 // Files a patch, or a Code Mode script, changed: one block per change with its diff, or its counts when the diff is
@@ -4163,7 +4172,7 @@ function PatchedFiles(props: { files: ReturnType<typeof parseScriptChanges>; par
         {(file) => (
           <BlockTool
             path={{
-              label: file().type === "add" ? "# Created" : file().type === "delete" ? "# Deleted" : "← Patched",
+              label: file().type === "add" ? "# 已创建" : file().type === "delete" ? "# 已删除" : "← 已修改",
               value: pathFormatter.format(file().relativePath),
             }}
             part={props.part}
@@ -4228,7 +4237,7 @@ export function changeCounts(file: { additions?: number; deletions?: number }) {
   return {
     additions: additions > 0 ? `+${additions}` : "",
     deletions: deletions > 0 ? `-${deletions}` : "",
-    unit: additions + deletions === 1 ? " line" : " lines",
+    unit: " 行",
   }
 }
 

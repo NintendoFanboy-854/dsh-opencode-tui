@@ -35,7 +35,7 @@ export function permissionPresentation(
     const diff = text(first.patch) || text(first.diff) || text(metadata.diff) || undefined
     return {
       icon: "→",
-      title: `Edit ${formatPath(file)}`,
+      title: `编辑文件 ${formatPath(file)}`,
       lines: [],
       diff,
       patch: diff ? undefined : text(input.patchText) || undefined,
@@ -45,21 +45,21 @@ export function permissionPresentation(
 
   if (action === "read" || action === "list") {
     const value = text(input.path) || resources[0] || ""
-    const title = action === "read" ? "Read" : "List"
+    const title = action === "read" ? "读取文件" : "列出目录"
     return {
       icon: "→",
       title: `${title} ${formatPath(value)}`,
-      lines: value ? [`Path: ${formatPath(value)}`] : [],
+      lines: value ? [`路径: ${formatPath(value)}`] : [],
     }
   }
 
   if (action === "glob" || action === "grep") {
     const pattern = text(input.pattern) || resources[0] || ""
-    const title = action === "glob" ? "Glob" : "Grep"
+    const title = action === "glob" ? "匹配文件" : "搜索内容"
     return {
       icon: "✱",
       title: `${title} "${pattern}"`,
-      lines: pattern ? [`Pattern: ${pattern}`] : [],
+      lines: pattern ? [`匹配模式: ${pattern}`] : [],
     }
   }
 
@@ -67,17 +67,17 @@ export function permissionPresentation(
     const command = text(input.command)
     return {
       icon: "#",
-      title: "Shell command",
+      title: "执行终端命令",
       lines: command ? [`$ ${command}`] : resources.map((item) => `- ${item}`),
     }
   }
 
   if (action === "subagent") {
-    const agent = text(input.agent) || "general"
+    const agent = text(input.agent) || "通用"
     const description = text(input.description)
     return {
       icon: "#",
-      title: `${Locale.titlecase(agent)} Subagent`,
+      title: `启动子代理 (${Locale.titlecase(agent)})`,
       lines: description ? [`◉ ${description}`] : [],
     }
   }
@@ -86,8 +86,8 @@ export function permissionPresentation(
     const url = text(input.url) || text(metadata.url)
     return {
       icon: "%",
-      title: `WebFetch ${url}`,
-      lines: url ? [`URL: ${url}`] : [],
+      title: `网页抓取 ${url}`,
+      lines: url ? [`网址: ${url}`] : [],
     }
   }
 
@@ -97,13 +97,13 @@ export function permissionPresentation(
     return {
       icon: "◈",
       title: query ? `${title} "${query}"` : title,
-      lines: query ? [`Query: ${query}`] : [],
+      lines: query ? [`搜索词: ${query}`] : [],
     }
   }
 
   if (action === "lsp") {
     const file = text(input.path)
-    const operation = text(input.operation) || "request"
+    const operation = text(input.operation) || "请求"
     const line = finiteNumber(input.line)
     const character = finiteNumber(input.character)
     const position = line !== undefined && character !== undefined ? `${line}:${character}` : undefined
@@ -111,9 +111,9 @@ export function permissionPresentation(
       icon: "→",
       title: `LSP ${operation}${file ? ` ${formatPath(file)}${position ? `:${position}` : ""}` : ""}`,
       lines: [
-        ...(input.operation ? [`Operation: ${operation}`] : []),
-        ...(file ? [`Path: ${formatPath(file)}`] : []),
-        ...(position ? [`Position: ${position}`] : []),
+        ...(input.operation ? [`操作: ${operation}`] : []),
+        ...(file ? [`路径: ${formatPath(file)}`] : []),
+        ...(position ? [`位置: ${position}`] : []),
       ],
     }
   }
@@ -123,7 +123,7 @@ export function permissionPresentation(
     const directory = wildcardDirectory(raw)
     return {
       icon: "←",
-      title: `Access external directory ${formatPath(directory)}`,
+      title: `访问外部目录 ${formatPath(directory)}`,
       lines: resources.map((item) => `- ${item}`),
     }
   }
@@ -131,7 +131,7 @@ export function permissionPresentation(
   if (action === "artifact_publish") {
     return {
       icon: "↑",
-      title: `Publish "${text(metadata.title)}" to ${text(metadata.destination)} (${text(metadata.visibility)})`,
+      title: `发布产物 "${text(metadata.title)}" 至 ${text(metadata.destination)} (${text(metadata.visibility)})`,
       lines: [],
     }
   }
@@ -139,15 +139,15 @@ export function permissionPresentation(
   if (action === "doom_loop") {
     return {
       icon: "⟳",
-      title: "Continue after repeated failures",
-      lines: ["This keeps the session running despite repeated failures."],
+      title: "多次失败后继续执行",
+      lines: ["允许当前会话在连续执行失败后继续尝试。"],
     }
   }
 
   return {
     icon: "⚙",
-    title: `Call tool ${source.action}`,
-    lines: [`Tool: ${source.action}`],
+    title: `调用工具 ${source.action}`,
+    lines: [`工具: ${source.action}`],
   }
 }
 
@@ -162,17 +162,17 @@ function wildcardDirectory(value: string) {
 export function permissionAlwaysLines(input: { action: string; save?: ReadonlyArray<string> }): string[] {
   const save = input.save ?? []
   if (save.length === 1 && save[0] === "*") {
-    return [`This will always allow ${input.action} for this project.`]
+    return [`将在当前项目中始终允许执行 ${input.action}。`]
   }
-  return ["This will always allow the following patterns for this project.", ...save.map((item) => `- ${item}`)]
+  return ["将在当前项目中始终允许以下匹配规则：", ...save.map((item) => `- ${item}`)]
 }
 
 export function permissionOptionLabel(option: "once" | "always" | "reject" | "confirm" | "cancel") {
-  if (option === "once") return "Allow once"
-  if (option === "always") return "Always allow"
-  if (option === "reject") return "Reject"
-  if (option === "confirm") return "Confirm"
-  return "Cancel"
+  if (option === "once") return "允许一次"
+  if (option === "always") return "始终允许"
+  if (option === "reject") return "拒绝"
+  if (option === "confirm") return "确认"
+  return "取消"
 }
 
 function normalizeInput(action: string, value: unknown): Dict {

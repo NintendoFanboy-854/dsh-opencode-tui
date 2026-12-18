@@ -21,24 +21,23 @@ export function DialogMessage(props: { messageID: string; sessionID: string }) {
 
   return (
     <DialogSelect
-      title="Message Actions"
+      title="消息操作"
       searchInTitle
-      titlePlaceholder="Search actions"
+      titlePlaceholder="搜索操作"
       options={[
         {
-          title: "Jump to",
+          title: "定位到此消息",
           value: "message.jump",
-          description: "view message in session",
+          description: "在会话中查看此消息位置",
           onSelect: (dialog) => dialog.clear(),
         },
         {
-          title: "Revert",
+          title: "回退到此消息前",
           value: "session.revert",
-          description: "undo messages and file changes",
+          description: "撤销后续消息及文件更改",
           onSelect: (dialog) => {
             const value = message()
             const { sessionID, messageID } = props
-            // The composer changes only once the revert is staged, so a failed revert leaves the draft alone.
             void (async () => {
               const restored = value?.type === "user" ? await restorePrompt(value) : undefined
               await client.api.session.revert.stage({ sessionID, messageID })
@@ -48,9 +47,9 @@ export function DialogMessage(props: { messageID: string; sessionID: string }) {
           },
         },
         {
-          title: "Copy",
+          title: "复制文本",
           value: "message.copy",
-          description: "message text to clipboard",
+          description: "复制该条消息文本到剪贴板",
           onSelect: async (dialog) => {
             const value = message()
             if (!value) return
@@ -68,15 +67,16 @@ export function DialogMessage(props: { messageID: string; sessionID: string }) {
             try {
               await clipboard.write(text)
               dialog.clear()
+              toast.show({ message: "已复制到剪贴板", variant: "success" })
             } catch (error) {
               toast.error(error)
             }
           },
         },
         {
-          title: "Fork",
+          title: "从此处分叉会话",
           value: "session.fork",
-          description: "create a new session",
+          description: "以此节点为基础创建新会话",
           onSelect: (dialog) => {
             const value = message()
             if (!value || value.type !== "user") return

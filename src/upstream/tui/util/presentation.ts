@@ -1,4 +1,5 @@
 import { logo } from "../logo"
+import { stringWidth } from "./string-width"
 
 const reset = "\x1b[0m"
 const bold = "\x1b[1m"
@@ -28,15 +29,18 @@ export type SessionEpilogue = { readonly title: string; readonly sessionID?: str
 // Printed after the TUI closes.
 export function epilogue(input: { readonly session?: SessionEpilogue; readonly updatedVersion?: string }) {
   if (!input.session && !input.updatedVersion) return
-  const row = (label: string, value: string) => `  ${dim}${label.padEnd(10, " ")}${reset}${bold}${value}${reset}`
+  const row = (label: string, value: string) => {
+    const pad = " ".repeat(Math.max(2, 10 - stringWidth(label)))
+    return `  ${dim}${label}${pad}${reset}${bold}${value}${reset}`
+  }
   return [
     ...wordmark("  "),
     "",
     ...(input.updatedVersion
-      ? [`  ${dim}Run ${reset}${bold}opencode${reset}${dim} to use ${reset}${bold}${input.updatedVersion}${reset}`, ""]
+      ? [`  ${dim}运行 ${reset}${bold}dsh${reset}${dim} 以启用新版本 ${reset}${bold}${input.updatedVersion}${reset}`, ""]
       : []),
     ...(input.session
-      ? [row("Session", input.session.title), row("Continue", `opencode -s ${input.session.sessionID}`), ""]
+      ? [row("当前会话", input.session.title), row("继续会话", `dsh -r ${input.session.sessionID}`), ""]
       : []),
   ].join("\n")
 }

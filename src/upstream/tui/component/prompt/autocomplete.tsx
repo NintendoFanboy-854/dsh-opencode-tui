@@ -74,6 +74,11 @@ type AutocompleteResults = {
   resolved: boolean
 }
 
+function padVisualWidth(value: string, targetWidth: number) {
+  const pad = Math.max(0, targetWidth - stringWidth(value))
+  return pad > 0 ? value + " ".repeat(pad) : value
+}
+
 export function Autocomplete(props: {
   value: string
   sessionID?: string
@@ -153,17 +158,13 @@ export function Autocomplete(props: {
   const filter = createMemo(() => {
     if (!store.visible) return
     // Track props.value to make memo reactive to text changes
-    props.value // <- there surely is a better way to do this, like making .input() reactive
+    props.value
 
     return props
       .input()
       .getTextRange(store.visible === "directory" ? store.index : store.index + 1, props.input().cursorOffset)
   })
 
-  // filter() reads reactive props.value plus non-reactive cursor/text state.
-  // On keypress those can be briefly out of sync, so filter() may return an empty/partial string.
-  // Copy it into search in an effect because effects run after reactive updates have been rendered and painted
-  // so the input has settled and all consumers read the same stable value.
   const [search, setSearch] = createSignal("")
   createEffect(() => {
     const next = filter()
@@ -482,9 +483,11 @@ export function Autocomplete(props: {
   }
 
   const commands = createMemo((): AutocompleteOption[] => {
+    const seenSlash = new Set<string>()
     const results: AutocompleteOption[] = keymapCommands().flatMap((command) => {
       const slash = command.slash
-      if (!slash) return []
+      if (!slash || seenSlash.has(slash.name)) return []
+      seenSlash.add(slash.name)
       return [
         {
           display: `/${slash.name}`,
@@ -494,10 +497,10 @@ export function Autocomplete(props: {
         },
       ]
     })
-    const commandNames = new Set<string>()
 
     for (const serverCommand of data.location.command.list(location.current) ?? []) {
-      commandNames.add(serverCommand.name)
+      if (seenSlash.has(serverCommand.name)) continue
+      seenSlash.add(serverCommand.name)
       results.push({
         display: "/" + serverCommand.name,
         description: serverCommand.description,
@@ -508,15 +511,16 @@ export function Autocomplete(props: {
 
     results.sort((a, b) => a.display.localeCompare(b.display))
 
-    // Pad for aliases too, since a row shows the alias the search matched.
-    const max = firstBy(
+    // Pad for aliases too using visual terminal width so CJK aliases align cleanly.
+    const maxItem = firstBy(
       results.flatMap((x) => [x.display, ...(x.aliases ?? []).map((alias) => `/${alias}`)]),
-      [(x) => x.length, "desc"],
-    )?.length
+      [(x) => stringWidth(x), "desc"],
+    )
+    const max = maxItem ? stringWidth(maxItem) : 0
     if (!max) return results
     return results.map((item) => ({
       ...item,
-      display: item.display.padEnd(max + 2),
+      display: padVisualWidth(item.display, max + 2),
     }))
   })
 
@@ -552,8 +556,6 @@ export function Autocomplete(props: {
       return referenceAliasesValue.filter((item) => item.display === `@${referenceMatchValue.name}`)
     }
 
-    // Files come from fff already fuzzy ranked and filtered
-    // it shouldn't be additionally sorted by fuzzysort as it will loose the results
     const fileOptions: AutocompleteOption[] = store.visible === "reference" ? fileSearch.options : []
     const nonFileOptions: AutocompleteOption[] =
       store.visible === "reference"
@@ -570,7 +572,6 @@ export function Autocomplete(props: {
       .go(stripFileLineRange(searchValue), nonFileOptions, {
         keys: [
           (obj) => stripFileLineRange((obj.value ?? obj.display).trimEnd()),
-          // Match description for slash commands only; for "@" it surfaced unrelated items.
           ...(store.visible === "command" ? ["description" as const] : []),
           (obj) => obj.aliases?.join(" ") ?? "",
         ],
@@ -592,7 +593,7 @@ export function Autocomplete(props: {
       })
       .map((arr) => {
         const alias = matchedAlias(arr.obj, searchValue)
-        return alias ? { ...arr.obj, display: `/${alias}`.padEnd(arr.obj.display.length) } : arr.obj
+        return alias ? { ...arr.obj, display: padVisualWidth(`/${alias}`, stringWidth(arr.obj.display)) } : arr.obj
       })
 
     return [...fuzziedNonFiles, ...fileOptions].slice(0, 10)
@@ -690,48 +691,48 @@ export function Autocomplete(props: {
     commands: [
       {
         id: "prompt.autocomplete.prev",
-        title: "Previous autocomplete item",
-        group: "Autocomplete",
+        title: "上一项自动补全",
+        group: "自动补全",
         run() {
           move(-1)
         },
       },
       {
         id: "prompt.autocomplete.next",
-        title: "Next autocomplete item",
-        group: "Autocomplete",
+        title: "下一项自动补全",
+        group: "自动补全",
         run() {
           move(1)
         },
       },
       {
         id: "prompt.autocomplete.hide",
-        title: "Hide autocomplete",
-        group: "Autocomplete",
+        title: "隐藏自动补全",
+        group: "自动补全",
         run() {
           hide()
         },
       },
       {
         id: "prompt.clear",
-        title: "Dismiss autocomplete",
-        group: "Autocomplete",
+        title: "关闭自动补全",
+        group: "自动补全",
         run() {
           hide(true)
         },
       },
       {
         id: "prompt.autocomplete.select",
-        title: "Select autocomplete item",
-        group: "Autocomplete",
+        title: "选择当前补全项",
+        group: "自动补全",
         run() {
           select()
         },
       },
       {
         id: "prompt.autocomplete.complete",
-        title: "Complete autocomplete item",
-        group: "Autocomplete",
+        title: "补全当前项",
+        group: "自动补全",
         run() {
           const selected = options()[store.selected]
           if (selected?.isDirectory) {
@@ -744,8 +745,8 @@ export function Autocomplete(props: {
       },
       {
         id: "prompt.autocomplete.destructive",
-        title: "Confirm autocomplete action",
-        group: "Autocomplete",
+        title: "确认移除该项",
+        group: "自动补全",
         bind: "ctrl+d",
         run: triggerDestructive,
       },
@@ -851,23 +852,22 @@ export function Autocomplete(props: {
   const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
   const emptyMessage = createMemo(() => {
     const fileSearch = visibleFiles()
-    if (store.visible === "command") return "No matching commands"
+    if (store.visible === "command") return "无匹配命令"
     if (store.visible === "directory") {
-      if (files.loading) return "Searching…"
-      if (fileSearch.failed) return "Could not search directories. Keep typing to try again."
-      return "No matching directories"
+      if (files.loading) return "正在搜索…"
+      if (fileSearch.failed) return "搜索目录失败，请继续输入重试"
+      return "无匹配目录"
     }
-    if (files.loading) return "Searching…"
-    if (fileSearch.failed) return "Could not search files. Keep typing to try again."
-    return "No matching files, agents, or references"
+    if (files.loading) return "正在搜索…"
+    if (fileSearch.failed) return "搜索文件失败，请继续输入重试"
+    return "无匹配文件、代理或引用"
   })
   const emptyError = createMemo(() => store.visible === "reference" && !files.loading && visibleFiles().failed)
-  // The scrollbox paints this under the classic design; new designs paint it per row.
   const rowBackground = () => (newDesigns() ? theme.background.raised.high : undefined)
   const labels = {
-    skill: "skill",
-    agent: "agent",
-    reference: "reference",
+    skill: "技能",
+    agent: "代理",
+    reference: "引用",
   }
 
   return (
@@ -879,7 +879,6 @@ export function Autocomplete(props: {
       width={position().width}
       zIndex={100}
       {...SplitBorder}
-      // Under new designs each row draws its own left rail so the selected row can show the selection bar.
       border={newDesigns() ? ["right"] : SplitBorder.border}
       borderColor={theme.border.base}
     >
@@ -889,7 +888,6 @@ export function Autocomplete(props: {
           scroll = r
           scroll.verticalScrollBar.on("change", syncSelectionWindow)
         }}
-        // Under new designs rows paint the background themselves so the rail cell stays transparent like the border.
         backgroundColor={newDesigns() ? undefined : theme.background.raised.high}
         height={height()}
         scrollbarOptions={{ visible: false }}
@@ -905,7 +903,6 @@ export function Autocomplete(props: {
                 flexGrow={newDesigns() ? 1 : undefined}
                 backgroundColor={rowBackground()}
               >
-                {/* Under new designs the 1-row popup keeps the message on one line, so it never scrolls past the rail. */}
                 <text
                   fg={emptyError() ? theme.text.feedback.error.base : theme.text.muted}
                   wrapMode={newDesigns() ? "none" : undefined}
@@ -1002,8 +999,6 @@ export function Autocomplete(props: {
   )
 }
 
-// Under new designs the popup's left border is drawn per row, so the selected row's segment
-// becomes the selection bar, matching dialog rows. `color` overrides the border color.
 function AutocompleteRail(props: { enabled: boolean; color?: RGBA; children: JSX.Element }) {
   const theme = useTheme()
   return (
@@ -1018,8 +1013,6 @@ function AutocompleteRail(props: { enabled: boolean; color?: RGBA; children: JSX
   )
 }
 
-// Slash commands list one row per command. When the search names an alias rather than the command,
-// the row shows that alias so typing /quit lists /quit, not /exit.
 function matchedAlias(option: AutocompleteOption, search: string) {
   if (!option.aliases || option.display.startsWith(`/${search}`)) return
   return option.aliases.find((alias) => alias === search) ?? option.aliases.find((alias) => alias.startsWith(search))

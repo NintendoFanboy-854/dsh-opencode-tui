@@ -15,10 +15,10 @@ function getRelativeTime(timestamp: number): string {
   const hours = Math.floor(minutes / 60)
   const days = Math.floor(hours / 24)
 
-  if (seconds < 60) return "just now"
-  if (minutes < 60) return `${minutes}m ago`
-  if (hours < 24) return `${hours}h ago`
-  if (days < 7) return `${days}d ago`
+  if (seconds < 60) return "刚刚"
+  if (minutes < 60) return `${minutes} 分钟前`
+  if (hours < 24) return `${hours} 小时前`
+  if (days < 7) return `${days} 天前`
   return Locale.datetime(timestamp)
 }
 
@@ -38,20 +38,19 @@ export function DialogStash(props: { onSelect: (entry: StashEntry) => void }) {
 
   const options = createMemo(() => {
     const entries = stash.list()
-    // Show most recent first
     return entries
       .map((entry) => {
         const isDeleting = toDelete() === entry
         const lineCount = (entry.prompt.text.match(/\n/g)?.length ?? 0) + 1
         return {
           title: isDeleting
-            ? `Press ${shortcuts.get("stash.delete")} again to confirm`
+            ? `再次按 ${shortcuts.get("stash.delete")} 确认删除`
             : getStashPreview(entry.prompt.text),
           bg: isDeleting ? theme.background.action.destructive.focused : undefined,
           fg: isDeleting ? theme.text.action.destructive.focused : undefined,
           value: entry,
           description: getRelativeTime(entry.timestamp),
-          footer: lineCount > 1 ? `~${lineCount} lines` : undefined,
+          footer: lineCount > 1 ? `约 ${lineCount} 行` : undefined,
         }
       })
       .toReversed()
@@ -59,7 +58,7 @@ export function DialogStash(props: { onSelect: (entry: StashEntry) => void }) {
 
   return (
     <DialogSelect
-      title="Stash"
+      title="草稿暂存箱"
       options={options()}
       onMove={() => {
         setToDelete(undefined)
@@ -72,7 +71,7 @@ export function DialogStash(props: { onSelect: (entry: StashEntry) => void }) {
       actions={[
         {
           command: "stash.delete",
-          title: "delete",
+          title: "删除",
           onTrigger: (option) => {
             if (toDelete() === option.value) {
               void stash.remove(option.value).catch(toast.error)

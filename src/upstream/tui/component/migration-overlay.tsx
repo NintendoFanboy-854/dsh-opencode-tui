@@ -10,7 +10,6 @@ import { Spinner } from "./spinner"
 
 type Progress = { label: string; numerator?: number; denominator?: number }
 
-// The server answers 503 while it boots, so consecutive transient failures are retried for about 30 polls.
 const retries = 30
 
 export function MigrationOverlay(props: { interval?: number }) {
@@ -43,7 +42,7 @@ export function MigrationOverlay(props: { interval?: number }) {
       setProgress(undefined)
       toast.show({
         variant: "error",
-        title: "Data migration failed",
+        title: "数据迁移失败",
         message: errorMessage(error),
         duration: 10_000,
       })

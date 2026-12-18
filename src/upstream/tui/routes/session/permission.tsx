@@ -8,7 +8,7 @@ import type { PermissionReply, PermissionRequest } from "@opencode/client"
 import { SplitBorder } from "../../ui/border"
 import { useData } from "../../context/data"
 import { filetype } from "../../util/filetype"
-import { permissionAlwaysLines, permissionOptionLabel, permissionPresentation } from "../../util/permission"
+import { permissionAlwaysLines, permissionPresentation } from "../../util/permission"
 import { getScrollAcceleration } from "../../util/scroll"
 import { useConfig, useCursorStyle } from "../../config"
 import { Keymap } from "../../context/keymap"
@@ -19,6 +19,41 @@ import { PatchDiff } from "../../component/patch-diff"
 import { useToast } from "../../ui/toast"
 
 type PermissionStage = "permission" | "reject"
+
+function localizePermissionTitle(title: string) {
+  return title
+    .replace(/^Edit\s+/, "编辑 ")
+    .replace(/^Read\s+/, "读取 ")
+    .replace(/^List\s+/, "列出 ")
+    .replace(/^Shell command$/, "终端命令")
+    .replace(/^Call tool\s+/, "调用工具 ")
+    .replace(/^Access external directory\s+/, "访问外部目录 ")
+    .replace(/^Continue after repeated failures$/, "多次失败后继续执行")
+    .replace(/\s+Subagent$/, " 子代理")
+}
+
+function localizePermissionLine(line: string) {
+  return line
+    .replace(/^Path:\s+/, "路径：")
+    .replace(/^Pattern:\s+/, "匹配模式：")
+    .replace(/^Query:\s+/, "查询词：")
+    .replace(/^Operation:\s+/, "操作：")
+    .replace(/^Position:\s+/, "位置：")
+    .replace(/^Tool:\s+/, "工具：")
+    .replace(
+      /^This keeps the session running despite repeated failures\.$/,
+      "尽管出现连续失败，仍继续运行当前会话。",
+    )
+}
+
+function localizePermissionAlwaysLine(line: string) {
+  const wildcard = line.match(/^This will always allow (.+) for this project\.$/)
+  if (wildcard) return `当前项目内将始终允许执行 ${wildcard[1]}。`
+  if (line === "This will always allow the following patterns for this project.") {
+    return "当前项目内将始终允许以下匹配规则："
+  }
+  return line
+}
 
 function EditBody(props: { file?: string; diff?: string; patch?: string }) {
   const theme = useTheme()
@@ -80,7 +115,7 @@ function EditBody(props: { file?: string; diff?: string; patch?: string }) {
           when={props.patch}
           fallback={
             <box paddingLeft={1}>
-              <text fg={theme.text.muted}>No diff provided</text>
+              <text fg={theme.text.muted}>未提供差异对比内容</text>
             </box>
           }
         >
@@ -166,21 +201,23 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
             },
             pathFormatter.format,
           )
+          const localizedTitle = localizePermissionTitle(current.title)
+          const localizedLines = current.lines.map(localizePermissionLine)
           const presentationBody = () =>
             props.request.action === "edit" ? (
               <EditBody file={current.file} diff={current.diff} patch={current.patch} />
             ) : props.request.action === "external_directory" ? (
-              <Show when={current.lines.length > 0}>
+              <Show when={localizedLines.length > 0}>
                 <box paddingLeft={1} gap={1}>
-                  <text fg={theme.text.muted}>Patterns</text>
+                  <text fg={theme.text.muted}>访问路径规则</text>
                   <box>
-                    <For each={current.lines}>{(line) => <text fg={theme.text.base}>{line}</text>}</For>
+                    <For each={localizedLines}>{(line) => <text fg={theme.text.base}>{line}</text>}</For>
                   </box>
                 </box>
               </Show>
             ) : (
               <box paddingLeft={1}>
-                <For each={current.lines}>
+                <For each={localizedLines}>
                   {(line) => (
                     <text
                       fg={
@@ -202,14 +239,14 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
             <box flexDirection="column" gap={0}>
               <box flexDirection="row" gap={1} flexShrink={0}>
                 <text fg={theme.text.feedback.warning.base}>{"△"}</text>
-                <text fg={theme.text.base}>Permission required</text>
+                <text fg={theme.text.base}>需要执行权限确认</text>
               </box>
-              <Show when={props.request.action !== "shell" && current.title}>
+              <Show when={props.request.action !== "shell" && localizedTitle}>
                 <box flexDirection="row" gap={1} paddingLeft={2} flexShrink={0}>
                   <text fg={theme.text.muted} flexShrink={0}>
                     {current.icon}
                   </text>
-                  <text fg={theme.text.base}>{current.title}</text>
+                  <text fg={theme.text.base}>{localizedTitle}</text>
                 </box>
               </Show>
             </box>
@@ -217,14 +254,14 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
 
           const body = (
             <SessionQuestion
-              title="Permission required"
-              semanticLabel={permissionSemanticLabel(props.request.action, current.title)}
+              title="需要执行权限确认"
+              semanticLabel={permissionSemanticLabel(props.request.action, localizedTitle)}
               instance={props.request.id}
               header={header()}
               body={(option) => (
                 <Show when={option === "always"} fallback={presentationBody()}>
                   <box paddingLeft={1} gap={1}>
-                    <For each={permissionAlwaysLines(props.request)}>
+                    <For each={permissionAlwaysLines(props.request).map(localizePermissionAlwaysLine)}>
                       {(line, index) => <text fg={index() === 0 ? theme.text.muted : theme.text.base}>{line}</text>}
                     </For>
                   </box>
@@ -233,11 +270,11 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               options={
                 props.request.save?.length
                   ? {
-                      once: permissionOptionLabel("once"),
-                      always: permissionOptionLabel("always"),
-                      reject: permissionOptionLabel("reject"),
+                      once: "允许一次",
+                      always: "始终允许",
+                      reject: "拒绝",
                     }
-                  : { once: permissionOptionLabel("once"), reject: permissionOptionLabel("reject") }
+                  : { once: "允许一次", reject: "拒绝" }
               }
               escapeKey="reject"
               fullscreen
@@ -267,7 +304,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
 }
 
 export function permissionSemanticLabel(action: string, title?: string) {
-  return `Permission required: ${title ?? action}`
+  return `需要执行权限确认：${title ?? action}`
 }
 
 function RejectPrompt(props: {
@@ -287,8 +324,8 @@ function RejectPrompt(props: {
     commands: [
       {
         id: "app.exit",
-        title: "Cancel permission rejection",
-        group: "Permission",
+        title: "取消拒绝",
+        group: "权限",
         run(_input, event) {
           if (event?.ctrl && event.name === "c" && input.plainText) {
             input.setText("")
@@ -297,11 +334,11 @@ function RejectPrompt(props: {
           props.onCancel()
         },
       },
-      { bind: "escape", title: "Cancel permission rejection", group: "Permission", run: () => props.onCancel() },
+      { bind: "escape", title: "取消拒绝", group: "权限", run: () => props.onCancel() },
       {
         bind: "return",
-        title: "Confirm permission rejection",
-        group: "Permission",
+        title: "确认拒绝",
+        group: "权限",
         run: () => props.onConfirm(input.plainText),
       },
     ],
@@ -313,7 +350,7 @@ function RejectPrompt(props: {
       ref={SimulationSemantics.bind(() => ({
         instance: props.instance,
         role: "dialog",
-        label: `Reject permission: ${props.action}`,
+        label: `拒绝权限：${props.action}`,
       }))}
       backgroundColor={theme.background.raised.base}
       border={["left"]}
@@ -323,10 +360,10 @@ function RejectPrompt(props: {
       <box gap={1} paddingLeft={1} paddingRight={3} paddingTop={1} paddingBottom={1}>
         <box flexDirection="row" gap={1} paddingLeft={1}>
           <text fg={theme.text.feedback.error.base}>{"△"}</text>
-          <text fg={theme.text.base}>Reject permission</text>
+          <text fg={theme.text.base}>拒绝执行权限</text>
         </box>
         <box paddingLeft={1}>
-          <text fg={theme.text.muted}>Tell OpenCode what to do differently</text>
+          <text fg={theme.text.muted}>告诉 DeepSeek 你的修改建议或替代方案</text>
         </box>
       </box>
       <box
@@ -348,7 +385,7 @@ function RejectPrompt(props: {
             SimulationSemantics.bind(() => ({
               instance: props.instance,
               role: "textbox",
-              label: "Rejection reason",
+              label: "拒绝原因",
               focused: val.focused,
               disabled: false,
             }))(val)
@@ -365,7 +402,7 @@ function RejectPrompt(props: {
           ref={SimulationSemantics.bind(() => ({
             instance: props.instance,
             role: "group",
-            label: "Rejection actions",
+            label: "拒绝操作",
           }))}
           flexDirection="row"
           gap={2}
@@ -376,13 +413,13 @@ function RejectPrompt(props: {
             ref={SimulationSemantics.bind(() => ({
               instance: props.instance,
               role: "button",
-              label: "Confirm rejection",
+              label: "确认拒绝",
               disabled: false,
             }))}
             onMouseUp={() => props.onConfirm(input.plainText)}
           >
             <text fg={theme.text.base}>
-              enter <span style={{ fg: theme.text.muted }}>confirm</span>
+              enter <span style={{ fg: theme.text.muted }}>确认</span>
             </text>
           </box>
           <box
@@ -390,13 +427,13 @@ function RejectPrompt(props: {
             ref={SimulationSemantics.bind(() => ({
               instance: props.instance,
               role: "button",
-              label: "Cancel rejection",
+              label: "取消拒绝",
               disabled: false,
             }))}
             onMouseUp={props.onCancel}
           >
             <text fg={theme.text.base}>
-              esc <span style={{ fg: theme.text.muted }}>cancel</span>
+              esc <span style={{ fg: theme.text.muted }}>取消</span>
             </text>
           </box>
         </box>
@@ -429,7 +466,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
   const narrow = createMemo(() => dimensions().width < 80)
   const shortcuts = Keymap.useShortcuts()
   const id = () => props.id ?? "session.permission"
-  const group = () => props.group ?? "Permission"
+  const group = () => props.group ?? "权限"
   const dismiss = () => {
     if (store.expanded) {
       setStore("expanded", false)
@@ -445,7 +482,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         ? [
             {
               id: "app.exit",
-              title: "Reject permission",
+              title: "拒绝权限请求",
               group: group(),
               bind: false as const,
               run: dismiss,
@@ -456,7 +493,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         ? [
             {
               id: "permission.prompt.fullscreen",
-              title: "Toggle permission fullscreen",
+              title: "切换权限全屏预览",
               group: group(),
               bind: false as const,
               run: () => setStore("expanded", (value) => !value),
@@ -467,7 +504,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         ? [
             {
               bind: "left,h",
-              title: "Previous option",
+              title: "上一选项",
               group: group(),
               run: () => {
                 const index = keys.indexOf(store.selected)
@@ -476,7 +513,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
             },
             {
               bind: "right,l",
-              title: "Next option",
+              title: "下一选项",
               group: group(),
               run: () => {
                 const index = keys.indexOf(store.selected)
@@ -487,16 +524,16 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         : []),
       {
         bind: "return",
-        title: "Select option",
+        title: "确认当前选项",
         group: group(),
         run: () => props.onSelect(store.selected),
       },
-      ...(props.escapeKey ? [{ bind: "escape", title: "Reject permission", group: group(), run: dismiss }] : []),
+      ...(props.escapeKey ? [{ bind: "escape", title: "拒绝权限请求", group: group(), run: dismiss }] : []),
     ],
     bindings: [...(props.escapeKey ? ["app.exit"] : []), ...(props.fullscreen ? ["permission.prompt.fullscreen"] : [])],
   }))
 
-  const hint = createMemo(() => (store.expanded ? "minimize" : "fullscreen"))
+  const hint = createMemo(() => (store.expanded ? "退出全屏" : "全屏查看"))
   useRenderer()
 
   const content = () => (
@@ -556,7 +593,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
           ref={SimulationSemantics.bind(() => ({
             instance: props.instance,
             role: "listbox",
-            label: props.choicesLabel ?? "Permission choices",
+            label: props.choicesLabel ?? "权限操作选项",
           }))}
           flexDirection="row"
           gap={1}
@@ -604,11 +641,11 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
           </Show>
           <Show when={keys.length > 1}>
             <text fg={theme.text.base}>
-              {"⇆"} <span style={{ fg: theme.text.muted }}>select</span>
+              {"⇆"} <span style={{ fg: theme.text.muted }}>选择</span>
             </text>
           </Show>
           <text fg={theme.text.base}>
-            enter <span style={{ fg: theme.text.muted }}>confirm</span>
+            enter <span style={{ fg: theme.text.muted }}>确认</span>
           </text>
         </box>
       </box>

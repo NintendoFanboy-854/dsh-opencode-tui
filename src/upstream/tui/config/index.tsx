@@ -48,9 +48,9 @@ export type MiniWorkSpinner = Schema.Schema.Type<typeof MiniWorkSpinner>
 export const Plugin = Schema.Union([
   Schema.String,
   Schema.Struct({
-    package: Schema.String.annotate({ description: "Plugin package name or path" }),
+    package: Schema.String.annotate({ description: "插件包名或路径" }),
     options: Schema.optional(Schema.Record(Schema.String, Schema.Any)).annotate({
-      description: "Options passed to the plugin",
+      description: "传递给插件的配置参数",
     }),
   }),
 ])
@@ -60,210 +60,216 @@ export type DiffSource = Schema.Schema.Type<typeof DiffSource>
 
 export const Cursor = Schema.Struct({
   style: Schema.optional(Schema.Literals(["block", "underline", "line", "default"])).annotate({
-    description: "Cursor shape. Use 'default' to preserve the terminal setting",
+    description: "光标形状；设为 'default' 时保持终端原有光标样式",
   }),
   blinking: Schema.optional(Schema.Boolean).annotate({
-    description: "Whether the cursor blinks. Has no effect when style is 'default'",
+    description: "光标是否闪烁；style 为 'default' 时不生效",
   }),
-}).annotate({ description: "Terminal cursor settings" })
+}).annotate({ description: "终端光标设置" })
 
 export const Info = Schema.Struct({
   theme: Schema.optional(
     Schema.Struct({
-      name: Schema.optional(Schema.String).annotate({ description: "Theme name" }),
+      name: Schema.optional(Schema.String).annotate({ description: "主题名称（默认 deepseek）" }),
       mode: Schema.optional(Schema.Literals(["system", "dark", "light"])).annotate({
-        description: "Color mode; 'system' follows the terminal",
+        description: "深浅色模式；'system' 跟随终端配色",
       }),
     }),
-  ).annotate({ description: "Color theme settings" }),
-  keybinds: Schema.optional(TuiKeybind.KeybindOverrides).annotate({ description: "Custom key bindings" }),
+  ).annotate({ description: "主题配色设置" }),
+  keybinds: Schema.optional(TuiKeybind.KeybindOverrides).annotate({ description: "自定义快捷键绑定" }),
   plugins: Schema.optional(Schema.Array(Plugin)).annotate({
-    description: "Ordered plugin enablement directives and external package declarations",
+    description: "按顺序启用的插件列表与外部扩展包声明",
   }),
   leader: Schema.optional(
     Schema.Struct({
       timeout: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))).annotate({
-        description: "Time in milliseconds to wait for a key after the leader key",
+        description: "按下引导键（Leader）后等待后续按键的超时时间（毫秒）",
       }),
     }),
-  ).annotate({ description: "Leader key behavior" }),
+  ).annotate({ description: "引导键行为设置" }),
   scroll: Schema.optional(
     Schema.Struct({
       speed: Schema.optional(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0.001))).annotate({
-        description: "Distance scrolled per input tick",
+        description: "每次滚动步进的行距系数",
       }),
       acceleration: Schema.optional(Schema.Boolean).annotate({
-        description: "Accelerate scrolling from repeated input",
+        description: "连续快速滚动时启用惯性加速",
       }),
     }),
-  ).annotate({ description: "Scrolling behavior" }),
+  ).annotate({ description: "滚动行为设置" }),
   attention: Schema.optional(
     Schema.Struct({
-      notifications: Schema.optional(Schema.Boolean).annotate({ description: "Show system notifications" }),
-      sound: Schema.optional(Schema.Boolean).annotate({ description: "Play attention sounds" }),
+      notifications: Schema.optional(Schema.Boolean).annotate({ description: "发送系统桌面通知" }),
+      sound: Schema.optional(Schema.Boolean).annotate({ description: "播放提示音" }),
       volume: Schema.optional(
         Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(1)),
-      ).annotate({ description: "Attention sound volume from 0 to 1" }),
-      sound_pack: Schema.optional(Schema.String).annotate({ description: "Active attention sound pack ID" }),
+      ).annotate({ description: "提示音音量（0 至 1）" }),
+      sound_pack: Schema.optional(Schema.String).annotate({ description: "当前启用的提示音包标识" }),
       sounds: Schema.optional(Schema.Record(AttentionSoundName, Schema.optionalKey(Schema.String))).annotate({
-        description: "Sound file overrides by attention event",
+        description: "按事件自定义提示音文件路径",
       }),
     }),
-  ).annotate({ description: "System notification and sound settings" }),
+  ).annotate({ description: "通知与提示音设置" }),
   diffs: Schema.optional(
     Schema.Struct({
       source: Schema.optional(DiffSource).annotate({
         description:
-          "Initial diff source; defaults to 'branch' (branch and uncommitted changes). 'turn' shows the session's last turn and falls back to 'branch' outside a session",
+          "默认差异对比来源；默认为 'branch'（分支与本地未提交改动），'turn' 显示最近一轮会话改动（非会话状态下回退为 'branch'）",
       }),
       wrap: Schema.optional(Schema.Literals(["word", "none"])).annotate({
-        description: "Line wrapping behavior in diff output",
+        description: "差异代码的自动换行方式",
       }),
-      tree: Schema.optional(Schema.Boolean).annotate({ description: "Show the diff file tree" }),
-      single: Schema.optional(Schema.Boolean).annotate({ description: "Show only the selected file patch" }),
+      tree: Schema.optional(Schema.Boolean).annotate({ description: "显示差异文件树侧栏" }),
+      single: Schema.optional(Schema.Boolean).annotate({ description: "单文件逐个查看补丁" }),
       fullscreen: Schema.optional(Schema.Boolean).annotate({
-        description: "Open the diff side panel full screen; remembers the last full screen toggle",
+        description: "以全屏模式打开差异面板，并记住上次全屏状态",
       }),
       view: Schema.optional(Schema.Literals(["auto", "split", "unified"])).annotate({
-        description: "Diff layout; 'auto' selects a layout from the available width",
+        description: "差异布局方式；'auto' 根据可用宽度自动切换分栏或统一视图",
       }),
     }),
-  ).annotate({ description: "Diff presentation settings" }),
+  ).annotate({ description: "代码差异视图设置" }),
   terminal: Schema.optional(
     Schema.Struct({
-      title: Schema.optional(Schema.Boolean).annotate({ description: "Update the terminal window title" }),
+      title: Schema.optional(Schema.Boolean).annotate({ description: "自动更新终端窗口标题" }),
       copy: Schema.optional(Schema.Literals(["manual", "select"])).annotate({
-        description: "Copy text manually or immediately after selecting it",
+        description: "复制方式：手动复制或选中文本后自动复制",
       }),
     }),
-  ).annotate({ description: "Terminal integration settings" }),
+  ).annotate({ description: "终端集成设置" }),
   prompt: Schema.optional(
     Schema.Struct({
       editor: Schema.optional(Schema.Boolean).annotate({
-        description: "Include the active editor file or selection as prompt context",
+        description: "将当前编辑器活动文件或选区作为提问上下文",
       }),
       paste: Schema.optional(Schema.Literals(["compact", "full"])).annotate({
-        description: "Display large pastes as compact placeholders or full text",
+        description: "大段粘贴文本显示为紧凑占位符或完整展开文本",
       }),
       image_preview: Schema.optional(Schema.Boolean).annotate({
-        description: "Show image attachment previews above the prompt input",
+        description: "在输入框上方显示图片附件缩略预览",
       }),
       hints: Schema.optional(Schema.Boolean).annotate({
-        description: "Show the agent and command palette shortcut hints under the prompt input",
+        description: "在输入框下方显示代理切换与命令面板快捷键提示",
       }),
     }),
-  ).annotate({ description: "Prompt input behavior" }),
+  ).annotate({ description: "输入框行为设置" }),
   session: Schema.optional(
     Schema.Struct({
       sidebar: Schema.optional(Schema.Literals(["auto", "hide"])).annotate({
-        description: "Session sidebar visibility; 'auto' shows it when space permits",
+        description: "会话侧边栏显示策略；'auto' 在终端宽度充足时自动展开",
       }),
-      scrollbar: Schema.optional(Schema.Boolean).annotate({ description: "Show the session transcript scrollbar" }),
+      scrollbar: Schema.optional(Schema.Boolean).annotate({ description: "显示会话消息区滚动条" }),
       submit_scroll: Schema.optional(Schema.Literals(["bottom", "keep"])).annotate({
-        description: "Jump to the latest message when sending a prompt, or keep the current transcript position",
+        description: "发送消息后自动滚动到底部，或保持当前位置",
       }),
       thinking: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
-        description: "Show or hide model reasoning by default",
+        description: "默认展开或折叠模型推理思考过程",
       }),
       grouping: Schema.optional(Schema.Literals(["auto", "none"])).annotate({
-        description: "Group related transcript items automatically or render each item separately",
+        description: "自动归并连续工具与思考步骤，或逐条独立展示",
       }),
       verbosity: Schema.optional(Schema.Literals(["low", "medium", "high"])).annotate({
-        description:
-          "Transcript detail level: low summarizes each run of tools and thoughts, high opens exploration and instruction groups",
+        description: "消息详情级别：low 折叠工具与思考摘要，high 默认展开探索与指令分组",
       }),
       image_preview: Schema.optional(Schema.Boolean).annotate({
-        description: "Show user attachment and tool-result images in the session transcript",
+        description: "在会话流中内联渲染用户图片附件与工具生成的图像",
       }),
       tps: Schema.optional(Schema.Boolean).annotate({
-        description: "Show output tokens per second while the model streams",
+        description: "流式输出时实时显示每秒输出 Token 速率",
       }),
       markdown: Schema.optional(Schema.Literals(["source", "rendered"])).annotate({
-        description: "Show Markdown syntax markers or conceal them in rendered transcript content",
+        description: "显示 Markdown 原始语法标记或渲染后的排版内容",
       }),
       new_location: Schema.optional(Schema.Literals(["launch", "inherit"])).annotate({
-        description: "Start new sessions in the TUI launch directory or inherit the active session location",
+        description: "新建会话时使用启动目录或继承当前会话所在目录",
       }),
       permissions: Schema.optional(Schema.Literals(["prompt", "autoaccept"])).annotate({
-        description: "Prompt for permission requests or accept them automatically",
+        description: "遇到工具权限请求时弹窗确认或自动批准",
       }),
     }),
-  ).annotate({ description: "Session transcript presentation settings" }),
+  ).annotate({ description: "会话视图与交互设置" }),
   tabs: Schema.optional(
     Schema.Struct({
       mode: Schema.optional(Schema.Literals(["auto", "on", "off"])).annotate({
-        description: "Use session tabs always, never, or when the terminal environment supports them",
+        description: "多会话标签栏开关：自动、始终开启或关闭",
       }),
       enabled: Schema.optional(Schema.Boolean).annotate({
-        description: "Legacy tab toggle; use mode instead",
+        description: "旧版标签栏开关；建议使用 mode 配置",
       }),
       scope: Schema.optional(Schema.Literals(["global", "cwd"])).annotate({
-        description: "Share tabs globally or keep a separate set for each working directory",
+        description: "全局共享标签页或按工作目录隔离标签页",
       }),
       layout: Schema.optional(Schema.Literals(["horizontal", "vertical"])).annotate({
-        description: "Show tabs in a horizontal strip or vertical sidebar",
+        description: "顶部横向标签条或侧边纵向标签栏",
       }),
       indicators: Schema.optional(Schema.Literals(["status", "numbers"])).annotate({
-        description: "Show status icons or always show tab numbers",
+        description: "标签指示器显示运行状态图标或序号",
       }),
     }),
-  ).annotate({ description: "Tab strip settings" }),
+  ).annotate({ description: "多会话标签栏设置" }),
   mini: Schema.optional(
     Schema.Struct({
       thinking: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
-        description: "Show or hide model reasoning",
+        description: "显示或隐藏模型推理思考过程",
       }),
       tools: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
-        description: "Show or hide tool calls and the assistant text that precedes them",
+        description: "显示或隐藏工具调用及前置说明文本",
       }),
       shell_output: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
-        description: "Show or hide raw shell tool output",
+        description: "显示或隐藏原始终端命令输出",
       }),
       turn_summary: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
-        description: "Show or hide the agent, model, and duration summary in scrollback",
+        description: "在历史回滚区显示或隐藏代理、模型与耗时摘要",
       }),
       footer: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
-        description: "Show or hide persistent activity, model, usage, and context details in the footer",
+        description: "在底栏显示或隐藏活动状态、模型、用量与上下文信息",
       }),
       splash: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
-        description: "Show or hide the entry and exit splash banners",
+        description: "显示或隐藏启动与退出横幅",
       }),
       work_spinner: Schema.optional(MiniWorkSpinner).annotate({
-        description: "Work spinner animation in the Mini footer (default: block-soft-slide)",
+        description: "Mini 模式底栏运行动画样式（默认 block-soft-slide）",
       }),
       mono: Schema.optional(Schema.Boolean).annotate({
-        description: "Use monochrome ASCII output",
+        description: "使用单色纯 ASCII 输出",
       }),
       replay: Schema.optional(Schema.Boolean).annotate({
-        description: "Restore session history on resume and terminal resize",
+        description: "恢复会话或调整终端尺寸时重放历史记录",
       }),
       replay_limit: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))).annotate({
-        description: "Maximum number of newest messages restored during replay",
+        description: "重放时恢复的最新消息最大条数",
       }),
     }),
-  ).annotate({ description: "Mini transcript presentation settings" }),
+  ).annotate({ description: "精简模式（Mini）显示设置" }),
   debug: Schema.optional(
     Schema.Struct({
-      devtools: Schema.optional(Schema.Boolean).annotate({ description: "Show the DevTools debug bar" }),
-      timing: Schema.optional(Schema.Boolean).annotate({ description: "Show time-to-first-draw diagnostics" }),
+      devtools: Schema.optional(Schema.Boolean).annotate({ description: "显示开发者调试状态栏" }),
+      timing: Schema.optional(Schema.Boolean).annotate({ description: "显示首帧渲染耗时诊断" }),
       turn_tokens: Schema.optional(Schema.Union([Schema.Boolean, Schema.Literal("verbose")])).annotate({
-        description: "Show per-turn token usage diagnostics, optionally with tool call inputs",
+        description: "显示每轮 Token 用量诊断（设为 verbose 时包含工具输入详情）",
       }),
     }),
-  ).annotate({ description: "Debugging settings" }),
+  ).annotate({ description: "调试与诊断设置" }),
   experimental: Schema.optional(Schema.Record(Schema.String, Schema.Boolean)).annotate({
-    description: "Experimental features that may change or be removed at any time",
+    description: "实验性特性开关",
   }),
-  animations: Schema.optional(Schema.Boolean).annotate({ description: "Enable interface animations" }),
+  animations: Schema.optional(Schema.Boolean).annotate({ description: "启用界面过渡与加载动画" }),
   highlights: Schema.optional(Schema.Boolean).annotate({
-    description: "Show the release highlights once after OpenCode updates",
+    description: "版本更新后显示更新亮点说明",
   }),
-  mouse: Schema.optional(Schema.Boolean).annotate({ description: "Enable terminal mouse capture" }),
+  mouse: Schema.optional(Schema.Boolean).annotate({ description: "启用终端鼠标事件捕获" }),
   cursor: Schema.optional(Cursor),
 })
 export type Info = Schema.Schema.Type<typeof Info>
 
-export type Resolved = Omit<Info, "attention" | "cursor" | "keybinds" | "leader" | "mouse" | "session" | "tabs"> & {
+export type Resolved = Omit<
+  Info,
+  "attention" | "cursor" | "keybinds" | "leader" | "mouse" | "session" | "tabs" | "theme"
+> & {
+  theme: {
+    name: string
+    mode?: "system" | "dark" | "light"
+  }
   attention: {
     notifications: boolean
     sound: boolean
@@ -292,6 +298,13 @@ export type Resolved = Omit<Info, "attention" | "cursor" | "keybinds" | "leader"
   }
 }
 
+export function normalizeConfigThemeName(rawName: string | undefined): string {
+  const clean = rawName?.trim()
+  if (!clean || clean === "opencode" || clean === "opencode2") return "deepseek"
+  if (clean === "opencode-classic") return "deepseek-classic"
+  return clean
+}
+
 export function resolve(
   input: Info,
   options: { terminalSuspend: boolean; environment?: Readonly<Record<string, string | undefined>> },
@@ -311,11 +324,18 @@ export function resolve(
 
   return {
     ...input,
+    theme: {
+      ...input.theme,
+      name: normalizeConfigThemeName(input.theme?.name),
+    },
     attention: {
       notifications: input.attention?.notifications ?? false,
       sound: input.attention?.sound ?? false,
       volume: input.attention?.volume ?? 0.4,
-      sound_pack: input.attention?.sound_pack ?? "opencode.default",
+      sound_pack:
+        !input.attention?.sound_pack || input.attention.sound_pack === "opencode.default"
+          ? "deepseek.default"
+          : input.attention.sound_pack,
       sounds: input.attention?.sounds ?? {},
     },
     keybinds: createBindingLookup(TuiKeybind.toBindingConfig(TuiKeybind.parse(keybinds)), {
@@ -363,7 +383,7 @@ export function ConfigProvider(props: {
   const apply = (info: Info) => setConfig(reconcile(resolve(info, props.options ?? { terminalSuspend: true })))
   let pending: Promise<unknown> = Promise.resolve()
   const update: Interface["update"] = async (update) => {
-    if (!host) throw new Error("Config updates are not available")
+    if (!host) throw new Error("当前不支持保存配置更改")
     const save = pending.then(async () => {
       const info = await host.update(update)
       apply(info)
@@ -402,7 +422,7 @@ function watchFile(file: string, reload: () => void) {
 
 export function useConfig() {
   const value = useContext(ConfigContext)
-  if (!value) throw new Error("ConfigProvider is missing")
+  if (!value) throw new Error("缺少 ConfigProvider 上下文")
   return value
 }
 

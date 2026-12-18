@@ -6,12 +6,14 @@ import { useData } from "../context/data"
 import { Keymap } from "../context/keymap"
 import { useLocal } from "../context/local"
 import { useLocation } from "../context/location"
+import { useRoute } from "../context/route"
 import { useTheme } from "../context/theme"
 import { SplitBorder } from "../ui/border"
 import { Link } from "../ui/link"
 import { DIALOG_LIST_INSET, DialogHeader, DialogLayout, useDialog } from "../ui/dialog"
 import { DialogSelect } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
+import { Locale } from "../util/locale"
 import {
   formatDollars,
   formatDay,
@@ -30,8 +32,7 @@ import {
 } from "../util/usage-limits"
 
 /**
- * The OpenCode Console limits on this location's models. Limits load once; `refresh` reloads them, since spend moves
- * with every request, and keeps showing the ones already loaded meanwhile.
+ * Workspace model quota limits and current session token statistics.
  */
 export function useUsageLimits() {
   const data = useData()
@@ -44,7 +45,6 @@ export function useUsageLimits() {
     return value ? modelUsage(value, model, providers().get(model.providerID)) : undefined
   }
   return {
-    /** Undefined until loaded, and null when the location isn't signed in to OpenCode Console. */
     info,
     load: (refresh = false) => {
       if (refresh) data.location.usage.invalidate(ref())
@@ -52,12 +52,9 @@ export function useUsageLimits() {
     },
     models: () => data.location.model.list(ref()) ?? [],
     usage,
-    /** The workspace's Go allowance, shown at the top of `/usage`. */
     go: () => info()?.go,
     served: (providerID: string) => servedByConsole(providers().get(providerID)),
-    /** Whether OpenCode Console serves the provider, Go included. */
-    fromConsole: (providerID: string) => providers().get(providerID)?.integrationID === "opencode",
-    /** A paid model OpenCode Console serves without any limit on it. */
+    fromConsole: (providerID: string) => servedByConsole(providers().get(providerID)),
     unlimited: (model: ModelInfo) =>
       Boolean(info()) &&
       servedByConsole(providers().get(model.providerID)) &&
@@ -71,13 +68,16 @@ export function limitLabel(usage: ModelUsage | undefined, model: ModelInfo) {
   if (!usage) return undefined
   const level = usageLevel(usage, model)
   if (level === "plenty") return undefined
-  if (level === "reached") return { text: "Limit reached", danger: true }
-  return { text: `${formatDollars(usage.left)} left`, danger: level === "out" }
+  if (level === "reached") return { text: "已达额度上限", danger: true }
+  return { text: `剩余 ${formatDollars(usage.left)}`, danger: level === "out" }
 }
 
-/** `/usage`: the models the workspace limits, with what each has left. */
+/** `/usage`: workspace quota limits or live session token & context statistics. */
 export function DialogUsage() {
   const limits = useUsageLimits()
+  const data = useData()
+  const local = useLocal()
+  const route = useRoute()
   const dialog = useDialog()
   const theme = useTheme().surface("dialog")
   onMount(() => limits.load(true))
@@ -91,46 +91,92 @@ export function DialogUsage() {
       })
       .toSorted((a, b) => a.model.name.localeCompare(b.model.name)),
   )
-  // The Go allowance comes first, above the Console limits.
   const go = createMemo(() => {
     const value = limits.go()
     if (!value) return []
     return GO_WINDOWS.map(([window, title]) => ({ title, value: `go:${window}`, meter: value[window] }))
   })
-  // Spend shared between models would look counted twice on every row, so only the selected one shows it.
   const [active, setActive] = createSignal<string>()
   const selected = () => active() ?? go()[0]?.value ?? (rows()[0] ? key(rows()[0].model) : undefined)
   const resets = () => Math.min(...rows().map((row) => row.usage.resetsAt))
+
+  const sessionStats = createMemo(() => {
+    const activeSessionID = route.data.type === "session" ? route.data.sessionID : undefined
+    const targetSessions = activeSessionID
+      ? [activeSessionID]
+      : data.session.list().map((item) => item.id)
+    let input = 0
+    let output = 0
+    let reasoning = 0
+    let cacheRead = 0
+    let cacheWrite = 0
+    let turns = 0
+    let latestContext = 0
+    for (const sid of targetSessions) {
+      const messages = data.session.message.list(sid)
+      for (const msg of messages) {
+        if (msg.type !== "assistant" || !msg.tokens) continue
+        turns++
+        input += msg.tokens.input
+        output += msg.tokens.output
+        reasoning += msg.tokens.reasoning
+        cacheRead += msg.tokens.cache.read
+        cacheWrite += msg.tokens.cache.write
+        const stepTotal =
+          msg.tokens.input +
+          msg.tokens.output +
+          msg.tokens.reasoning +
+          msg.tokens.cache.read +
+          msg.tokens.cache.write
+        if (activeSessionID && stepTotal > 0) latestContext = stepTotal
+      }
+    }
+    const selectedModel = local.model.current()
+    const modelInfo = limits
+      .models()
+      .find((item) => item.providerID === selectedModel?.providerID && item.id === selectedModel?.modelID)
+    return {
+      isCurrentSession: Boolean(activeSessionID),
+      turns,
+      input,
+      output,
+      reasoning,
+      cacheRead,
+      cacheWrite,
+      total: input + output + reasoning + cacheRead + cacheWrite,
+      latestContext,
+      modelName: modelInfo?.name ?? local.model.parsed().model,
+      contextLimit: modelInfo?.limit.context ?? 0,
+    }
+  })
 
   return (
     <Switch>
       <Match when={limits.info()}>
         {(info) => (
           <DialogSelect
-            title="Usage"
+            title="用量与上下文统计"
             description={[
-              info().workspace.name ? `Workspace: ${info().workspace.name}` : undefined,
-              rows().length > 0
-                ? `${go().length > 0 ? "Console limits reset" : "Resets"} ${formatReset(resets())}`
-                : undefined,
+              info().workspace.name ? `工作区：${info().workspace.name}` : undefined,
+              rows().length > 0 ? `重置时间：${formatReset(resets())}` : undefined,
             ]
               .filter(Boolean)
               .join(" · ")}
-            placeholder="Search models"
+            placeholder="搜索模型"
             options={[
               ...go().map((row) => ({
                 title: row.title,
                 value: row.value,
-                category: "OpenCode Go",
-                description: `resets ${formatReset(row.meter.resetsAt)}`,
-                footer: `${Math.round(row.meter.percent)}% used`,
+                category: "订阅额度",
+                description: `重置时间：${formatReset(row.meter.resetsAt)}`,
+                footer: `已使用 ${Math.round(row.meter.percent)}%`,
                 footerColor: row.meter.limited ? theme.text.feedback.error.base : undefined,
               })),
               ...rows().map((row) => ({
                 title: row.model.name,
                 value: key(row.model),
-                category: go().length > 0 ? "Console limits" : undefined,
-                footer: selected() === key(row.model) ? `${formatDollars(row.usage.left)} left` : undefined,
+                category: go().length > 0 ? "模型额度" : undefined,
+                footer: selected() === key(row.model) ? `剩余 ${formatDollars(row.usage.left)}` : undefined,
                 footerColor:
                   row.level === "out" || row.level === "reached" ? theme.text.feedback.error.base : undefined,
                 onSelect: () => dialog.replace(() => <DialogUsageModel model={row.model} />),
@@ -140,7 +186,7 @@ export function DialogUsage() {
             emptyView={
               <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
                 <text fg={theme.text.muted} wrapMode="word">
-                  No limits apply to your models. Paid models stop only if the workspace runs out of credits.
+                  当前模型未设置单独配额限制。
                 </text>
               </box>
             }
@@ -148,15 +194,53 @@ export function DialogUsage() {
         )}
       </Match>
       <Match when={limits.info() === null}>
-        <DialogLayout header={<DialogHeader title="Usage" />}>
-          <text fg={theme.text.muted} wrapMode="word">
-            Sign in to OpenCode Console with /connect to see your workspace's usage limits.
-          </text>
+        <DialogLayout header={<DialogHeader title="用量与上下文统计" />}>
+          <box gap={1}>
+            <text fg={theme.text.base} attributes={TextAttributes.BOLD}>
+              {sessionStats().isCurrentSession ? "当前会话 Token 统计" : "已加载会话累计 Token 统计"}
+            </text>
+            <box>
+              <text fg={theme.text.muted}>
+                当前模型：<span style={{ fg: theme.text.base }}>{sessionStats().modelName || "未选择"}</span>
+                <Show when={sessionStats().contextLimit > 0}>
+                  <span> · 上下文窗口 {Locale.number(sessionStats().contextLimit)}</span>
+                </Show>
+              </text>
+              <Show when={sessionStats().latestContext > 0}>
+                <text fg={theme.text.muted}>
+                  最近一轮上下文：<span style={{ fg: theme.text.base }}>{Locale.number(sessionStats().latestContext)}</span>
+                  <Show when={sessionStats().contextLimit > 0}>
+                    <span>
+                      {" "}
+                      ({Math.min(100, Math.round((sessionStats().latestContext / sessionStats().contextLimit) * 100))}%)
+                    </span>
+                  </Show>
+                </text>
+              </Show>
+            </box>
+            <box>
+              <text fg={theme.text.muted}>
+                输入：<span style={{ fg: theme.text.base }}>{Locale.number(sessionStats().input)}</span> · 输出：
+                <span style={{ fg: theme.text.base }}>{Locale.number(sessionStats().output)}</span>
+              </text>
+              <text fg={theme.text.muted}>
+                推理：<span style={{ fg: theme.text.base }}>{Locale.number(sessionStats().reasoning)}</span> · 缓存读取：
+                <span style={{ fg: theme.text.base }}>{Locale.number(sessionStats().cacheRead)}</span>
+              </text>
+              <text fg={theme.text.muted}>
+                累计总计：<span style={{ fg: theme.text.base }}>{Locale.number(sessionStats().total)}</span>（共{" "}
+                {sessionStats().turns} 步响应）
+              </text>
+            </box>
+            <text fg={theme.text.muted} wrapMode="word">
+              可通过 /account 管理 DeepSeek 账号与第三方提供商 API 密钥。
+            </text>
+          </box>
         </DialogLayout>
       </Match>
       <Match when={true}>
-        <DialogLayout header={<DialogHeader title="Usage" />}>
-          <text fg={theme.text.muted}>Loading…</text>
+        <DialogLayout header={<DialogHeader title="用量与上下文统计" />}>
+          <text fg={theme.text.muted}>正在加载…</text>
         </DialogLayout>
       </Match>
     </Switch>
@@ -182,24 +266,24 @@ export function DialogUsageModel(props: { model: ModelInfo }) {
         <DialogHeader
           titleView={
             <text fg={theme.text.base}>
-              <span style={{ fg: theme.text.muted }}>Usage › </span>
+              <span style={{ fg: theme.text.muted }}>用量与上下文统计 › </span>
               {props.model.name}
             </text>
           }
         />
       }
     >
-      <Show when={usage()} fallback={<text fg={theme.text.muted}>No limits apply to {props.model.name}.</text>}>
+      <Show when={usage()} fallback={<text fg={theme.text.muted}>{props.model.name} 未设置额度限制。</text>}>
         {(value) => (
           <box gap={1}>
             <box>
               <text fg={short() ? theme.text.feedback.error.base : theme.text.base} attributes={TextAttributes.BOLD}>
-                {formatDollars(value().left)} remaining
+                剩余 {formatDollars(value().left)}
               </text>
-              <text fg={theme.text.muted}>Resets {formatReset(value().resetsAt)}</text>
+              <text fg={theme.text.muted}>重置时间：{formatReset(value().resetsAt)}</text>
             </box>
             <box>
-              <text fg={theme.text.muted}>Limits</text>
+              <text fg={theme.text.muted}>额度明细</text>
               <For each={value().limits}>
                 {(item, index) => (
                   <box>
@@ -216,7 +300,7 @@ export function DialogUsageModel(props: { model: ModelInfo }) {
                       >
                         {index() === 0 ? "•" : "-"}{" "}
                       </span>
-                      {formatDollars(item.spent)} used of {formatDollars(item.budget.limit)}
+                      已用 {formatDollars(item.spent)} / 总额 {formatDollars(item.budget.limit)}
                     </text>
                     <box paddingLeft={2}>
                       <text fg={theme.text.muted} wrapMode="word">
@@ -235,12 +319,11 @@ export function DialogUsageModel(props: { model: ModelInfo }) {
 }
 
 const GO_WINDOWS = [
-  ["rolling", "5-hour"],
-  ["weekly", "Weekly"],
-  ["monthly", "Monthly"],
+  ["rolling", "5 小时滚动窗口"],
+  ["weekly", "每周额度"],
+  ["monthly", "每月额度"],
 ] as const
 
-// Each warning shows once per model while OpenCode runs, however many sessions use the model.
 const warned = new Set<string>()
 
 /** Reloads limits as the session's turns end, and warns once as the selected model runs low and once at its limit. */
@@ -269,18 +352,18 @@ export function useUsageAlerts(sessionID: () => string) {
     warned.add(key)
     if (level === "reached") {
       toast.show({
-        title: `${model.name} limit reached`,
-        message: `Resets ${formatReset(usage.resetsAt)}`,
+        title: `${model.name} 已达额度上限`,
+        message: `重置时间：${formatReset(usage.resetsAt)}`,
         variant: "error",
-        action: { label: "Switch model", run: () => keymap.dispatch("model.list") },
+        action: { label: "切换模型", run: () => keymap.dispatch("model.list") },
       })
       return
     }
     toast.show({
-      title: `Running low on ${model.name}`,
-      message: `${formatDollars(usage.left)} left · resets ${formatReset(usage.resetsAt)}`,
+      title: `${model.name} 剩余额度较低`,
+      message: `剩余 ${formatDollars(usage.left)} · 重置时间：${formatReset(usage.resetsAt)}`,
       variant: "warning",
-      action: { label: "View usage", run: () => keymap.dispatch("usage.show") },
+      action: { label: "查看用量", run: () => keymap.dispatch("usage.show") },
     })
   })
 }
@@ -294,7 +377,7 @@ export function useLimitNotice(message: () => SessionMessageAssistant) {
     const error = value.error
     if (!error) return
     const reset = refusalReset(error) ?? retryReset(error, value.time.completed ?? value.time.created)
-    const resets = reset === undefined ? "" : `Resets ${formatReset(reset)}. `
+    const resets = reset === undefined ? "" : `将于 ${formatReset(reset)} 重置。`
     const name =
       limits.models().find((item) => item.providerID === value.model.providerID && item.id === value.model.id)?.name ??
       value.model.id
@@ -302,87 +385,74 @@ export function useLimitNotice(message: () => SessionMessageAssistant) {
     if (go) return { ...go, key: shortcut() ?? "/models" }
     if (error.type === "provider.go-limit")
       return {
-        title: `OpenCode Go ${[goLimitName(error), "usage limit reached"].filter(Boolean).join(" ")}`,
-        body: `${resets}Switch to a free model with`,
+        title: `${[goLimitName(error), "已达额度上限"].filter(Boolean).join(" ")}`,
+        body: `${resets}请切换其他可用模型：`,
         key: shortcut() ?? "/models",
-        link: { label: "Or turn on Extra Usage on your Go page to keep going now:", href: goLimitLink(error) },
+        link: { label: "或查看账号额度详情：", href: goLimitLink(error) },
       }
     if (error.type === "provider.model-budget-limit")
-      return { title: `${name} usage limit reached`, body: `${resets}Switch model with`, key: shortcut() ?? "/models" }
+      return { title: `${name} 已达用量上限`, body: `${resets}请切换模型：`, key: shortcut() ?? "/models" }
     if (error.type === "provider.budget-limit")
       return {
-        title: "Usage limit reached",
-        body: `${resets}Paid models are paused. Switch to a free model with`,
+        title: "已达工作区用量上限",
+        body: `${resets}当前付费模型已暂停，请切换其他可用模型：`,
         key: shortcut() ?? "/models",
       }
     if (error.status === 402 && limits.served(value.model.providerID))
       return {
-        title: `${limits.info()?.workspace.name ?? "Your workspace"} is out of credits`,
-        body: "Paid models are paused until an admin adds credits in OpenCode Console.",
+        title: `${limits.info()?.workspace.name ?? "当前工作区"} 余额不足`,
+        body: "付费模型已暂停，请通过 /account 检查密钥配置或充值后重试。",
       }
     return undefined
   })
 }
 
-/**
- * A Go refusal, usage limit or empty balance says what happened, when Go comes back, and links the steps OpenCode
- * Console offers in its metadata. Without an offered step it is left to the notice or error line shown before, except
- * that a limit or empty balance names who can take the step.
- */
 function goNotice(error: NonNullable<SessionMessageAssistant["error"]>, resets: string, fromConsole: boolean) {
-  // Console's free limit says the workspace has Go while this client is still on a free model: the fix is to pick a
-  // Go model, not a step in Console's metadata.
   if (error.type === "provider.go-active")
-    return { title: "OpenCode Go is active", body: "Switch to an OpenCode Go model with" }
-  // Any provider can answer 402 with a body, so only OpenCode Console's own gets Go's wording.
+    return { title: "订阅额度已激活", body: "可通过以下命令切换至订阅模型：" }
   const funding = error.status === 402 && fromConsole
   if (!funding && error.type !== "provider.go-limit" && error.type !== "provider.go-access") return
   const refusal = GoRefusal.decode(error.response?.body)
   if (!refusal) return
   const plan = GoRefusal.planName(refusal.product)
   const links = [refusal.action, refusal.secondary].flatMap((action) =>
-    action ? [{ label: `${goActionLabel(action.kind, plan)}:`, href: action.url }] : [],
+    action ? [{ label: `${goActionLabel(action.kind, plan)}：`, href: action.url }] : [],
   )
-  // Console offers no step to a plain member or a service key, only who can take it, so the notice says the same.
-  const admin = (text: string) => (links.length > 0 ? "" : `${text} `)
+  const admin = (text: string) => (links.length > 0 ? "" : `${text}`)
   if (funding) {
     if (refusal.source === undefined || (links.length === 0 && refusal.workspace === undefined)) return
-    const title = refusal.source === "go_balance" ? "OpenCode Go limit used up" : "Your balance is empty"
-    const empty = refusal.source === "go_balance" ? "Your balance has run out. " : ""
+    const title = refusal.source === "go_balance" ? "订阅额度已用完" : "账户余额不足"
+    const empty = refusal.source === "go_balance" ? "当前余额已耗尽。" : ""
     return {
       title,
-      body: `${empty}${admin("An owner or admin can add balance.")}Switch to a free model with`,
+      body: `${empty}${admin("请联系管理员补充额度。")}可切换其他模型：`,
       links,
     }
   }
   if (error.type === "provider.go-limit") {
-    const title = `OpenCode ${plan} ${[goWindowName(refusal.limitName), "limit reached"].filter(Boolean).join(" ")}`
+    const title = `${plan} ${[goWindowName(refusal.limitName), "额度已达上限"].filter(Boolean).join(" ")}`
     if (links.length === 0 && refusal.workspace === undefined) return
     return {
       title,
-      body: `${resets}${admin("An owner or admin can turn on Use balance.")}Switch to a free model with`,
+      body: `${resets}${admin("管理员可开启余额抵扣。")}可切换其他模型：`,
       links,
     }
   }
   if (links.length === 0) return
-  const body = (text: string) => ({ body: `${text} Switch to a free model with`, links })
+  const body = (text: string) => ({ body: `${text} 可切换其他模型：`, links })
   if (refusal.reason === "ended")
-    return { title: `OpenCode ${plan} has ended`, ...body("Your sessions and settings are unchanged.") }
+    return { title: `${plan} 订阅已结束`, ...body("你的会话与本地配置均保持不变。") }
   if (refusal.reason === "paused")
     return refusal.resumesAt === undefined
-      ? { title: `OpenCode ${plan} is paused`, ...body("It resumes on its own at the end of the pause.") }
+      ? { title: `${plan} 订阅已暂停`, ...body("暂停期结束后将自动恢复。") }
       : {
-          title: `OpenCode ${plan} is paused until ${formatDay(refusal.resumesAt)}`,
-          ...body("It resumes on its own then."),
+          title: `${plan} 订阅已暂停至 ${formatDay(refusal.resumesAt)}`,
+          ...body("届时将自动恢复。"),
         }
   if (refusal.reason === "lapsed")
     return {
-      title: `OpenCode ${plan} is waiting for its renewal`,
-      ...body(
-        refusal.action?.kind === "pay"
-          ? `${plan} comes back as soon as next month is paid.`
-          : `${plan} comes back once the payment method is updated.`,
-      ),
+      title: `${plan} 等待续费`,
+      ...body(refusal.action?.kind === "pay" ? "完成续费后即可恢复使用。" : "更新支付方式后即可恢复使用。"),
     }
   return undefined
 }
@@ -414,7 +484,7 @@ export function UsageLimitNotice(props: {
           {(key) => (
             <>
               {" "}
-              <span style={{ fg: theme.text.base }}>{key()}</span> to continue.
+              <span style={{ fg: theme.text.base }}>{key()}</span> 继续。
             </>
           )}
         </Show>

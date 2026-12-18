@@ -25,11 +25,11 @@ export function createVideoFile(item: Accessor<MediaItem>) {
 export function useMediaSources(): MediaSources {
   const media = useMedia()
   const client = useContext(ClientContext)
-  // A reply naming several files in one directory lists it once.
+  const env = useTuiTerminalEnvironment()
   const listings = new Map<string, ReturnType<NonNullable<MediaSources["listFiles"]>>>()
   return {
     files: media.files,
-    localServer: useTuiTerminalEnvironment().localServer === true,
+    localServer: env.localServer !== false,
     media: client?.media,
     readFile: client && ((input) => client.api.file.read(input)),
     listFiles:

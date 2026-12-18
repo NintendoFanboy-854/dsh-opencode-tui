@@ -126,7 +126,7 @@ export function createPluginContext(input: {
     <PluginContextProvider value={context}>{render()}</PluginContextProvider>
   )
   const dialogApi = createDialogApi(host.dialog, (render) => (
-    <PluginBoundary id={input.id} where="dialog" onCrash={() => host.dialog.clear()}>
+    <PluginBoundary id={input.id} where="弹窗" onCrash={() => host.dialog.clear()}>
       {provide(render)}
     </PluginBoundary>
   ))
@@ -151,7 +151,7 @@ export function createPluginContext(input: {
       host.toast.show({
         ...toast,
         title: toast.title ?? host.data.session.get(sessionID)?.title,
-        action: { label: "Open", run: () => host.route.navigate({ type: "session", sessionID }) },
+        action: { label: "打开会话", run: () => host.route.navigate({ type: "session", sessionID }) },
       })
     },
   }
@@ -471,8 +471,8 @@ export function PluginBoundary(props: ParentProps<{ id: string; where: string; o
         onMount(() => {
           toast.show({
             variant: "error",
-            title: "Plugin",
-            message: `${props.id} crashed in ${props.where}: ${errorMessage(error)}`,
+            title: "扩展插件异常",
+            message: `${props.id} 在${props.where}渲染异常：${errorMessage(error)}`,
           })
           props.onCrash?.()
         })

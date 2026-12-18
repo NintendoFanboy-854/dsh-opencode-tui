@@ -115,7 +115,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (!agents().some((agent) => agent.id === id))
             return toast.show({
               variant: "warning",
-              message: `Agent not found: ${id}`,
+              message: `未找到代理模式：${id}`,
               duration: 3000,
             })
           batch(() => {
@@ -413,8 +413,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           const value = currentSelection()
           if (!value) {
             return {
-              provider: "Connect a provider",
-              model: "No provider selected",
+              provider: "请先连接提供商",
+              model: "未选择模型",
               reasoning: false,
             }
           }
@@ -422,7 +422,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           const info = findModel(value)
           return {
             provider: provider?.name ?? value.providerID,
-            model: info?.name ?? `${value.modelID} (unavailable)`,
+            model: info?.name ?? `${value.modelID}（不可用）`,
             reasoning: (info?.variants?.length ?? 0) !== 0,
           }
         }),
@@ -443,7 +443,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (!favorites.length) {
             toast.show({
               variant: "info",
-              message: "Add a favorite model to use this shortcut",
+              message: "请先收藏模型后再使用此快捷键",
               duration: 3000,
             })
             return

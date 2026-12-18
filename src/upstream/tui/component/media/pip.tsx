@@ -17,15 +17,12 @@ export function MediaPip(props: { pip: MediaPipRequest }) {
   const dimensions = useTerminalDimensions()
   const theme = useTheme()
   const file = createVideoFile(() => props.pip.item)
-  // It opens paused; the effect below starts it once ready, or once the viewer covering it closes.
   const transport = createTransport({ time: props.pip.time, playing: false })
   const [muted, setMuted] = createSignal(props.pip.muted ?? false)
   const [loop, setLoop] = createSignal(props.pip.loop ?? false)
   const [failed, setFailed] = createSignal(false)
   const [moved, setMoved] = createSignal<{ left: number; top: number }>()
-  // Sound would play on the remote machine in a remote session.
   const audio = renderer.capabilities?.remote !== true
-  // The viewer covers the PiP; it pauses meanwhile and resumes after.
   let resume = props.pip.playing !== false
 
   const width = () => Math.max(Math.min(24, dimensions().width), Math.min(48, Math.round(dimensions().width / 3)))
@@ -37,7 +34,6 @@ export function MediaPip(props: { pip: MediaPipRequest }) {
       Math.min(Math.round(width() / (aspect * media.cellAspect())), Math.floor(dimensions().height / 2)),
     )
   }
-  // Until dragged, it sits at the right above the prompt.
   const place = () => {
     const position = moved() ?? {
       left: dimensions().width - width() - 2,
@@ -52,7 +48,6 @@ export function MediaPip(props: { pip: MediaPipRequest }) {
   function expand() {
     const playback = {
       time: transport.position(),
-      // Before it is ready, or under the viewer, it is paused but plays once it can.
       playing: transport.player()?.playing || resume,
       muted: muted(),
       volume: props.pip.volume,
@@ -79,13 +74,13 @@ export function MediaPip(props: { pip: MediaPipRequest }) {
   )
 
   const commands = [
-    { id: "media.pip.toggle", title: "Picture-in-picture: play or pause", run: transport.toggle },
-    { id: "media.pip.expand", title: "Picture-in-picture: open in viewer", run: expand },
-    { id: "media.pip.close", title: "Picture-in-picture: close", run: media.closePip },
+    { id: "media.pip.toggle", title: "画中画：播放或暂停", run: transport.toggle },
+    { id: "media.pip.expand", title: "画中画：全屏预览", run: expand },
+    { id: "media.pip.close", title: "画中画：关闭", run: media.closePip },
   ]
   Keymap.createLayer(() => ({
     mode: "global",
-    commands: commands.map((command) => ({ ...command, group: "Media", palette: true, bind: false })),
+    commands: commands.map((command) => ({ ...command, group: "媒体", palette: true, bind: false })),
   }))
   Keymap.createLayer(() => ({ bindings: commands.map((command) => command.id) }))
 
@@ -113,7 +108,6 @@ export function MediaPip(props: { pip: MediaPipRequest }) {
         gap={1}
         backgroundColor={theme.background.raised.high}
         onMouseDown={(event: MouseEvent) => {
-          // A control's press is its click: dragging the control along would release over it and click it.
           if (event.button !== 0 || ["media-pip-expand", "media-pip-close"].includes(event.target?.id ?? "")) return
           event.stopPropagation()
           drag = { x: event.x, y: event.y, ...place() }
@@ -142,7 +136,7 @@ export function MediaPip(props: { pip: MediaPipRequest }) {
         <Switch>
           <Match when={failed() || file().failed}>
             <box width="100%" height="100%" alignItems="center" justifyContent="center">
-              <text fg={theme.text.feedback.error.base}>Can't play this video</text>
+              <text fg={theme.text.feedback.error.base}>无法播放此视频</text>
             </box>
           </Match>
           <Match when={file().path}>
@@ -154,8 +148,8 @@ export function MediaPip(props: { pip: MediaPipRequest }) {
                 volume={props.pip.volume}
                 loop={loop()}
                 fit="fit"
-                width="100%"
-                height="100%"
+                width={width()}
+                height={videoHeight()}
                 {...transport.events}
                 onError={() => setFailed(true)}
               />

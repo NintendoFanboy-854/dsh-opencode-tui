@@ -1,6 +1,7 @@
 import { Prompt, type PromptRef } from "../component/prompt"
 import { createEffect, createMemo, createSignal, onMount, Show, untrack } from "solid-js"
 import { Logo } from "../component/logo"
+import { randomTip } from "../component/tips"
 import { useArgs } from "../context/args"
 import { useRouteData } from "../context/route"
 import { usePromptRef } from "../context/prompt"
@@ -17,7 +18,7 @@ import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
 
 const placeholder = {
-  normal: ["Fix a TODO in the codebase", "What is the tech stack of this project?", "Fix broken tests"],
+  normal: ["修复代码库中的 TODO 项", "梳理当前项目的技术栈与核心架构", "排查并修复失败的测试用例"],
   shell: ["ls -la", "git status", "pwd"],
 }
 
@@ -26,12 +27,14 @@ export function Home() {
   const promptRef = usePromptRef()
   const [ref, setRef] = createSignal<PromptRef | undefined>()
   const [startup, setStartup] = createSignal<string>()
+  const [tip] = createSignal(randomTip())
   const args = useArgs()
   const local = useLocal()
   const editor = useEditorContext()
   const data = useData()
   const location = useLocation()
   const dimensions = useTerminalDimensions()
+  const theme = useTheme()
   const [logoWidth, setLogoWidth] = createSignal(0)
   // Global MCP elicitations can arrive without a session route, so keep them reachable from Home.
   const currentLocation = () => route.location ?? data.location.default()
@@ -104,6 +107,13 @@ export function Home() {
         <box width="100%" maxWidth={75} zIndex={1000} paddingTop={1} flexShrink={0} position="relative">
           <Prompt ref={bind} placeholders={placeholder} disabled={forms().length > 0} />
         </box>
+        <Show when={tip() && dimensions().height >= 16 && dimensions().width >= 40}>
+          <box width="100%" maxWidth={75} paddingTop={1} paddingLeft={1} paddingRight={1} flexShrink={0}>
+            <text fg={theme.text.muted} wrapMode="none" truncate>
+              <span style={{ fg: theme.text.feedback.warning.base }}>●</span> 提示：{tip()}
+            </text>
+          </box>
+        </Show>
         <box flexGrow={1} minHeight={0} />
       </box>
       <box width="100%" flexShrink={0}>
@@ -159,16 +169,14 @@ function UpdateNotification(props: { width: number }) {
               }}
             >
               <FadeInText fg={theme.text.muted} backdrop={backdrop()}>
-                <Show when={!remote}>
-                  <span style={{ fg: theme.text.action.primary.selected }}>
-                    {state.type === "installed" ? "/exit" : "/update"}
-                  </span>
+                <Show when={!remote && state.type === "installed"}>
+                  <span style={{ fg: theme.text.action.primary.selected }}>/exit</span>
                 </Show>
                 {remote
-                  ? "remote server update available"
+                  ? "远端服务有新版本可用"
                   : state.type === "installed"
-                    ? ` restart to use v${state.version}`
-                    : ` to install v${state.version}`}
+                    ? ` 重启以启用新版本 v${state.version}`
+                    : `发现新版本 v${state.version}`}
               </FadeInText>
             </box>
           </Show>

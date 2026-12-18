@@ -12,7 +12,7 @@ import { useData } from "../context/data"
 import { useLocation } from "../context/location"
 import { useRoute } from "../context/route"
 import { Keymap } from "../context/keymap"
-import { useTheme, useThemes } from "../context/theme"
+import { formatThemeDisplayName, useTheme, useThemes } from "../context/theme"
 import { DevTools } from "../devtools"
 import { useDialog } from "../ui/dialog"
 import { DialogExperiments } from "./dialog-experiments"
@@ -58,7 +58,7 @@ export function DevToolsBar() {
     const info = await client.api.server.info()
     return {
       health: info,
-      address: info.urls[0] ? new URL(info.urls[0]).host : "Unknown",
+      address: info.urls[0] ? new URL(info.urls[0]).host : "未知",
     }
   })
   const close = () => {
@@ -178,7 +178,7 @@ export function DevToolsBar() {
           return events.slice(-100)
         })().catch(() => client.connection.internal.history())
       : Promise.resolve([]))
-    const file = path.join(tmpdir(), `opencode-debug-${crypto.randomUUID()}.json`)
+    const file = path.join(tmpdir(), `dsh-debug-${crypto.randomUUID()}.json`)
     const output =
       JSON.stringify(
         {
@@ -267,27 +267,27 @@ export function DevToolsBar() {
           }
         >
           {" "}
-          Server
+          服务端
         </text>
         <Show when={panel() === "server"}>
           <PanelBox>
-            <PanelTitle>Server</PanelTitle>
-            <Row label="Status" value={connected() ? "Connected" : client.connection.status()} />
+            <PanelTitle>服务端</PanelTitle>
+            <Row label="连接状态" value={connected() ? "已连接" : client.connection.status() === "connecting" ? "连接中" : "重连中"} />
             <Show when={client.connection.attempt() > 0}>
-              <Row label="Reconnect" value={String(client.connection.attempt())} />
+              <Row label="重连次数" value={String(client.connection.attempt())} />
             </Show>
-            <Show when={client.connection.error()}>{(error) => <Row label="Last error" value={error()} />}</Show>
+            <Show when={client.connection.error()}>{(error) => <Row label="最近错误" value={error()} />}</Show>
             <Show when={server()}>
               {(value) => (
                 <>
-                  <Row label="Version" value={value().health.version} />
-                  <Row label="PID" value={String(value().health.pid)} />
-                  <Row label="Address" value={value().address} />
+                  <Row label="版本" value={value().health.version} />
+                  <Row label="进程 ID" value={String(value().health.pid)} />
+                  <Row label="监听地址" value={value().address} />
                 </>
               )}
             </Show>
             <Show when={server.error}>
-              <text fg={elevatedTheme.text.feedback.error.base}>Server details unavailable</text>
+              <text fg={elevatedTheme.text.feedback.error.base}>无法获取服务端详情</text>
             </Show>
           </PanelBox>
         </Show>
@@ -314,54 +314,54 @@ export function DevToolsBar() {
           }
         >
           {" "}
-          UI
+          界面性能
         </text>
         <Show when={panel() === "ui"}>
           <PanelBox>
-            <PanelTitle>UI</PanelTitle>
-            <Row label="Status" value={runtime()} />
+            <PanelTitle>界面性能</PanelTitle>
+            <Row label="负载状态" value={{ normal: "正常", medium: "中等", high: "偏高" }[runtime()]} />
             <ProcessStat
-              label="Loop"
+              label="循环"
               values={frontendSamples().map((sample) => sample.delay)}
               unit=" ms"
               decimals={1}
             />
             <ProcessStat label="CPU" values={frontendSamples().map((sample) => sample.cpu)} unit="%" />
             <ProcessStat
-              label="Memory"
+              label="内存"
               values={frontendSamples().map((sample) => sample.memory / 1024 / 1024)}
               unit=" MB"
               decimals={0}
             />
             <Action onClick={() => renderer.toggleDebugOverlay()} hoverBackground>
-              {debugOverlay() ? "[x]" : "[ ]"} Debug overlay
+              {debugOverlay() ? "[x]" : "[ ]"} 渲染调试浮层
             </Action>
           </PanelBox>
         </Show>
       </BarItem>
       <BarItem active={panel() === "theme"} onClick={() => toggle("theme")}>
-        <text fg={panel() === "theme" ? theme.text.action.primary.focused : theme.text.muted}>Theme</text>
+        <text fg={panel() === "theme" ? theme.text.action.primary.focused : theme.text.muted}>主题</text>
         <Show when={panel() === "theme"}>
           <PanelBox>
-            <PanelTitle>Theme</PanelTitle>
-            <Row label="Name" value={themes.selected} />
-            <Row label="Mode" value={mode()} />
+            <PanelTitle>主题配色</PanelTitle>
+            <Row label="当前主题" value={formatThemeDisplayName(themes.selected)} />
+            <Row label="明暗模式" value={mode() === "dark" ? "深色" : "浅色"} />
             <For each={themePerformance()}>{(entry) => <Row label={entry.key} value={String(entry.value)} />}</For>
             <Show when={canSwitchMode()}>
               <Action onClick={() => setMode(nextMode())} hoverBackground>
-                Switch to {nextMode()}
+                切换至{nextMode() === "dark" ? "深色" : "浅色"}模式
               </Action>
             </Show>
           </PanelBox>
         </Show>
       </BarItem>
       <BarItem active={panel() === "tools"} onClick={() => toggle("tools")}>
-        <text fg={panel() === "tools" ? theme.text.action.primary.focused : theme.text.muted}>Tools</text>
+        <text fg={panel() === "tools" ? theme.text.action.primary.focused : theme.text.muted}>调试工具</text>
         <Show when={panel() === "tools"}>
           <PanelBox>
-            <PanelTitle>Tools</PanelTitle>
+            <PanelTitle>调试工具</PanelTitle>
             <Action onClick={() => void dump()} disabled={dumping()} hoverBackground>
-              {dumping() ? "Writing debug snapshot…" : "Write debug snapshot"}
+              {dumping() ? "正在导出调试快照…" : "导出调试快照"}
             </Action>
             <Show when={dumpPath()}>
               {(file) => (
@@ -379,7 +379,7 @@ export function DevToolsBar() {
             </Show>
             <box marginTop={1}>
               <text fg={elevatedTheme.text.base} attributes={TextAttributes.BOLD}>
-                Render
+                渲染指标
               </text>
               <Action
                 onClick={() =>
@@ -389,7 +389,7 @@ export function DevToolsBar() {
                 }
                 hoverBackground
               >
-                {timing() ? "[x]" : "[ ]"} Time to first draw
+                {timing() ? "[x]" : "[ ]"} 首帧绘制耗时
               </Action>
               <Action
                 onClick={() =>
@@ -399,7 +399,7 @@ export function DevToolsBar() {
                 }
                 hoverBackground
               >
-                {turnTokens() ? "[x]" : "[ ]"} Turn token usage
+                {turnTokens() ? "[x]" : "[ ]"} 单轮 Token 用量
               </Action>
               <Show when={Boolean(turnTokens())}>
                 <Action
@@ -410,7 +410,7 @@ export function DevToolsBar() {
                   }
                   hoverBackground
                 >
-                  {verboseTurnTokens() ? "[x]" : "[ ]"} Turn token usage (verbose)
+                  {verboseTurnTokens() ? "[x]" : "[ ]"} 单轮 Token 用量（详细）
                 </Action>
               </Show>
             </box>
@@ -434,10 +434,10 @@ export function DevToolsBar() {
           dialog.replace(() => <DialogExperiments />)
         }}
       >
-        <text fg={theme.text.muted}>Experiments</text>
+        <text fg={theme.text.muted}>实验功能</text>
       </BarItem>
       <box flexGrow={1} minWidth={0}>
-        <TimeToFirstDraw visible={timing()} width="100%" fg={theme.text.muted} label="Time to first draw" />
+        <TimeToFirstDraw visible={timing()} width="100%" fg={theme.text.muted} label="首帧绘制耗时" />
       </box>
     </box>
   )

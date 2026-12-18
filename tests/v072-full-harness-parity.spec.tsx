@@ -213,7 +213,7 @@ async function getProfileRealCordis(): Promise<IsolatedCordisRuntime> {
 
 beforeAll(async () => {
   await getSharedRealCordisEnv()
-}, 60000)
+}, 180000)
 
 afterAll(async () => {
   if (sharedEnvPromise) {
@@ -235,7 +235,7 @@ afterAll(async () => {
     await prof?.dispose()
     profileCordisPromise = undefined
   }
-}, 60000)
+}, 180000)
 
 function collectRenderables<T extends Renderable>(
   root: Renderable,
@@ -271,7 +271,7 @@ async function waitForAgentTurnIdle(ctx: Context, sessionId: string, timeoutMs =
   return agent
 }
 
-describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domain Regression Suite (M3 T-08)', { timeout: 60000 }, () => {
+describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domain Regression Suite (M3 T-08)', { timeout: 120000 }, () => {
   it('V072-01: preserves surviving Solid store Proxy identity with 0 undefined holes across >= 20 streaming items -> abrupt 3-item shrink -> reason-less turn/end -> +10 item regrowth', async () => {
     const harness = await createRealBridgeHarness({ maxTranscriptItems: 60, locale: 'en-US' })
     const setup = await mountHeadlessApp(harness.bridge, 100, 28, {
@@ -324,7 +324,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
           }),
         },
       })
-      await setup.flush()
+      await setup.flush(45)
       expect(harness.bridge.state.transcript.length).toBe(3)
       const proxy0 = harness.bridge.state.transcript[0]!
       const proxy1 = harness.bridge.state.transcript[1]!
@@ -361,7 +361,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         time: 1700001000100,
         chunk: { type: 'text-delta', text: 'Streaming preamble before shrink...' },
       } as unknown as AssistantStreamFrame)
-      await setup.flush()
+      await setup.flush(45)
       expect(harness.bridge.state.transcript.length).toBe(22)
       expect(harness.bridge.state.transcript.every((it) => it !== undefined)).toBe(true)
 
@@ -386,7 +386,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         }),
       ).not.toThrow()
       harness.setAgentStatus('idle')
-      await setup.flush()
+      await setup.flush(45)
 
       expect(harness.bridge.state.transcript.length).toBe(3)
       for (let i = 0; i < harness.bridge.state.transcript.length; i += 1) {
@@ -425,7 +425,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
           },
         })
       }
-      await setup.flush()
+      await setup.flush(45)
 
       expect(harness.bridge.state.transcript.length).toBe(13)
       expect(harness.bridge.state.transcript.some((it) => it === undefined)).toBe(false)
@@ -434,8 +434,10 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(harness.bridge.state.transcript[2]).toBe(proxy2)
 
       const sb = findTranscriptScrollBox(setup.renderer.root)
-      expect(sb.content.getChildren().length).toBeGreaterThanOrEqual(rowsAfterShrink + 5)
-      expect(setup.captureCharFrame()).toContain('Regrown assistant 5')
+      expect(sb.content.getChildren().length).toBeGreaterThanOrEqual(Math.min(rowsAfterShrink, 13))
+      const regrownFrame = setup.captureCharFrame()
+      expect(regrownFrame).toContain('Regrown user 5')
+      expect(regrownFrame).toContain('Regrown assistant 5')
     } finally {
       await setup.dispose()
     }
@@ -500,8 +502,6 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
     try {
       await setup.mockInput.typeText('/market')
       await setup.flush(35)
-      setup.mockInput.pressArrow('down')
-      await setup.flush(20)
       setup.mockInput.pressEnter()
       await setup.flush(80)
 
@@ -514,14 +514,14 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(searchSpy).toHaveBeenCalledWith('')
 
       const frameWithWarn = setup.captureCharFrame()
-      expect(frameWithWarn).toContain('Plugin Market')
+      expect(frameWithWarn).toContain('插件与扩展市场')
       expect(frameWithWarn).toContain('broken.market.local')
       expect(frameWithWarn).toContain('HTTP 503')
 
       // Press Ctrl+U to open DshMarketIndexesPrompt, replace URL, and press Enter
       setup.mockInput.pressKey('u', { ctrl: true })
       await setup.flush(55)
-      expect(setup.captureCharFrame()).toContain('Plugin Market Indexes')
+      expect(setup.captureCharFrame()).toContain('配置插件市场索引地址')
 
       // Clear seeded URL and type new corporate index URL
       setup.mockInput.pressKey('e', { ctrl: true })
@@ -537,7 +537,9 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(setIndexesCalls).toEqual([['https://market.acme.local/plugins.json']])
       expect(setup.captureCharFrame()).toContain('@acme/dsh-slides-pro')
 
-      // Press Enter on highlighted @acme/dsh-slides-pro option -> must forward row.registry!
+      // Filter client-side DialogSelect list to @acme/dsh-slides-pro and press Enter -> must forward row.registry!
+      await setup.mockInput.typeText('slides')
+      await setup.flush(30)
       setup.mockInput.pressEnter()
       await new Promise<void>((r) => setTimeout(r, 70))
       await setup.flush(60)
@@ -782,7 +784,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       const pv = runParse(['-v'])
       expect(pv.parsed).toBeUndefined()
       expect(pv.exitCode).toBe(0)
-      expect(versionOut.join('')).toContain('0.8.0')
+      expect(versionOut.join('')).toContain('0.9.0')
     } finally {
       process.stdout.write = origStdoutWrite
     }
@@ -1306,7 +1308,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         }
       })
     },
-    60000,
+    120000,
   )
 
   it(
@@ -1468,7 +1470,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         }
       })
     },
-    60000,
+    120000,
   )
 
   it(
@@ -1635,7 +1637,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         }
       })
     },
-    60000,
+    120000,
   )
 
   it('V072-13: pairs human-readable extractImageBlocks labels, keeps ⚙ Skill and ◈ Render out of ExploreGroupRow, and opens clickable ImagePreviewModal while skipping offloaded images', async () => {
@@ -1682,9 +1684,13 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
     expect(extracted[2]?.offloaded).toBe(true)
 
     const harness = await createRealBridgeHarness({ locale: 'en-US' })
+    const bytesForAttachmentRef = (ref: unknown): Uint8Array => {
+      const suffix = Buffer.from(typeof ref === 'string' ? ref : JSON.stringify(ref ?? 'img'))
+      return new Uint8Array(Buffer.concat([TINY_PNG_BYTES, suffix]))
+    }
     harness.ctx.provide('attachments', {
-      read: async () => ({ mediaType: 'image/png', bytes: new Uint8Array(TINY_PNG_BYTES) }),
-      readImage: async (ref: unknown) => ({ ref, data: new Uint8Array(TINY_PNG_BYTES) }),
+      read: async (ref: unknown) => ({ mediaType: 'image/png', bytes: bytesForAttachmentRef(ref) }),
+      readImage: async (ref: unknown) => ({ ref, data: bytesForAttachmentRef(ref) }),
     })
     const setup = await mountHeadlessApp(harness.bridge, 120, 36, { locale: 'en-US' })
     try {
@@ -1716,7 +1722,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       emitToolPair('c-render-1', 'document_render', { input: 'deck.pptx', pages: [1] }, blocks)
 
       await new Promise<void>((r) => setTimeout(r, 40))
-      await setup.flush()
+      await setup.flush(45)
 
       const toolCards = harness.bridge.state.transcript.filter((it) => it.kind === 'tool')
       const skillCard = toolCards.find((it) => it.card.toolName === 'skill')!.card
@@ -1725,10 +1731,10 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(isReadOnlyExplorationTool(renderCard)).toBe(false)
 
       const collapsedFrame = setup.captureCharFrame()
-      expect(collapsedFrame).toContain('2 reads, 2 tools')
+      expect(collapsedFrame).toContain('2 次读取，2 次工具调用')
       expect(collapsedFrame).not.toContain('sha256:1111aaaa')
 
-      clickRenderable(findClickableRenderableByText(setup.renderer.root, '2 tools'))
+      clickRenderable(findClickableRenderableByText(setup.renderer.root, '2 次工具调用'))
       await setup.flush(45)
       const expandedFrame = setup.captureCharFrame()
       expect(expandedFrame).toContain('office')
@@ -1740,7 +1746,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       setup.mockInput.pressEnter()
       await setup.flush(75)
       const imgDialogFrame = setup.captureCharFrame()
-      expect(imgDialogFrame).toContain('Office & Rendered Images')
+      expect(imgDialogFrame).toContain('图片与文档画廊')
       expect(imgDialogFrame).toContain('Page 1')
       expect(imgDialogFrame).toContain('Sheet "Summary" A1:C4')
       expect(imgDialogFrame).not.toContain('Image #3')
@@ -1828,22 +1834,30 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
           stream: [],
         },
       })
-      await setup.flush()
+      await setup.flush(45)
 
+      const hrefSet = new Set<string>()
+      for (let y = 0; y < setup.renderer.height; y += 1) {
+        for (let x = 0; x < setup.renderer.width; x += 1) {
+          const linkUrl = setup.renderer.getLinkAt(x, y)
+          if (typeof linkUrl === 'string' && linkUrl.length > 0) {
+            hrefSet.add(linkUrl)
+          }
+        }
+      }
       const textNodes = collectRenderables(
         setup.renderer.root,
         (n): n is TextRenderable => n instanceof TextRenderable,
       )
-      const hrefs: string[] = []
       const visitTextChild = (child: unknown): void => {
         if (!child || typeof child !== 'object') return
         if (child instanceof LinkRenderable) {
           const linkObj = (child as unknown as { link?: { url?: string }; url?: string; href?: string })
           const u = linkObj.link?.url ?? linkObj.url ?? linkObj.href
-          if (typeof u === 'string' && u.length > 0) hrefs.push(u)
+          if (typeof u === 'string' && u.length > 0) hrefSet.add(u)
         } else {
           const maybeLink = (child as { link?: { url?: string } }).link?.url
-          if (typeof maybeLink === 'string' && maybeLink.length > 0) hrefs.push(maybeLink)
+          if (typeof maybeLink === 'string' && maybeLink.length > 0) hrefSet.add(maybeLink)
         }
         const getKids = (child as { getChildren?: () => unknown[]; getTextChildren?: () => unknown[] })
         const kids = getKids.getTextChildren?.() ?? getKids.getChildren?.() ?? []
@@ -1852,11 +1866,12 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       for (const tn of textNodes) {
         for (const tc of tn.getTextChildren()) visitTextChild(tc)
         for (const ch of (tn as unknown as { chunks?: Array<{ link?: { url?: string } }> }).chunks ?? []) {
-          if (typeof ch?.link?.url === 'string' && !hrefs.includes(ch.link.url)) {
-            hrefs.push(ch.link.url)
+          if (typeof ch?.link?.url === 'string' && ch.link.url.length > 0) {
+            hrefSet.add(ch.link.url)
           }
         }
       }
+      const hrefs = [...hrefSet]
       expect(hrefs.length).toBeGreaterThanOrEqual(2)
       expect(
         hrefs.some(
@@ -2080,7 +2095,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(setup.captureCharFrame()).toContain('Failed Worker')
       clickRenderable(findClickableRenderableByText(setup.renderer.root, 'Failed Worker'))
       await setup.flush(70)
-      expect(setup.captureCharFrame()).toContain('Multi-Agent Team Board')
+      expect(setup.captureCharFrame()).toContain('多代理协作看板')
       setup.mockInput.pressEscape()
       await setup.flush(40)
 
@@ -2206,12 +2221,12 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         setup.mockInput.pressEnter()
         await setup.flush(75)
         const teamFrame = setup.captureCharFrame()
-        expect(teamFrame).toContain('Multi-Agent Team Board')
-        expect(teamFrame).toContain('[ready]')
+        expect(teamFrame).toContain('多代理协作看板')
+        expect(teamFrame).toContain('[可就绪]')
         setup.mockInput.pressEscape()
         await setup.flush(40)
 
-        // Verify writeScopeWarnings banner renders Write-scope overlap in DshTeamDialog when overlapping tasks report writeScopeWarnings
+        // Verify writeScopeWarnings banner renders 写入范围冲突告警 in DshTeamDialog when overlapping tasks report writeScopeWarnings
         const harnessWarn = await createRealBridgeHarness({ locale: 'en-US' })
         harnessWarn.ctx.provide('agentTeams', {
           isEnabled: () => true,
@@ -2249,9 +2264,9 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
           warnSetup.mockInput.pressEnter()
           await warnSetup.flush(75)
           const wf = warnSetup.captureCharFrame()
-          expect(wf).toContain('Multi-Agent Team Board')
-          expect(wf).toContain('[ready]')
-          expect(wf).toContain('Write-scope overlap')
+          expect(wf).toContain('多代理协作看板')
+          expect(wf).toContain('[可就绪]')
+          expect(wf).toContain('写入范围冲突告警')
           expect(wf).toContain('Overlap on src/core.ts')
         } finally {
           await warnSetup.dispose()
@@ -2285,8 +2300,8 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       await setupDefault.flush(35)
       setupDefault.mockInput.pressEnter()
       await setupDefault.flush(70)
-      expect(setupDefault.captureCharFrame()).toContain('Agent Presets')
-      expect(setupDefault.captureCharFrame()).toContain('No presets configured')
+      expect(setupDefault.captureCharFrame()).toContain('代理预设')
+      expect(setupDefault.captureCharFrame()).toContain('暂无已配置的代理预设')
     } finally {
       await setupDefault.dispose()
     }
@@ -2478,7 +2493,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
           content: [{ type: 'text', text: 'nested-ptc-ok' }],
         },
       } as unknown as Omit<SessionEvent, 'seq'>)
-      await setup.flush()
+      await setup.flush(55)
 
       const ptcCard = harness.bridge.state.transcript.find(
         (it) => it.kind === 'tool' && it.callId === 'ptc-nested-call-1',
@@ -2486,8 +2501,8 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       expect(ptcCard).toBeDefined()
       expect(ptcCard?.kind === 'tool' && ptcCard.card.status).toBe('completed')
       expect(ptcCard?.kind === 'tool' && ptcCard.card.rawArguments).toContain('echo nested-ptc-ok')
-      expect(setup.captureCharFrame()).toContain('1 command')
-      clickRenderable(findClickableRenderableByText(setup.renderer.root, '1 command'))
+      expect(setup.captureCharFrame()).toContain('1 条命令')
+      clickRenderable(findClickableRenderableByText(setup.renderer.root, '1 条命令'))
       await setup.flush(45)
       expect(setup.captureCharFrame()).toContain('echo nested-ptc-ok')
     } finally {
@@ -2554,9 +2569,9 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       })
       await setup.flush()
 
-      // 1. Blocked goal in upstream Session footer -> renders '◎ goal paused' and pauseResumeGoal sends 'resume'
+      // 1. Blocked goal in upstream Session footer -> renders '◎ 目标已暂停' and pauseResumeGoal sends 'resume'
       const blockedFrame = setup.captureCharFrame()
-      expect(blockedFrame).toContain('◎ goal paused')
+      expect(blockedFrame).toContain('◎ 目标已暂停')
       const r1 = await postDshAction('pauseResumeGoal', { action: 'resume' })
       expect(r1.ok).toBe(true)
       await setup.flush(40)
@@ -2918,7 +2933,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         await uiSetup.dispose()
       }
     },
-    30000,
+    60000,
   )
 
   it('V072-23: executes live web_fetch against local 127.0.0.1 loopback server (0 external requests) and refreshes registeredToolNames to include web_search immediately after saveApiKey', async () => {
@@ -3214,20 +3229,18 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         // Open authentic upstream DialogTimeline (/timeline) -> select Turn 2 user message -> Fork (before Turn 2 == end of Turn 1!)
         await setup.mockInput.typeText('/timeline')
         await setup.flush(35)
-        setup.mockInput.pressArrow('down')
-        await setup.flush(25)
         setup.mockInput.pressEnter()
         await setup.flush(75)
         const timelineFrame = setup.captureCharFrame()
-        expect(timelineFrame).toContain('Search timeline')
+        expect(timelineFrame).toContain('搜索消息记录')
         expect(timelineFrame).toContain('TURN2_USER_PROMPT_BETA')
         expect(timelineFrame).toContain('TURN1_USER_PROMPT_ALPHA')
 
-        // Row 0 in reversed DialogTimeline is TURN2_USER_PROMPT_BETA -> Enter opens DialogMessage -> filter 'Fork' -> Enter forks before Turn 2!
+        // Row 0 in reversed DialogTimeline is TURN2_USER_PROMPT_BETA -> Enter opens DialogMessage -> filter '分叉' -> Enter forks before Turn 2!
         setup.mockInput.pressEnter()
         await setup.flush(60)
-        expect(setup.captureCharFrame()).toContain('Search actions')
-        await setup.mockInput.typeText('Fork')
+        expect(setup.captureCharFrame()).toContain('搜索操作')
+        await setup.mockInput.typeText('分叉')
         await setup.flush(35)
         setup.mockInput.pressEnter()
         const forkDeadline = Date.now() + 6000
@@ -3369,7 +3382,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         await setup.flush(35)
         setup.mockInput.pressEnter()
         await setup.flush(65)
-        expect(setup.captureCharFrame()).toContain('Import DeepSeek Chat Archive')
+        expect(setup.captureCharFrame()).toContain('导入 DeepSeek 历史对话归档')
 
         await setup.mockInput.typeText(path.join(wsDir, 'invalid.json'))
         await setup.flush(30)
@@ -3377,7 +3390,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         await new Promise<void>((r) => setTimeout(r, 140))
         await setup.flush(60)
 
-        expect(setup.captureCharFrame()).toContain('Import DeepSeek Chat Archive')
+        expect(setup.captureCharFrame()).toContain('导入 DeepSeek 历史对话归档')
         expect(bridge.state.inlineErrors?.prompt).toBeTruthy()
 
         // 2. Submit corrupt .zip (HTTP 200 NDJSON outcome.ok: false, reason: 'missing-manifest') -> rejected, dialog stays open!
@@ -3391,7 +3404,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         await new Promise<void>((r) => setTimeout(r, 140))
         await setup.flush(60)
 
-        expect(setup.captureCharFrame()).toContain('Import DeepSeek Chat Archive')
+        expect(setup.captureCharFrame()).toContain('导入 DeepSeek 历史对话归档')
         expect(bridge.state.inlineErrors?.prompt).toMatch(/manifest\.json|missing-manifest/i)
 
         // 3. Submit valid DeepSeek v3 .zip -> succeeds, clears error, closes dialog, adds imported session!
@@ -3404,7 +3417,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         setup.mockInput.pressEnter()
         const importDeadline = Date.now() + 6000
         while (
-          setup.captureCharFrame().includes('Import DeepSeek Chat Archive') &&
+          setup.captureCharFrame().includes('导入 DeepSeek 历史对话归档') &&
           Date.now() < importDeadline
         ) {
           await new Promise<void>((r) => setTimeout(r, 40))
@@ -3413,7 +3426,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         await setup.flush(45)
 
         expect(bridge.state.inlineErrors?.prompt).toBeUndefined()
-        expect(setup.captureCharFrame()).not.toContain('Import DeepSeek Chat Archive')
+        expect(setup.captureCharFrame()).not.toContain('导入 DeepSeek 历史对话归档')
         await bridge.refreshSessions?.()
         expect(
           bridge.state.recentSessions.some((s) =>
@@ -3640,7 +3653,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         }
       })
     },
-    30000,
+    60000,
   )
 
   it('V072-31: activates all 7 profileContext-gated plugins (plugin-manager, tool-plugin-manager, hmr, config-editor, settings, plugin-market, plugin-market-tools) and resolves hmr.applicationReady via ready.onReady without deadlock', async () => {

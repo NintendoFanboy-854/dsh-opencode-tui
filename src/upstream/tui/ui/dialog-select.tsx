@@ -27,11 +27,8 @@ import { moveSelection, reconcileSelection } from "./select-controller"
 export interface DialogSelectProps<T> {
   title: string
   titleView?: JSX.Element
-  /** Muted line below the title, under the "new-designs" experiment. Not shown with `searchInTitle`. */
   description?: string
-  /** Blank rows above the footer under the "new-designs" experiment. Defaults to 1. */
   footerGap?: number
-  /** Fill the parent's height, keeping the footer at the bottom. */
   grow?: boolean
   placeholder?: string
   footer?: JSX.Element
@@ -54,9 +51,7 @@ export interface DialogSelectProps<T> {
   footerHints?: {
     title: string
     label: string
-    /** Footer placement while the "new-designs" experiment is off. */
     side?: "left" | "right"
-    /** Footer group under the "new-designs" experiment. Defaults to `secondary`. */
     group?: "primary" | "secondary"
   }[]
   bindings?: readonly KeymapCommand[]
@@ -64,23 +59,15 @@ export interface DialogSelectProps<T> {
   focusTarget?: T
   focusCurrent?: boolean
   sectionNavigation?: boolean
-  /** Under the "new-designs" experiment, puts the search input in the header row in place of the title. */
   searchInTitle?: boolean
-  /** Placeholder for the search input while it replaces the title, e.g. "Search models". */
   titlePlaceholder?: string
 }
 
 type DialogSelectActionBase<T> = {
   command: string
-  /** A function title follows the selected option, e.g. "favorite" / "unfavorite". */
   title: string | ((option: DialogSelectOption<T> | undefined) => string)
   bind?: string
-  /** Footer placement while the "new-designs" experiment is off. */
   side?: "left" | "right"
-  /**
-   * Footer group under the "new-designs" experiment. Defaults to `primary` for actions on the selected
-   * option and `secondary` for dialog-level actions (`selection: "none"`).
-   */
   group?: "primary" | "secondary"
   hidden?: boolean
   disabled?: boolean | ((option: DialogSelectOption<T> | undefined) => boolean)
@@ -102,35 +89,26 @@ export interface DialogSelectOption<T = any> {
   value: T
   description?: string
   searchText?: string
-  /** Replaces the description while the list is searched. */
   searchDescription?: string
   searchFooter?: JSX.Element | string
   details?: string[]
   footer?: JSX.Element | string
   footerColor?: RGBA
-  /** Cells the footer extends into the row's right padding, e.g. 2 for a `DialogSelectChoice` so its value lines up with plain footers. */
   footerOverhang?: number
   titleWidth?: number
   truncateTitle?: boolean | "left"
   category?: string
   disabled?: boolean
-  /** Marks the row as current besides the dialog's `current` value, for a list with more than one. */
   current?: boolean
   bg?: RGBA
   fg?: RGBA
   gutter?: (color: RGBA) => JSX.Element
   margin?: JSX.Element
-  /**
-   * Shown below the list while this option is selected, under the "new-designs" experiment. A string is shown in muted
-   * text. A function is called each time the option becomes selected, because a rendered element cannot be shown again
-   * once it is removed.
-   */
   detail?: string | (() => JSX.Element)
   onSelect?: (ctx: DialogContext) => void
 }
 
 export function dialogSelectContentWidth(dialogWidth: number) {
-  // Scroll padding, row padding, the gutter, title padding, and the separating gap.
   return dialogWidth - DIALOG_LIST_INSET * 2 - 4
 }
 
@@ -208,12 +186,23 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
 
     return labels
   })
-  const visibleActions = createMemo(() => [
-    ...shownActions()
-      .map((item) => ({ ...item, label: actionLabels().get(item.command) ?? "" }))
-      .filter((item) => item.label),
-    ...(props.footerHints ?? []),
-  ])
+  const visibleActions = createMemo(() => {
+    const base = [
+      ...shownActions()
+        .map((item) => ({ ...item, label: actionLabels().get(item.command) ?? "" }))
+        .filter((item) => item.label),
+      ...(props.footerHints ?? []),
+    ]
+    const hasKey = (target: string) => base.some((item) => item.label.toLowerCase() === target)
+    const defaults: FooterHint[] = [
+      ...(!hasKey("↑/↓") ? [{ title: "选择", label: "↑/↓", side: "left" as const, group: "secondary" as const }] : []),
+      ...(!hasKey("esc") ? [{ title: "关闭", label: "esc", side: "left" as const, group: "secondary" as const }] : []),
+      ...(!hasKey("enter") && !hasKey("↵")
+        ? [{ title: "确认", label: "enter", side: "right" as const, group: "primary" as const }]
+        : []),
+    ]
+    return [...base, ...defaults]
+  })
 
   const filtered = createMemo(() => {
     if (props.search) return props.search(store.filter).filter((x) => x.disabled !== true)
@@ -225,8 +214,6 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
     )
     if (!needle) return options
 
-    // prioritize title matches (weight: 2) over category and supplemental search text matches (weight: 1).
-    // users typically search by the item name, and not its category.
     const result = fuzzysort
       .go(needle, options, {
         keys: ["title", "category", "searchText"],
@@ -245,14 +232,11 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
     const result = pipe(
       filtered(),
       groupBy((x) => x.category ?? ""),
-      // mapValues((x) => x.sort((a, b) => a.title.localeCompare(b.title))),
       entries(),
     )
     return result
   })
 
-  // Headers and rows are rendered as one list so a row is kept, not mounted again, when the filter changes or the
-  // list switches between grouped and flat. Lists such as the model picker can hold thousands of rows.
   const headers = new Map<string, { header: string }>()
   const listed = createMemo(() =>
     grouped().flatMap(([category, options]): (DialogSelectOption<T> | { header: string })[] => {
@@ -435,7 +419,6 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
     }
     const groups = grouped()
     if (option) props.onMove?.(option)
-    // If onMove rebuilt the rows, their positions aren't available until layout.
     if (groups !== grouped()) {
       const current = selected()
       if (current) scrollAfterLayout(center, current.value)
@@ -448,7 +431,6 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
     if (!scroll) return
     let remaining = store.selected
     let index = 0
-    // Locate the row by position because a unique renderable ID cannot currently be ensured.
     for (const [category, options] of grouped()) {
       if (category) index++
       if (remaining < options.length) {
@@ -493,40 +475,40 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       commands: [
         {
           id: "dialog.select.prev",
-          title: "Previous item",
-          group: "Dialog",
+          title: "上一项",
+          group: "对话框",
           run() {
             move(-1)
           },
         },
         {
           id: "dialog.select.next",
-          title: "Next item",
-          group: "Dialog",
+          title: "下一项",
+          group: "对话框",
           run() {
             move(1)
           },
         },
         {
           id: "dialog.select.page_up",
-          title: "Page up",
-          group: "Dialog",
+          title: "上一页",
+          group: "对话框",
           run() {
             move(-10)
           },
         },
         {
           id: "dialog.select.page_down",
-          title: "Page down",
-          group: "Dialog",
+          title: "下一页",
+          group: "对话框",
           run() {
             move(10)
           },
         },
         {
           id: "dialog.select.home",
-          title: "First item",
-          group: "Dialog",
+          title: "第一项",
+          group: "对话框",
           run() {
             if (props.locked) return
             moveTo(0)
@@ -534,8 +516,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
         },
         {
           id: "dialog.select.end",
-          title: "Last item",
-          group: "Dialog",
+          title: "最后一项",
+          group: "对话框",
           run() {
             if (props.locked) return
             moveTo(flat().length - 1)
@@ -543,15 +525,14 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
         },
         {
           id: "dialog.select.submit",
-          title: "Select item",
-          group: "Dialog",
+          title: "确认选择",
+          group: "对话框",
           run: submit,
         },
         ...visible.map((item) => ({
           id: item.command,
-          // Resolved without a selection so moving through the list does not rebuild the layer.
           title: typeof item.title === "function" ? item.title(undefined) : item.title,
-          group: "Dialog",
+          group: "对话框",
           bind: item.bind,
           run: () => trigger(item),
         })),
@@ -560,8 +541,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
           ? [
               {
                 bind: "escape",
-                title: "Back",
-                group: "Dialog",
+                title: "返回",
+                group: "对话框",
                 run: () => {
                   if (renderer.getSelection()) {
                     renderer.clearSelection()
@@ -576,14 +557,14 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
           ? [
               {
                 bind: "alt+up",
-                title: "Previous section",
-                group: "Dialog",
+                title: "上一分组",
+                group: "对话框",
                 run: () => moveSection(-1),
               },
               {
                 bind: "alt+down",
-                title: "Next section",
-                group: "Dialog",
+                title: "下一分组",
+                group: "对话框",
                 run: () => moveSection(1),
               },
             ]
@@ -624,7 +605,20 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   const footerActions = createMemo(() =>
     visibleActions().map((item) => {
       if (!isActionItem(item))
-        return { side: item.side, group: item.group ?? "secondary", action: { title: item.title, key: item.label } }
+        return {
+          side: item.side,
+          group: item.group ?? "secondary",
+          action: {
+            title: item.title,
+            key: item.label,
+            onTrigger:
+              item.label === "enter"
+                ? submit
+                : item.label === "esc"
+                  ? () => (props.onCancel ?? dialog.clear)()
+                  : undefined,
+          },
+        }
       return {
         side: item.side,
         group: item.group ?? (item.selection === "none" ? "secondary" : "primary"),
@@ -694,7 +688,9 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
           r.focus()
         }, 1)
       }}
-      placeholder={(searchInTitle() ? props.titlePlaceholder : undefined) ?? props.placeholder ?? "Search"}
+      placeholder={
+        (searchInTitle() ? props.titlePlaceholder : undefined) ?? props.placeholder ?? "输入关键词筛选…"
+      }
       placeholderColor={theme.text.muted}
     />
   )
@@ -704,7 +700,6 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       footerGap={props.footerGap}
       grow={props.grow}
       header={
-        // Rows reserve a gutter, so the header and footer line up with the list's inset rather than the layout's.
         <box paddingLeft={DIALOG_LIST_INSET - DIALOG_INSET} paddingRight={DIALOG_LIST_INSET - DIALOG_INSET}>
           <Show
             when={searchInTitle()}
@@ -726,7 +721,6 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
           </Show>
         </box>
       }
-      // Without actions or content there is no footer, so the list ends one blank row above the dialog edge.
       footer={
         props.footer || visibleActions().length > 0
           ? {
@@ -764,22 +758,20 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
               fallback={
                 props.emptyView ?? (
                   <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
-                    <text fg={theme.text.muted}>No items available</text>
+                    <text fg={theme.text.muted}>暂无可选项</text>
                   </box>
                 )
               }
             >
               {props.noMatchView ?? (
                 <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
-                  <text fg={theme.text.muted}>No results found</text>
+                  <text fg={theme.text.muted}>未找到匹配项</text>
                 </box>
               )}
             </Show>
           }
         >
-          {/* The 1-cell inset keeps the row highlight off the panel edge; rows add the rest of DIALOG_LIST_INSET. */}
           <scrollbox
-            // Under new designs rows run edge to edge: a 1-cell gutter holds the selection bar on the left.
             paddingLeft={newDesigns() ? 0 : 1}
             paddingRight={newDesigns() ? 0 : 1}
             scrollbarOptions={{ visible: false }}
@@ -846,7 +838,6 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
               }}
             </For>
           </scrollbox>
-          {/* Reserved whenever any option has a detail, so the dialog does not resize as the selection moves. */}
           <Show when={newDesigns() && flat().some((option) => option.detail !== undefined)}>
             <box paddingTop={1} paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET} flexShrink={0}>
               <Show
@@ -868,11 +859,6 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   )
 }
 
-/**
- * Trailing value of a row that can be changed, under the "new-designs" experiment. The selected row shows how:
- * `‹ dark ›` cycles with ←/→, `opencode ↵` opens a picker. Other rows pad the value to the same width so it does
- * not shift as the selection moves. Pass it with `footerOverhang: 2` so the value itself ends where plain footers do.
- */
 export function DialogSelectChoice(props: { value: string; active: boolean; open?: boolean }) {
   const theme = useTheme().surface("dialog")
   const text = () => {
@@ -917,15 +903,12 @@ function DialogSelectRow(props: {
     if (props.current && !newDesigns()) return theme.text.formfield.selected
     return theme.text.base
   })
-  // Secondary text (description and footer).
   const secondary = () => {
     if (!newDesigns()) return props.active ? text() : theme.text.muted
     return props.active ? theme.text.action.secondary.focused : theme.text.muted
   }
 
   const row = () => (
-    // A marker or gutter takes its cell plus the row gap out of the left padding,
-    // so titles line up with unmarked rows: scroll pad (1) + marker (1) + gap (1).
     <box
       flexDirection="row"
       flexGrow={newDesigns() ? 1 : undefined}
@@ -947,7 +930,6 @@ function DialogSelectRow(props: {
         </text>
       </Show>
       <Show when={props.gutter}>
-        {/* The gutter takes the current marker's cell, so it takes the marker's color too. */}
         <box flexShrink={0}>
           {props.gutter?.(props.current && !props.active ? theme.text.formfield.selected : text())}
         </box>
@@ -980,7 +962,6 @@ function DialogSelectRow(props: {
   return (
     <Show when={newDesigns()} fallback={row()}>
       <box flexDirection="row">
-        {/* A row with its own background, like a destructive confirmation, draws its bar in that color. */}
         <text width={1} flexShrink={0} fg={props.activeBackground ?? theme.text.formfield.focused}>
           {props.active ? "┃" : " "}
         </text>

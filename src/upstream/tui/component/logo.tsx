@@ -52,8 +52,13 @@ export function Logo() {
   return (
     <box>
       {dimensions().height < 12 ? null : dimensions().width < 22 ? (
-        <For each={go.right.slice(1)}>
-          {(line) => <box flexDirection="row">{renderLine(line, theme.text.base, true)}</box>}
+        <For each={go.left.slice(1)}>
+          {(line, index) => (
+            <box flexDirection="row" gap={1}>
+              <box flexDirection="row">{renderLine(line, theme.text.muted, false)}</box>
+              <box flexDirection="row">{renderLine(go.right[index() + 1] ?? "", theme.text.base, true)}</box>
+            </box>
+          )}
         </For>
       ) : dimensions().width < 44 ? (
         <>

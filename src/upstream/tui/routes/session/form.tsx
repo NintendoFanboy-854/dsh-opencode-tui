@@ -22,6 +22,8 @@ import { Keymap } from "../../context/keymap"
 import { useInteractivity } from "../../context/interactivity"
 import { useCursorStyle } from "../../config"
 import { errorMessage } from "../../util/error"
+import { stringWidth } from "../../util/string-width"
+import { Locale } from "../../util/locale"
 import {
   formCustom,
   formDisplayValue,
@@ -40,7 +42,24 @@ import type { FormAnswerField } from "../../util/form"
 export const FORM_MODE = "form"
 
 function truncate(label: string, max: number) {
-  return label.length > max ? label.slice(0, max - 1).trimEnd() + "…" : label
+  return Locale.truncateWidth(label, max)
+}
+
+function localizeFormTitle(title: string | undefined) {
+  if (!title) return "问题确认"
+  const normalized = title.trim()
+  if (/^plan review$/i.test(normalized)) return "计划审批"
+  if (/^questions?$/i.test(normalized)) return "问题确认"
+  return title
+}
+
+function localizeOptionLabel(label: string) {
+  const normalized = label.trim()
+  if (/^approve\s*&\s*execute$/i.test(normalized)) return "批准并执行"
+  if (/^request changes$/i.test(normalized)) return "提出修改意见"
+  if (/^yes$/i.test(normalized)) return "是"
+  if (/^no$/i.test(normalized)) return "否"
+  return label
 }
 
 type FormDraft = {
@@ -53,9 +72,6 @@ type FormDraft = {
   error: string
 }
 
-// Holds in-progress answers per form across FormPrompt remounts, since the
-// session route is keyed by sessionID and unmounts on tab switch. Mirrors
-// component/prompt/draft-stash.ts: a draft is consumed on take.
 const drafts = new Map<string, FormDraft>()
 
 export function FormPrompt(props: { form: FormWithLocation }) {
@@ -120,7 +136,10 @@ export function FormPrompt(props: { form: FormWithLocation }) {
   })
   const tabs = createMemo(() => (single() ? 1 : fields().length + 1))
   const tabbed = createMemo(() => {
-    const width = fields().reduce((sum, item) => sum + truncate(formLabel(item), 24).length + 3, "Submit".length + 3)
+    const width = fields().reduce(
+      (sum, item) => sum + stringWidth(truncate(formLabel(item), 24)) + 3,
+      stringWidth("提交") + 3,
+    )
     return width <= dimensions().width - 8
   })
   const completed = (item: FormField) => {
@@ -180,10 +199,10 @@ export function FormPrompt(props: { form: FormWithLocation }) {
       const minimum = typeof current.minimum === "number" ? current.minimum : undefined
       const maximum = typeof current.maximum === "number" ? current.maximum : undefined
       if (minimum !== undefined && maximum !== undefined) return `${minimum}-${maximum}`
-      if (minimum !== undefined) return `at least ${minimum}`
-      if (maximum !== undefined) return `at most ${maximum}`
+      if (minimum !== undefined) return `不少于 ${minimum}`
+      if (maximum !== undefined) return `不超过 ${maximum}`
     }
-    return "Type your answer"
+    return "请输入回答"
   })
   const other = createMemo(() => custom() && store.selected === rows().length)
   const input = createMemo(() => store.custom[answerField()?.key ?? ""] ?? "")
@@ -196,29 +215,26 @@ export function FormPrompt(props: { form: FormWithLocation }) {
   })
   const customChecked = createMemo(() => customPicked() || (multi() && other() && store.editing))
   const actionLabel = createMemo(() => {
-    if (confirm()) return "submit"
+    if (confirm()) return "提交"
     const external = externalField()
     if (external) {
-      if (store.answers[external.key] === true) return "continue"
-      return store.externalReady[external.key] ? "I finished" : "open link"
+      if (store.answers[external.key] === true) return "继续"
+      return store.externalReady[external.key] ? "已完成" : "打开链接"
     }
     if (multi()) {
-      if (other() && store.editing) return "done"
-      if (other() && !input()) return "edit"
-      return "toggle"
+      if (other() && store.editing) return "完成"
+      if (other() && !input()) return "编辑"
+      return "勾选"
     }
-    if (single()) return "submit"
-    return "confirm"
+    if (single()) return "提交"
+    return "确认"
   })
 
   onCleanup(() => {
-    // A reply or cancel removes the form from data before this unmount runs, so a
-    // form still listed here is only hidden by navigation and worth restoring.
     const pending = data.session.form
       .list(props.form.sessionID, props.form.location)
       ?.some((item) => item.id === props.form.id)
     if (!pending) return
-    // Textual answers live in the editor until committed, so capture them here.
     const current = answerField()
     const snapshot = unwrap(store)
     drafts.set(props.form.id, {
@@ -230,7 +246,6 @@ export function FormPrompt(props: { form: FormWithLocation }) {
     })
   })
 
-  // Refs publish after initialization so burst typing stays with the interceptor until the editor is ready.
   createEffect(() => {
     const target = inputTarget()
     if (!target || target.isDestroyed) return
@@ -483,7 +498,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
     setStore("error", "")
     void openUrl(current.url)
       .then(() => setStore("externalReady", { ...store.externalReady, [current.key]: true }))
-      .catch(() => setStore("error", "Could not open the browser. Copy the URL and continue manually."))
+      .catch(() => setStore("error", "无法自动打开浏览器，请复制链接手动访问后确认。"))
   }
 
   function copyExternal() {
@@ -493,7 +508,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
       .write(current.url)
       .then(() => {
         setStore("externalReady", { ...store.externalReady, [current.key]: true })
-        toast.show({ message: "Copied URL to clipboard", variant: "info" })
+        toast.show({ message: "已复制链接到剪贴板", variant: "info" })
       })
       .catch(toast.error)
   }
@@ -516,14 +531,14 @@ export function FormPrompt(props: { form: FormWithLocation }) {
   function submit() {
     const unacknowledged = fields().find((field) => field.type === "external" && store.answers[field.key] !== true)
     if (unacknowledged) {
-      setStore("error", `External action must be acknowledged: ${formLabel(unacknowledged)}`)
+      setStore("error", `请先完成并确认外部操作：${formLabel(unacknowledged)}`)
       return
     }
     const invalid = fields()
       .filter(isFormAnswerField)
       .find((field) => formValidateValue(field, store.answers[field.key]))
     if (invalid) {
-      setStore("error", formValidateValue(invalid, store.answers[invalid.key]) ?? "Invalid answer")
+      setStore("error", formValidateValue(invalid, store.answers[invalid.key]) ?? "输入内容无效")
       return
     }
     reply(
@@ -544,8 +559,8 @@ export function FormPrompt(props: { form: FormWithLocation }) {
     commands: [
       {
         id: "prompt.paste",
-        title: "Paste from clipboard",
-        group: "Form",
+        title: "从剪贴板粘贴",
+        group: "表单",
         run: (_input, event) => {
           event?.preventDefault()
           event?.stopPropagation()
@@ -562,8 +577,8 @@ export function FormPrompt(props: { form: FormWithLocation }) {
     commands: [
       {
         id: "prompt.clear",
-        title: "Clear answer edit",
-        group: "Form",
+        title: "清空当前输入",
+        group: "表单",
         run() {
           const text = textarea?.plainText ?? ""
           if (!text) {
@@ -579,8 +594,8 @@ export function FormPrompt(props: { form: FormWithLocation }) {
       },
       {
         bind: "escape",
-        title: textual() ? "Dismiss form" : "Close answer edit",
-        group: "Form",
+        title: textual() ? "取消表单" : "退出编辑",
+        group: "表单",
         run: () => {
           if (textual()) {
             cancel()
@@ -591,8 +606,8 @@ export function FormPrompt(props: { form: FormWithLocation }) {
       },
       {
         bind: "tab",
-        title: "Next field",
-        group: "Form",
+        title: "下一字段",
+        group: "表单",
         run: () => {
           const text = textarea?.plainText?.trim() ?? ""
           submitInput(text)
@@ -600,8 +615,8 @@ export function FormPrompt(props: { form: FormWithLocation }) {
       },
       {
         bind: "shift+tab",
-        title: "Previous field",
-        group: "Form",
+        title: "上一字段",
+        group: "表单",
         run: () => {
           const text = textarea?.plainText?.trim() ?? ""
           submitInput(text, -1)
@@ -609,8 +624,8 @@ export function FormPrompt(props: { form: FormWithLocation }) {
       },
       {
         bind: "up",
-        title: "Leave answer edit",
-        group: "Form",
+        title: "退出自定义输入",
+        group: "表单",
         run: () => {
           if (textual() || !textarea || textarea.isDestroyed || store.selected === 0) return false
           if (textarea.scrollY + textarea.visualCursor.visualRow > 0) return false
@@ -620,8 +635,8 @@ export function FormPrompt(props: { form: FormWithLocation }) {
       },
       {
         bind: "return",
-        title: "Submit answer edit",
-        group: "Form",
+        title: "确认输入内容",
+        group: "表单",
         run: () => {
           const text = textarea?.plainText?.trim() ?? ""
           const current = answerField()
@@ -653,34 +668,34 @@ export function FormPrompt(props: { form: FormWithLocation }) {
       commands: [
         {
           id: "app.exit",
-          title: "Dismiss form",
-          group: "Form",
+          title: "取消表单",
+          group: "表单",
           run: cancel,
         },
         {
           bind: "left",
-          title: "Previous field",
-          group: "Form",
+          title: "上一字段",
+          group: "表单",
           run: () => selectTab((store.tab - 1 + tabs()) % tabs()),
         },
         {
           bind: "h",
-          title: "Previous field",
-          group: "Form",
+          title: "上一字段",
+          group: "表单",
           run: () => selectTab((store.tab - 1 + tabs()) % tabs()),
         },
-        { bind: "right", title: "Next field", group: "Form", run: () => selectTab((store.tab + 1) % tabs()) },
-        { bind: "l", title: "Next field", group: "Form", run: () => selectTab((store.tab + 1) % tabs()) },
+        { bind: "right", title: "下一字段", group: "表单", run: () => selectTab((store.tab + 1) % tabs()) },
+        { bind: "l", title: "下一字段", group: "表单", run: () => selectTab((store.tab + 1) % tabs()) },
         {
           bind: "tab",
-          title: "Next field",
-          group: "Form",
+          title: "下一字段",
+          group: "表单",
           run: () => selectTab((store.tab + 1) % tabs()),
         },
         {
           bind: "shift+tab",
-          title: "Previous field",
-          group: "Form",
+          title: "上一字段",
+          group: "表单",
           run: () => selectTab((store.tab - 1 + tabs()) % tabs()),
         },
         ...(external
@@ -689,40 +704,40 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                 bind: "return",
                 title:
                   store.answers[external.key] === true
-                    ? "Continue"
+                    ? "继续"
                     : store.externalReady[external.key]
-                      ? "Confirm completion"
-                      : "Open link",
-                group: "Form",
+                      ? "确认完成"
+                      : "打开链接",
+                group: "表单",
                 run: acknowledgeExternal,
               },
-              { bind: "c", title: "Copy link", group: "Form", run: copyExternal },
-              { bind: "escape", title: "Dismiss form", group: "Form", run: cancel },
+              { bind: "c", title: "复制链接", group: "表单", run: copyExternal },
+              { bind: "escape", title: "取消表单", group: "表单", run: cancel },
             ]
           : confirm()
             ? [
                 {
                   bind: "return",
-                  title: "Submit form",
-                  group: "Form",
+                  title: "提交表单",
+                  group: "表单",
                   run: submit,
                 },
                 {
                   bind: "escape",
-                  title: "Dismiss form",
-                  group: "Form",
+                  title: "取消表单",
+                  group: "表单",
                   run: cancel,
                 },
-                { bind: "up", title: "Scroll review", group: "Form", run: () => review?.scrollBy(-1) },
-                { bind: "k", title: "Scroll review", group: "Form", run: () => review?.scrollBy(-1) },
-                { bind: "down", title: "Scroll review", group: "Form", run: () => review?.scrollBy(1) },
-                { bind: "j", title: "Scroll review", group: "Form", run: () => review?.scrollBy(1) },
+                { bind: "up", title: "向上滚动汇总", group: "表单", run: () => review?.scrollBy(-1) },
+                { bind: "k", title: "向上滚动汇总", group: "表单", run: () => review?.scrollBy(-1) },
+                { bind: "down", title: "向下滚动汇总", group: "表单", run: () => review?.scrollBy(1) },
+                { bind: "j", title: "向下滚动汇总", group: "表单", run: () => review?.scrollBy(1) },
               ]
             : [
                 ...Array.from({ length: max }, (_, index) => ({
                   bind: String(index + 1),
-                  title: `Select answer ${index + 1}`,
-                  group: "Form",
+                  title: `选择第 ${index + 1} 项`,
+                  group: "表单",
                   run: () => {
                     setStore("selected", index)
                     selectOption()
@@ -730,36 +745,36 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                 })),
                 {
                   bind: "up",
-                  title: "Previous answer",
-                  group: "Form",
+                  title: "上一选项",
+                  group: "表单",
                   run: () => setStore("selected", (store.selected - 1 + total) % total),
                 },
                 {
                   bind: "k",
-                  title: "Previous answer",
-                  group: "Form",
+                  title: "上一选项",
+                  group: "表单",
                   run: () => setStore("selected", (store.selected - 1 + total) % total),
                 },
                 {
                   bind: "down",
-                  title: "Next answer",
-                  group: "Form",
+                  title: "下一选项",
+                  group: "表单",
                   run: () => setStore("selected", (store.selected + 1) % total),
                 },
                 {
                   bind: "j",
-                  title: "Next answer",
-                  group: "Form",
+                  title: "下一选项",
+                  group: "表单",
                   run: () => setStore("selected", (store.selected + 1) % total),
                 },
-                { bind: "return", title: "Select answer", group: "Form", run: () => selectOption() },
+                { bind: "return", title: "确认选项", group: "表单", run: () => selectOption() },
                 ...(multi()
-                  ? [{ bind: "space", title: "Toggle answer", group: "Form", run: () => selectOption() }]
+                  ? [{ bind: "space", title: "切换勾选", group: "表单", run: () => selectOption() }]
                   : []),
                 {
                   bind: "escape",
-                  title: "Dismiss form",
-                  group: "Form",
+                  title: "取消表单",
+                  group: "表单",
                   run: cancel,
                 },
               ]),
@@ -776,7 +791,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
     >
       <box gap={1} paddingLeft={1} paddingRight={3} paddingTop={1} paddingBottom={1}>
         <box paddingLeft={1}>
-          <text fg={theme.text.muted}>{props.form.title}</text>
+          <text fg={theme.text.muted}>{localizeFormTitle(props.form.title)}</text>
         </box>
         <Show when={message()}>
           <box paddingLeft={1}>
@@ -786,11 +801,11 @@ export function FormPrompt(props: { form: FormWithLocation }) {
         <Show when={!single() && !tabbed()}>
           <box flexDirection="row" gap={3} paddingLeft={1}>
             <text fg={theme.text.muted}>
-              {confirm() ? "Review" : `Field ${Math.min(store.tab, fields().length - 1) + 1} of ${fields().length}`}
+              {confirm() ? "确认汇总" : `第 ${Math.min(store.tab, fields().length - 1) + 1} / ${fields().length} 项`}
             </text>
             <Show when={fields().length > 0}>
               <text fg={theme.text.muted}>
-                · {answered()}/{fields().length} completed
+                · 已填写 {answered()}/{fields().length}
               </text>
             </Show>
           </box>
@@ -843,7 +858,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                 }
                 attributes={confirm() ? TextAttributes.BOLD : undefined}
               >
-                Submit
+                提交
               </text>
             </box>
           </box>
@@ -871,10 +886,10 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                 fg={store.answers[external().key] === true ? theme.text.feedback.success.base : theme.text.muted}
               >
                 {store.answers[external().key] === true
-                  ? "✓ Acknowledged"
+                  ? "✓ 已确认完成"
                   : store.externalReady[external().key]
-                    ? "Complete the external action, then press enter to confirm."
-                    : "Open or copy the URL, complete the external action, then confirm."}
+                    ? "完成外部操作后，按 Enter 确认继续。"
+                    : "请打开或复制上方链接，完成操作后确认。"}
               </text>
             </box>
           )}
@@ -899,7 +914,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                     })
                   }}
                   initialValue={
-                    input() || formDisplayValue(answerField()!, store.answers[answerField()!.key], "(none)")
+                    input() || formDisplayValue(answerField()!, store.answers[answerField()!.key], "（无）")
                   }
                   placeholder={placeholder()}
                   placeholderColor={theme.text.muted}
@@ -959,7 +974,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                               </text>
                             </Show>
                             <text fg={active() ? theme.text.formfield.focused : theme.text.formfield.base}>
-                              {row.label}
+                              {localizeOptionLabel(row.label)}
                             </text>
                           </box>
                           <Show when={!multi()}>
@@ -1018,7 +1033,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                           fallback={
                             <>
                               <text fg={other() ? theme.text.formfield.focused : theme.text.formfield.base}>
-                                {input() || "Type your own answer"}
+                                {input() || "自定义输入…"}
                               </text>
                               <Show when={!multi() && customPicked()}>
                                 <text fg={theme.text.formfield.selected}>✓</text>
@@ -1040,7 +1055,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                               })
                             }}
                             initialValue={input()}
-                            placeholder="Type your own answer"
+                            placeholder="自定义输入…"
                             placeholderColor={theme.text.muted}
                             minHeight={1}
                             maxHeight={6}
@@ -1082,7 +1097,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                     return (
                       <box paddingLeft={1}>
                         <text>
-                          <span style={{ fg: theme.text.muted }}>{truncate(formLabel(item), 40)}:</span>{" "}
+                          <span style={{ fg: theme.text.muted }}>{truncate(formLabel(item), 40)}：</span>{" "}
                           <span
                             style={{
                               fg: acknowledged()
@@ -1090,20 +1105,20 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                                 : theme.text.feedback.error.base,
                             }}
                           >
-                            {acknowledged() ? "Acknowledged" : "(acknowledgement required)"}
+                            {acknowledged() ? "已确认" : "（需确认）"}
                           </span>
                         </text>
                       </box>
                     )
                   }
-                  const value = () => formDisplayValue(item, store.answers[item.key], "(none)")
+                  const value = () => localizeOptionLabel(formDisplayValue(item, store.answers[item.key], "（无）"))
                   const answered = () => store.answers[item.key] !== undefined
                   const missing = () => !answered() && item.required === true
                   const invalid = () => formValidateValue(item, store.answers[item.key])
                   return (
                     <box paddingLeft={1}>
                       <text>
-                        <span style={{ fg: theme.text.muted }}>{truncate(formLabel(item), 40)}:</span>{" "}
+                        <span style={{ fg: theme.text.muted }}>{truncate(formLabel(item), 40)}：</span>{" "}
                         <span
                           style={{
                             fg:
@@ -1114,7 +1129,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                                   : theme.text.muted,
                           }}
                         >
-                          {invalid() ?? (answered() ? value() : missing() ? "(required)" : "(not answered)")}
+                          {invalid() ?? (answered() ? value() : missing() ? "（必填）" : "（未填写）")}
                         </span>
                       </text>
                     </box>
@@ -1137,17 +1152,17 @@ export function FormPrompt(props: { form: FormWithLocation }) {
         <box flexDirection="row" gap={2}>
           <Show when={!single()}>
             <text fg={theme.text.base}>
-              {"⇆"} <span style={{ fg: theme.text.muted }}>tab</span>
+              {"⇆"} <span style={{ fg: theme.text.muted }}>切换</span>
             </text>
           </Show>
           <Show when={!confirm() && !textual() && !externalField() && !store.editing}>
             <text fg={theme.text.base}>
-              {"↑↓"} <span style={{ fg: theme.text.muted }}>select</span>
+              {"↑↓"} <span style={{ fg: theme.text.muted }}>选择</span>
             </text>
           </Show>
           <Show when={confirm() && reviewContentHeight() > reviewMaxHeight()}>
             <text fg={theme.text.base}>
-              {"↑↓"} <span style={{ fg: theme.text.muted }}>scroll</span>
+              {"↑↓"} <span style={{ fg: theme.text.muted }}>滚动</span>
             </text>
           </Show>
           <text
@@ -1162,11 +1177,11 @@ export function FormPrompt(props: { form: FormWithLocation }) {
           </text>
           <Show when={externalField()}>
             <text fg={theme.text.base} onMouseUp={copyExternal}>
-              c <span style={{ fg: theme.text.muted }}>copy</span>
+              c <span style={{ fg: theme.text.muted }}>复制</span>
             </text>
           </Show>
           <text fg={theme.text.base} onMouseUp={cancel}>
-            esc <span style={{ fg: theme.text.muted }}>{store.editing && !textual() ? "close" : "dismiss"}</span>
+            esc <span style={{ fg: theme.text.muted }}>{store.editing && !textual() ? "关闭" : "取消"}</span>
           </text>
         </box>
         <Show when={store.error}>

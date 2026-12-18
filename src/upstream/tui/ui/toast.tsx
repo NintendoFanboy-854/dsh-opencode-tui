@@ -40,14 +40,13 @@ function ToastSurface(props: {
       attributes={hovered() && props.toast.action ? TextAttributes.BOLD : undefined}
       fg={hovered() ? theme.text.action.primary.base : theme.text.muted}
     >
-      {props.toast.action ? `› ${props.toast.action.label}` : "x"}
+      {props.toast.action ? `› ${props.toast.action.label}` : "×"}
     </text>
   )
 
   return (
     <box
       position="absolute"
-      // Above the media viewer (2500) and below dialogs (3000).
       zIndex={2600}
       top={1}
       right={2}
@@ -58,7 +57,6 @@ function ToastSurface(props: {
       border={["left", "right"]}
       customBorderChars={SplitBorder.customBorderChars}
       renderAfter={function () {
-        // The host terminal draws its cursor above TUI cells, regardless of paint order.
         const cursor = renderer.getCursorState()
         const x = cursor.x - 1
         const y = cursor.y - 1
@@ -104,7 +102,7 @@ function ToastSurface(props: {
         </Show>
         <Show when={props.pending}>
           <text fg={theme.text.muted} marginTop={1}>
-            +{props.pending} more
+            还有 {props.pending} 条通知
           </text>
         </Show>
       </box>

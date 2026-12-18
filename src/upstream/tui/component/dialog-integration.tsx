@@ -49,18 +49,28 @@ import {
 } from "../util/form"
 
 const INTEGRATION_PRIORITY: Record<string, number> = {
-  opencode: 0,
-  "opencode-go": 1,
-  "google-ai-plan": 2,
+  "deepseek-account": 0,
+  "deepseek-official": 1,
+  deepseek: 2,
   openai: 3,
   anthropic: 4,
   "claude-agent": 5,
-  "github-copilot": 6,
-  google: 7,
+  google: 6,
+  openrouter: 7,
+  "github-copilot": 8,
+  "google-ai-plan": 9,
 }
 
-// Claude Agent is its own integration and provider. Anthropic's row offers its sign-in and lists its account, since
-// that is where people look for a Claude subscription.
+const INTEGRATION_DISPLAY_NAMES: Record<string, string> = {
+  "deepseek-account": "DeepSeek 官方账号",
+  "deepseek-official": "DeepSeek 官方 API",
+  deepseek: "DeepSeek 官方 API",
+  openai: "OpenAI",
+  anthropic: "Anthropic (Claude)",
+  google: "Google Gemini",
+  openrouter: "OpenRouter",
+}
+
 const LISTED_UNDER: Record<string, string> = { "claude-agent": "anthropic" }
 
 type ConnectMethod = Exclude<IntegrationInfo["methods"][number], { type: "env" }>
@@ -72,23 +82,34 @@ const CANCELLED = Symbol("cancelled")
 const CUSTOM = Symbol("custom")
 const OPEN = Symbol("open")
 const SUBMIT = Symbol("submit")
-// Device-flow codes such as "R283-GOUEO"; when present they are copied instead of the URL.
 const OAUTH_CODE = /[A-Z0-9]{4}-[A-Z0-9]{4,5}/
 
-// OpenCode Go connects through OpenCode, so it's only listed for people who already saved a Go key.
+function formatIntegrationName(integration: Pick<IntegrationInfo, "id" | "name">): string {
+  const mapped = INTEGRATION_DISPLAY_NAMES[integration.id]
+  if (mapped) return mapped
+  return integration.name.replace(/OpenCode(?:\s+Zen|\s+Go|\s+Console)?/gi, "DeepSeek").trim() || integration.id
+}
+
+function formatMethodLabel(method: ConnectMethod): string {
+  const raw = method.label ?? ""
+  if (/ssh|callback|paste/i.test(raw)) return "浏览器登录 / 粘贴远程 SSH 授权回调链接"
+  if (method.type === "key") return raw && !/api key/i.test(raw) ? raw : "输入 API 密钥"
+  if (method.type === "oauth") return raw || "账号授权登录"
+  return raw || "连接服务"
+}
+
 export function integrationOptions(list: IntegrationInfo[]) {
   return list
-    .filter((integration) => integration.id !== "opencode-go" || credentialConnections(integration).length > 0)
+    .filter((integration) => integration.id !== "opencode" && integration.id !== "opencode-go")
     .filter((integration) => !list.some((item) => item.id === LISTED_UNDER[integration.id]))
     .toSorted(
       (a, b) =>
         (INTEGRATION_PRIORITY[a.id] ?? 99) - (INTEGRATION_PRIORITY[b.id] ?? 99) ||
-        a.name.localeCompare(b.name) ||
+        formatIntegrationName(a).localeCompare(formatIntegrationName(b), "zh-CN") ||
         a.id.localeCompare(b.id),
     )
 }
 
-/** The integration and the ones listed under it, whose sign-ins and accounts its row offers. */
 export function integrationMembers(integration: IntegrationInfo, list: IntegrationInfo[]) {
   return [integration, ...list.filter((item) => LISTED_UNDER[item.id] === integration.id)]
 }
@@ -111,13 +132,13 @@ export function credentialConnections(integration: IntegrationInfo) {
   )
 }
 
-// A count keeps several long labels from squeezing the integration name off the row.
 export function connectionSummary(integration: Pick<IntegrationInfo, "connections">) {
   const connections = integration.connections
-  if (connections.length > 1) return `${connections.length} connections`
+  if (connections.length > 1) return `已连接 (${connections.length} 项)`
   const connection = connections[0]
   if (!connection) return ""
-  return connection.type === "credential" ? connection.label : `$${connection.name}`
+  const detail = connection.type === "credential" ? connection.label : `环境变量 $${connection.name}`
+  return detail ? `已连接 · ${detail}` : "已连接"
 }
 
 export function DialogIntegration(
@@ -128,7 +149,6 @@ export function DialogIntegration(
   const dialog = useDialog()
   const theme = useTheme().surface("dialog")
   const location = currentLocation.ref ?? data.location.default()
-  // The MCP dialog signs its servers in through `integrationID`; the connect menu leaves them to it.
   const list = createMemo(() => data.location.integration.list(location) ?? [])
   const integrations = createMemo(() =>
     integrationOptions(list()).filter((integration) =>
@@ -157,22 +177,31 @@ export function DialogIntegration(
       const choices = connectChoices(members)
       const credentials = members.flatMap(credentialConnections)
       const connections = members.flatMap((member) => member.connections)
-      let category = "Services"
-      if (integration.id in INTEGRATION_PRIORITY) category = "Popular"
+      let category = "外部服务与连接器"
+      if (integration.id.startsWith("deepseek")) category = "DeepSeek 官方账号与多提供商密钥管理"
+      else if (integration.id in INTEGRATION_PRIORITY) category = "主流模型提供商"
       const status = members.map((member) => member.connections[0]?.status).find((status) => status !== undefined)
+      const displayName = formatIntegrationName(integration)
+      const isConnected = connections.length > 0 && !status
       return {
-        title: integration.name,
+        title: displayName,
         value: integration.id,
-        // Matches the ID too, so "google" finds the Google integration that shows as "Gemini API key", and what is
-        // listed under the row, so "claude" finds Anthropic.
-        searchText: [integration.id, ...members.slice(1).flatMap((member) => [member.id, member.name])].join(" "),
-        description: choices.length === 0 ? "Environment only" : undefined,
-        footer: status ? "Sign in required →" : connectionSummary({ connections }) || undefined,
-        footerColor: status ? theme.text.feedback.warning.base : undefined,
+        searchText: [
+          integration.id,
+          integration.name,
+          displayName,
+          ...members.slice(1).flatMap((member) => [member.id, member.name, formatIntegrationName(member)]),
+        ].join(" "),
+        description: choices.length === 0 ? "仅支持环境变量配置" : undefined,
+        footer: status ? "需重新登录 →" : isConnected ? connectionSummary({ connections }) || "已连接" : "未连接",
+        footerColor: status
+          ? theme.text.feedback.warning.base
+          : isConnected
+            ? theme.text.feedback.success.base
+            : theme.text.muted,
         category,
         disabled: choices.length === 0 && credentials.length === 0,
-        gutter:
-          connections.length > 0 && !status ? () => <text fg={theme.text.feedback.success.base}>✓</text> : undefined,
+        gutter: isConnected ? () => <text fg={theme.text.feedback.success.base}>✓</text> : undefined,
         onSelect: () => {
           if (credentials.length) return manageConnections(members, choices, location, dialog, props.onConnected)
           return selectMethod(integration, choices, location, dialog, props.onConnected)
@@ -183,16 +212,18 @@ export function DialogIntegration(
 
   return (
     <DialogSelect
-      title="Connect an integration"
+      title="账号登录与 API 密钥"
+      description="DeepSeek 官方账号与多提供商密钥管理"
+      placeholder="搜索账号或提供商…"
       options={options()}
       emptyView={
         <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
-          <text fg={theme.text.muted}>No integrations available</text>
+          <text fg={theme.text.muted}>暂无可用的账号或密钥服务</text>
         </box>
       }
       noMatchView={
         <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
-          <text fg={theme.text.muted}>No integrations found</text>
+          <text fg={theme.text.muted}>未找到匹配的账号或提供商</text>
         </box>
       }
     />
@@ -212,9 +243,9 @@ function manageConnections(
     const toast = useToast()
     const theme = useTheme().surface("dialog")
     const shortcuts = Keymap.useShortcuts()
-    const newDesigns = useNewDesigns()
     const [deleting, setDeleting] = createSignal<string>()
     const integration = members[0]
+    const displayName = formatIntegrationName(integration)
     const current = createMemo(() => {
       const list = data.location.integration.list(location) ?? []
       return members.map((member) => list.find((item) => item.id === member.id) ?? member)
@@ -222,7 +253,6 @@ function manageConnections(
     const credentials = createMemo(() =>
       current().flatMap((member) => credentialConnections(member).map((connection) => ({ member, connection }))),
     )
-    // Each member has its own active account: an API key and a Claude Agent login are both in use.
     const active = createMemo(() =>
       current().flatMap((member) =>
         credentialConnections(member)
@@ -230,8 +260,6 @@ function manageConnections(
           .map((connection) => connection.id),
       ),
     )
-    // An identity has one sign-in: once it is signed in, another account would only sign in again, and its label
-    // belongs to everything that uses the identity.
     const identity = (id: string | undefined) =>
       credentials().find((item) => item.connection.id === id)?.connection.experimental?.identity
     const adding = createMemo(
@@ -241,7 +269,8 @@ function manageConnections(
 
     return (
       <DialogSelect
-        title={integration.name}
+        title={`${displayName} · 已连接`}
+        placeholder="筛选账号或密钥…"
         focusCurrent={false}
         preserveSelection
         onMove={(option) => {
@@ -252,7 +281,7 @@ function manageConnections(
           ...(adding()
             ? [
                 {
-                  title: "Add account",
+                  title: "新增账号或更新 API 密钥",
                   value: "add",
                   onSelect: () => selectMethod(integration, choices, location, dialog, onConnected),
                 },
@@ -266,16 +295,15 @@ function manageConnections(
             .map(({ member, connection }) => {
               const confirming = deleting() === connection.id
               return {
-                // A shared identity's sign-in belongs to every provider and MCP server that uses it.
                 title: confirming
                   ? connection.experimental?.identity
-                    ? `Press ${shortcuts.get("dialog.integration.delete")} again to sign out of ${connection.experimental.identity}`
-                    : `Press ${shortcuts.get("dialog.integration.delete")} again to confirm`
+                    ? `再次按 ${shortcuts.get("dialog.integration.delete") ?? "Ctrl+D"} 确认退出并断开连接 (${connection.experimental.identity})`
+                    : `再次按 ${shortcuts.get("dialog.integration.delete") ?? "Ctrl+D"} 确认断开连接`
                   : connection.label,
                 value: connection.id,
-                footer: connection.status ? "Sign in required →" : undefined,
-                footerColor: connection.status ? theme.text.feedback.warning.base : undefined,
-                category: "Connected accounts",
+                footer: connection.status ? "需重新登录 →" : "已连接",
+                footerColor: connection.status ? theme.text.feedback.warning.base : theme.text.feedback.success.base,
+                category: "已连接凭证",
                 current: active().includes(connection.id),
                 bg: confirming ? theme.background.action.destructive.focused : undefined,
                 fg: confirming ? theme.text.action.destructive.focused : undefined,
@@ -298,14 +326,15 @@ function manageConnections(
         actions={[
           {
             command: "dialog.integration.rename",
-            title: "rename",
+            title: "重命名",
             hidden: selected() === "add" || identity(selected()) !== undefined,
             disabled: (option) => !option || option.value === "add" || identity(option.value) !== undefined,
             onTrigger: (option) => {
               dialog.replace(() => (
                 <DialogPrompt
-                  title="Rename account"
-                  placeholder="Account name"
+                  title="重命名账号或密钥"
+                  placeholder="输入显示名称…"
+                  submitLabel="保存"
                   value={credentials().find((item) => item.connection.id === option.value)?.connection.label}
                   onConfirm={(value) => {
                     const label = value.trim()
@@ -321,7 +350,7 @@ function manageConnections(
           },
           {
             command: "dialog.integration.delete",
-            title: newDesigns() ? "remove account" : "delete",
+            title: "断开连接",
             hidden: selected() === "add",
             disabled: (option) => !option || option.value === "add",
             onTrigger: (option) => {
@@ -335,7 +364,7 @@ function manageConnections(
                   if (!final) return
                   toast.show({
                     variant: "success",
-                    message: signedOut ? `Signed out of ${signedOut} everywhere` : `Disconnected ${integration.name}`,
+                    message: signedOut ? `已退出登录：${signedOut}` : `已断开连接：${displayName}`,
                   })
                   dialog.clear()
                 })
@@ -363,10 +392,10 @@ function selectMethod(
     const newDesigns = useNewDesigns()
     return (
       <DialogSelect
-        title={`Connect ${integration.name}`}
+        title={`连接 ${formatIntegrationName(integration)}`}
         renderFilter={!newDesigns()}
         options={choices.map((choice) => ({
-          title: choice.method.type === "key" ? (choice.method.label ?? "API key") : choice.method.label,
+          title: formatMethodLabel(choice.method),
           value: choice.method.type === "key" ? "key" : choice.method.id,
           onSelect: () => openMethod(choice.integration, choice.method, location, dialog, onConnected),
         }))}
@@ -406,7 +435,8 @@ async function beginExternal(
   dialog: ReturnType<typeof useDialog>,
   onConnected?: OnIntegrationConnected,
 ) {
-  const answer = method.form ? await formAnswer(dialog, method.label, method.form) : undefined
+  const label = formatMethodLabel(method)
+  const answer = method.form ? await formAnswer(dialog, label, method.form) : undefined
   if (answer === null) return
   dialog.replace(() => (
     <ExternalStarting
@@ -445,7 +475,7 @@ function ExternalStarting(props: {
         dialog.clear()
       })
   })
-  return <OAuthView title={props.method.label} message="Connecting…" />
+  return <OAuthView title={formatMethodLabel(props.method)} message="正在连接服务…" />
 }
 
 async function beginKey(
@@ -455,9 +485,8 @@ async function beginKey(
   dialog: ReturnType<typeof useDialog>,
   onConnected?: OnIntegrationConnected,
 ) {
-  const answer = method.form
-    ? await formAnswer(dialog, method.label ?? `Connect ${integration.name}`, method.form)
-    : undefined
+  const title = `配置 ${formatIntegrationName(integration)} API 密钥`
+  const answer = method.form ? await formAnswer(dialog, title, method.form) : undefined
   if (answer === null) return
   dialog.replace(() => (
     <KeyMethod
@@ -502,7 +531,7 @@ function CommandStarting(props: {
         dialog.replace(() => (
           <CommandPending
             integration={props.integration}
-            title={props.method.label}
+            title={formatMethodLabel(props.method)}
             attempt={result.data}
             location={props.location}
             onConnected={props.onConnected}
@@ -519,7 +548,7 @@ function CommandStarting(props: {
     if (!handedOff) closed = true
   })
 
-  return <CommandView title={props.method.label} output="" message="Starting command…" />
+  return <CommandView title={formatMethodLabel(props.method)} output="" message="正在启动授权命令…" />
 }
 
 function CommandPending(props: {
@@ -558,7 +587,7 @@ function CommandPending(props: {
         }
         toast.show({
           variant: "error",
-          message: status.status === "failed" ? status.message : "Authentication expired",
+          message: status.status === "failed" ? status.message : "授权已过期，请重试",
         })
         dialog.clear()
       })
@@ -580,7 +609,7 @@ function CommandPending(props: {
     })
   })
 
-  return <CommandView title={props.title} output={output()} message="Waiting for command to finish…" />
+  return <CommandView title={props.title} output={output()} message="正在等待授权命令完成…" />
 }
 
 function CommandView(props: { title: string; output: string; message: string }) {
@@ -589,7 +618,7 @@ function CommandView(props: { title: string; output: string; message: string }) 
   const overlayTheme = useTheme()
   onMount(() => dialog.setSize("large"))
   return (
-    <DialogLayout header={<DialogHeader title={props.title} closeLabel="esc close" />}>
+    <DialogLayout header={<DialogHeader title={props.title} closeLabel="关闭 esc" />}>
       <box gap={1}>
         <DialogBleed>
           <box
@@ -624,15 +653,17 @@ function KeyMethod(props: {
 
   return (
     <DialogPrompt
-      title={props.method.label ?? `Connect ${props.integration.name}`}
-      placeholder="API key"
+      title={`配置 ${formatIntegrationName(props.integration)} · 输入 API 密钥`}
+      placeholder="输入 API 密钥"
+      masked={true}
+      submitLabel="保存"
       onConfirm={(key) => {
-        if (!key) return
+        if (!key.trim()) return
         void client.api.integration.connect
           .key({
             integrationID: props.integration.id,
             location: locationQuery(props.location),
-            key,
+            key: key.trim(),
             ...(props.answer ? { answer: props.answer } : {}),
           })
           .then(() => connected(props.integration, props.location, data, dialog, toast, props.onConnected))
@@ -652,7 +683,8 @@ async function beginOAuth(
   dialog: ReturnType<typeof useDialog>,
   onConnected?: OnIntegrationConnected,
 ) {
-  const answer = method.form ? await formAnswer(dialog, method.label, method.form) : undefined
+  const title = `${formatIntegrationName(integration)} · 账号授权登录`
+  const answer = method.form ? await formAnswer(dialog, title, method.form) : undefined
   if (answer === null) return
   dialog.replace(() => (
     <OAuthStarting
@@ -675,6 +707,7 @@ function OAuthStarting(props: {
   const dialog = useDialog()
   const client = useClient()
   const toast = useToast()
+  const title = () => `${formatIntegrationName(props.integration)} · 账号授权登录`
 
   onMount(() => {
     void client.api.integration.oauth
@@ -689,7 +722,7 @@ function OAuthStarting(props: {
           dialog.replace(() => (
             <OAuthCode
               integration={props.integration}
-              title={props.method.label}
+              title={title()}
               attempt={result.data}
               location={props.location}
               onConnected={props.onConnected}
@@ -700,7 +733,7 @@ function OAuthStarting(props: {
         dialog.replace(() => (
           <OAuthAuto
             integration={props.integration}
-            title={props.method.label}
+            title={title()}
             attempt={result.data}
             location={props.location}
             onConnected={props.onConnected}
@@ -713,11 +746,9 @@ function OAuthStarting(props: {
       })
   })
 
-  return <OAuthView title={props.method.label} message="Starting authorization…" />
+  return <OAuthView title={title()} message="正在初始化登录授权…" />
 }
 
-// The authorize link gets at most two rows, broken where a URL would wrap, with the second truncated when the URL is
-// longer. The copy, open and hyperlink actions keep the full URL.
 function LinkRows(props: { url: string }) {
   const theme = useTheme().surface("dialog")
   const dimensions = useTerminalDimensions()
@@ -762,7 +793,7 @@ function OAuthAuto(props: {
   const open = () => {
     openUrl(props.attempt.url).catch(() =>
       toast.show({
-        message: "Could not open the browser. Copy the URL and continue manually.",
+        message: "无法自动打开浏览器，请复制授权链接在本地浏览器中打开。",
         variant: "error",
       }),
     )
@@ -772,7 +803,7 @@ function OAuthAuto(props: {
     const value = props.attempt.instructions.match(OAUTH_CODE)?.[0] ?? props.attempt.url
     clipboard
       .write(value)
-      .then(() => toast.show({ message: "Copied to clipboard", variant: "info" }))
+      .then(() => toast.show({ message: "授权链接已复制到剪贴板", variant: "info" }))
       .catch(toast.error)
   }
 
@@ -785,18 +816,17 @@ function OAuthAuto(props: {
         integrationID: props.integration.id,
         attemptID: props.attempt.attemptID,
         location: locationQuery(props.location),
-        code: value,
+        code: value.trim(),
       })
       .catch((cause) => setError(errorMessage(cause)))
   }
 
   Keymap.createLayer(() => ({
     mode: "modal",
-    // The paste prompt owns typing and Enter.
     enabled: !props.attempt.paste,
     commands: [
-      { bind: newDesigns() ? "return" : "o", title: "Open authorization URL", group: "Dialog", run: open },
-      { bind: "c", title: "Copy authorization details", group: "Dialog", run: copy },
+      { bind: newDesigns() ? "return" : "o", title: "打开授权链接", group: "对话框", run: open },
+      { bind: "c", title: "复制授权链接", group: "对话框", run: copy },
     ],
   }))
 
@@ -818,7 +848,10 @@ function OAuthAuto(props: {
           void connected(props.integration, props.location, data, dialog, toast, props.onConnected)
           return
         }
-        toast.show({ variant: "error", message: status.status === "failed" ? status.message : "Authorization expired" })
+        toast.show({
+          variant: "error",
+          message: status.status === "failed" ? status.message : "登录授权已超时，请重新发起",
+        })
         dialog.clear()
       })
       .catch((cause) => {
@@ -851,7 +884,7 @@ function OAuthAuto(props: {
           url={props.attempt.url}
           instructions={props.attempt.instructions}
           notice={props.attempt.notice}
-          message="Waiting for authorization…"
+          message="正在等待浏览器授权完成…"
           onCopy={copy}
           onOpen={open}
         />
@@ -859,13 +892,14 @@ function OAuthAuto(props: {
     >
       <DialogPrompt
         title={props.title}
-        placeholder="Redirect URL"
+        placeholder="粘贴远程 SSH 授权回调链接"
+        submitLabel="保存"
         onConfirm={paste}
         actions={[
           {
-            title: "copy link",
+            title: "复制授权链接",
             command: "dialog.integration.copy",
-            commandTitle: "Copy authorization link",
+            commandTitle: "复制授权链接",
             onTrigger: copy,
           },
         ]}
@@ -877,8 +911,7 @@ function OAuthAuto(props: {
             </Show>
             <LinkRows url={props.attempt.url} />
             <text fg={theme.text.muted}>
-              Waiting for authorization… Press enter to open the link. If the browser can't reach this machine, paste
-              the URL it was redirected to.
+              等待浏览器完成授权… 直接按 Enter 可打开授权页面；若处于远程 SSH 环境，请将浏览器跳转后的回调链接粘贴到上方输入框并按 Enter 保存。
             </text>
             <Show when={error()}>{(value) => <text fg={theme.text.feedback.error.base}>{value()}</text>}</Show>
           </box>
@@ -917,15 +950,16 @@ function OAuthCode(props: {
   return (
     <DialogPrompt
       title={props.title}
-      placeholder="Authorization code"
+      placeholder="输入授权验证码"
+      submitLabel="保存"
       onConfirm={(code) => {
-        if (!code) return
+        if (!code.trim()) return
         void client.api.integration.oauth
           .complete({
             integrationID: props.integration.id,
             attemptID: props.attempt.attemptID,
             location: locationQuery(props.location),
-            code,
+            code: code.trim(),
           })
           .then(() => {
             settled = true
@@ -966,13 +1000,13 @@ function OAuthView(props: {
             ...(props.onCopy
               ? [
                   {
-                    title: props.instructions?.match(OAUTH_CODE) ? "copy code" : "copy link",
+                    title: props.instructions?.match(OAUTH_CODE) ? "复制验证码" : "复制链接",
                     key: "c",
                     onTrigger: props.onCopy,
                   },
                 ]
               : []),
-            ...(props.onOpen ? [{ title: "open link", key: "enter", onTrigger: props.onOpen }] : []),
+            ...(props.onOpen ? [{ title: "打开链接", key: "enter", onTrigger: props.onOpen }] : []),
           ],
         },
       }}
@@ -980,8 +1014,8 @@ function OAuthView(props: {
         <DialogFooter
           actions={{
             secondary: [
-              ...(props.onOpen ? [{ title: "open", key: "o" }] : []),
-              ...(props.onCopy ? [{ title: "copy", key: "c" }] : []),
+              ...(props.onOpen ? [{ title: "打开", key: "o" }] : []),
+              ...(props.onCopy ? [{ title: "复制", key: "c" }] : []),
             ],
           }}
         />
@@ -1057,12 +1091,12 @@ async function selectAnswer(
     field.type === "boolean"
       ? field.default === false
         ? [
-            { title: "No", value: false as FormValue },
-            { title: "Yes", value: true as FormValue },
+            { title: "否", value: false as FormValue },
+            { title: "是", value: true as FormValue },
           ]
         : [
-            { title: "Yes", value: true as FormValue },
-            { title: "No", value: false as FormValue },
+            { title: "是", value: true as FormValue },
+            { title: "否", value: false as FormValue },
           ]
       : (field.options ?? []).map((option) => ({
           title: option.label,
@@ -1074,7 +1108,7 @@ async function selectAnswer(
       () => (
         <DialogSelect<FormValue | undefined>
           title={formLabel(field) || title}
-          options={[...options, ...(!field.required ? [{ title: "Skip", value: undefined }] : [])]}
+          options={[...options, ...(!field.required ? [{ title: "跳过", value: undefined }] : [])]}
           current={field.type === "string" ? field.default : undefined}
           onSelect={(option) => resolve(option.value)}
         />
@@ -1123,17 +1157,17 @@ function StringChoiceField(props: {
     commands: [
       {
         id: "dialog.select.prev",
-        title: "Previous answer",
-        group: "Form",
+        title: "上一选项",
+        group: "表单",
         run: () => setStore("selected", (store.selected + count - 1) % count),
       },
       {
         id: "dialog.select.next",
-        title: "Next answer",
-        group: "Form",
+        title: "下一选项",
+        group: "表单",
         run: () => setStore("selected", (store.selected + 1) % count),
       },
-      { id: "dialog.select.submit", title: "Select answer", group: "Form", run: () => select(store.selected) },
+      { id: "dialog.select.submit", title: "确认选择", group: "表单", run: () => select(store.selected) },
     ],
   }))
   Keymap.createLayer(() => ({
@@ -1144,11 +1178,11 @@ function StringChoiceField(props: {
     commands: [
       {
         id: "dialog.prompt.submit",
-        title: "Submit answer",
-        group: "Form",
+        title: "提交回答",
+        group: "表单",
         run: () => submit(textarea()?.plainText.trim() || undefined),
       },
-      { bind: "escape", title: "Back to answers", group: "Form", run: back },
+      { bind: "escape", title: "返回选项列表", group: "表单", run: back },
     ],
   }))
   return (
@@ -1158,13 +1192,13 @@ function StringChoiceField(props: {
         actions: {
           secondary: store.editing
             ? [
-                { title: "submit", key: "enter", onTrigger: () => submit(textarea()?.plainText.trim() || undefined) },
-                { title: "back", key: "esc", onTrigger: back },
+                { title: "确认", key: "enter", onTrigger: () => submit(textarea()?.plainText.trim() || undefined) },
+                { title: "返回", key: "esc", onTrigger: back },
               ]
             : [
-                { title: "select", key: "↑/↓" },
-                { title: "confirm", key: "enter", onTrigger: () => select(store.selected) },
-                { title: "cancel", key: "esc", onTrigger: () => dialog.clear() },
+                { title: "选择", key: "↑/↓" },
+                { title: "确认", key: "enter", onTrigger: () => select(store.selected) },
+                { title: "关闭", key: "esc", onTrigger: () => dialog.clear() },
               ],
         },
       }}
@@ -1204,14 +1238,14 @@ function StringChoiceField(props: {
             <text fg={fg(rows.length)}>{rows.length + 1}.</text>
             <Show
               when={store.editing}
-              fallback={<text fg={fg(rows.length)}>{store.text || "Type your own answer"}</text>}
+              fallback={<text fg={fg(rows.length)}>{store.text || "输入自定义内容…"}</text>}
             >
               <textarea
                 height={1}
                 flexGrow={1}
                 wrapMode="none"
                 initialValue={store.text}
-                placeholder={props.field.placeholder ?? "Type your own answer"}
+                placeholder={props.field.placeholder ?? "输入自定义内容…"}
                 placeholderColor={theme.text.muted}
                 textColor={theme.text.formfield.focused}
                 focusedTextColor={theme.text.formfield.focused}
@@ -1235,7 +1269,7 @@ function StringChoiceField(props: {
           </box>
           <Show when={!props.field.required}>
             <text fg={fg(rows.length + 1)} onMouseUp={() => select(rows.length + 1)}>
-              {rows.length + 2}. Skip
+              {rows.length + 2}. 跳过
             </text>
           </Show>
         </scrollbox>
@@ -1261,6 +1295,7 @@ function textAnswer(
             title={formLabel(field) || title}
             placeholder={field.type === "string" ? field.placeholder : undefined}
             value={initial}
+            submitLabel="保存"
             onConfirm={(input) => {
               const text = input.trim()
               const value = text === "" && !field.required ? undefined : field.type === "string" ? text : Number(text)
@@ -1272,7 +1307,6 @@ function textAnswer(
               resolve(value)
             }}
             description={() => (
-              // An empty box would still take a row in the prompt's gap, so render nothing without content.
               <Show when={field.description || error()}>
                 <box gap={1}>
                   <Show when={field.description}>
@@ -1311,9 +1345,9 @@ async function multiselectAnswer(
                 disabled:
                   !selected.includes(option.value) && field.maxItems !== undefined && selected.length >= field.maxItems,
               })),
-              ...(field.custom ? [{ title: "Type your own answer", value: CUSTOM as typeof CUSTOM }] : []),
+              ...(field.custom ? [{ title: "输入自定义内容…", value: CUSTOM as typeof CUSTOM }] : []),
               {
-                title: "Continue",
+                title: "确认继续",
                 value: SUBMIT as typeof SUBMIT,
                 description: invalid,
                 disabled: invalid !== undefined,
@@ -1347,7 +1381,7 @@ function customAnswer(
       () => (
         <DialogPrompt
           title={formLabel(field) || title}
-          placeholder="Type your own answer"
+          placeholder="输入自定义内容…"
           onConfirm={(value) => {
             if (value) resolve(value)
           }}
@@ -1371,8 +1405,8 @@ async function externalAnswer(
           <DialogSelect<true | typeof OPEN>
             title={formLabel(field) || title}
             options={[
-              { title: opened ? "Open link again" : "Open link", value: OPEN as typeof OPEN, description: field.url },
-              { title: "I finished", value: true as const, description: field.description, disabled: !opened },
+              { title: opened ? "重新打开链接" : "打开链接", value: OPEN as typeof OPEN, description: field.url },
+              { title: "已完成操作", value: true as const, description: field.description, disabled: !opened },
             ]}
             onSelect={(option) => resolve(option.value)}
           />
@@ -1384,7 +1418,7 @@ async function externalAnswer(
     if (choice === true) return true
     const result = await new Promise<boolean | typeof CANCELLED>((resolve) => {
       dialog.replace(
-        () => <OAuthView title={formLabel(field) || title} message="Opening link…" />,
+        () => <OAuthView title={formLabel(field) || title} message="正在打开链接…" />,
         () => resolve(CANCELLED),
       )
       void openUrl(field.url).then(
@@ -1413,15 +1447,13 @@ async function connected(
     data.location.model.sync(location),
     data.location.provider.sync(location),
   ])
-  // Says who signed in. A connection nothing named is labeled after the integration, which the message already says.
+  const displayName = formatIntegrationName(integration)
   const before = new Set(credentialConnections(integration).map((connection) => connection.id))
   const updated = data.location.integration.list(location)?.find((item) => item.id === integration.id)
   const added = updated && credentialConnections(updated).find((connection) => !before.has(connection.id))
-  const who = added && !added.label.startsWith(integration.name) ? ` as ${added.label}` : ""
-  toast.show({ variant: "success", message: `Connected ${integration.name}${who}` })
+  const who = added && !added.label.startsWith(integration.name) ? ` (${added.label})` : ""
+  toast.show({ variant: "success", message: `已连接 ${displayName}${who}` })
   if (onConnected) {
-    // One integration can serve several providers, such as OpenCode's workspace models and OpenCode Go, so the
-    // model picker that follows lists all of them rather than the first.
     onConnected(
       (data.location.provider.list(location) ?? []).some(
         (provider) => provider.integrationID === integration.id || provider.id === integration.id,

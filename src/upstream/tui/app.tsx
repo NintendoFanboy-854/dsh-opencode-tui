@@ -1,4 +1,3 @@
-import { existsSync } from "fs"
 import path from "path"
 import { render, useRenderer } from "@opentui/solid"
 import { useTerminalDimensions } from "./util/terminal-dimensions"
@@ -44,7 +43,6 @@ import {
   TuiStartupProvider,
   TuiTerminalEnvironmentProvider,
   useTuiApp,
-  useTuiPaths,
   useTuiStartup,
   useTuiTerminalEnvironment,
   type TuiApp,
@@ -71,10 +69,6 @@ import { DialogMcp } from "./component/dialog-mcp"
 import { DialogUsage } from "./component/usage"
 import { DialogStatus } from "./component/dialog-status"
 import { DialogConfig } from "./component/dialog-config"
-import { DialogDebug } from "./component/dialog-debug"
-import { DialogPair } from "./component/dialog-pair"
-import { DialogHighlights } from "./component/dialog-highlights"
-import { claim } from "./util/highlights"
 import { DialogThemeList } from "./component/dialog-theme-list"
 import { DialogHelp } from "./ui/dialog-help"
 import { DialogAgent } from "./component/dialog-agent"
@@ -99,7 +93,7 @@ import { openUrl } from "@opencode/util/open"
 import { PromptRefProvider, usePromptRef } from "./context/prompt"
 import { Config, ConfigProvider, useConfig } from "./config"
 import { newSessionLocation } from "./config/new-session-location"
-import { UpdateNotificationProvider, useUpdateNotification, type UpdateSource } from "./context/update-notification"
+import { UpdateNotificationProvider, type UpdateSource } from "./context/update-notification"
 import { PluginProvider, usePlugin, type PackageSource } from "./plugin/context"
 import { localPluginDirectories } from "./plugin/discovery"
 import { PluginRoute, Slot } from "./plugin/render"
@@ -169,11 +163,7 @@ const appBindingCommands = [
   "provider.connect",
   "opencode.settings",
   "opencode.status",
-  "opencode.update",
-  "server.pair",
-  "service.restart",
   "location.reload",
-  "opencode.debug",
   "theme.switch",
   "theme.switch_mode",
   "theme.mode.lock",
@@ -184,7 +174,6 @@ const appBindingCommands = [
   "app.console",
   "terminal.title.toggle",
   "app.toggle.animations",
-  "app.toggle.file_context",
   "app.toggle.diffwrap",
   "app.toggle.paste_summary",
 ] as const
@@ -524,7 +513,6 @@ function App() {
   const event = useEvent()
   const client = useClient()
   const toast = useToast()
-  const updater = useUpdateNotification()
   const theme = useTheme()
   const { mode, supports, setMode, locked, lock, unlock, afterPaint } = useThemes()
   const data = useData()
@@ -536,8 +524,7 @@ function App() {
   const terminalEnvironment = useTuiTerminalEnvironment()
   let paletteTimer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
-  // OpenTUI draws Markdown prose natively, so the first thought or code fence would start the tree-sitter worker
-  // and load the markdown grammars itself. Do that once the first frame is out, off the main thread.
+  // Preload Markdown tree-sitter parsers off the critical first-paint path.
   const warmHighlighter = async () => {
     if (disposed) return
     const client = getTreeSitterClient()
@@ -548,7 +535,6 @@ function App() {
     }
   }
   const afterFrame = () => {
-    // The native writer can still be flushing the frame when FRAME fires. Keep OSC probes behind visible app output.
     paletteTimer = setTimeout(() => {
       afterPaint()
       warmHighlighter().catch(() => {})
@@ -587,9 +573,6 @@ function App() {
     },
   })
   const [openSessions, setOpenSessions] = createSignal<SessionInfo[]>([])
-  // Toast once when an MCP server enters a failed or needs-auth state so the user knows to act,
-  // without having to open the status panel. Tracking the last alerted status avoids re-toasting
-  // the same problem on every refresh while still re-alerting if the state changes.
   const mcpAlerted: Record<string, string> = {}
   createEffect(() => {
     for (const server of data.location.mcp.server.list() ?? []) {
@@ -603,16 +586,16 @@ function App() {
       if (status.status === "needs_auth")
         toast.show({
           variant: "warning",
-          title: "MCP server needs authentication",
-          message: `Connect "${server.name}" to use its tools.`,
-          action: { label: "Open MCP servers", run: () => keymap.dispatch("mcp.list") },
+          title: "MCP 服务需要认证",
+          message: `请连接“${server.name}”以启用其工具。`,
+          action: { label: "打开 MCP 服务管理", run: () => keymap.dispatch("mcp.list") },
         })
       else
         toast.show({
           variant: "error",
-          title: `MCP server failed: ${server.name}`,
-          message: "Run /mcps to view details.",
-          action: { label: "Open MCP servers", run: () => keymap.dispatch("mcp.list") },
+          title: `MCP 服务异常：${server.name}`,
+          message: "输入 /mcp 查看详情。",
+          action: { label: "打开 MCP 服务管理", run: () => keymap.dispatch("mcp.list") },
         })
     }
   })
@@ -620,7 +603,6 @@ function App() {
   const copyOnSelectEnabled = () =>
     (config.data.terminal?.copy ?? (process.platform === "win32" ? "manual" : "select")) === "select"
 
-  // Selection copy/dismiss must precede both app bindings and the terminal pane's raw key forwarding.
   const offSelectionKeys = keymap.intercept(
     "key",
     ({ event }) => {
@@ -632,13 +614,12 @@ function App() {
     offSelectionKeys()
   })
 
-  // Wire up console copy-to-clipboard via opentui's onCopySelection callback
   renderer.console.onCopySelection = async (text: string) => {
     if (!text || text.length === 0) return
 
     await clipboard
       .write(text)
-      .then(() => toast.show({ message: "Copied to clipboard", variant: "info" }))
+      .then(() => toast.show({ message: "已复制到剪贴板", variant: "info" }))
       .catch(toast.error)
 
     renderer.clearSelection()
@@ -655,7 +636,6 @@ function App() {
   const tabsVisible = () => tabsAvailable() && !fullscreenPanel()
   const verticalTabsVisible = () => tabsVisible() && tabsVertical()
 
-  // Measure the prospective split layout, even while full-screen hides the tabs.
   createEffect(() => panels.setWidth(dimensions().width - (tabsAvailable() && tabsVertical() ? tabsResize.size() : 0)))
   createEffect(() => {
     const current = panels.current()
@@ -675,23 +655,23 @@ function App() {
     if (!terminalTitleEnabled()) return
 
     if (route.data.type === "home") {
-      setTerminalTitle(renderer, "OpenCode")
+      setTerminalTitle(renderer, "DeepSeek")
       return
     }
 
     if (route.data.type === "session") {
       const title = session?.title
       if (!title || isFallbackTitle(title)) {
-        setTerminalTitle(renderer, "OpenCode")
+        setTerminalTitle(renderer, "DeepSeek")
         return
       }
 
-      setTerminalTitle(renderer, `OC | ${title.length > 40 ? title.slice(0, 37) + "…" : title}`)
+      setTerminalTitle(renderer, `DeepSeek | ${title.length > 40 ? title.slice(0, 37) + "…" : title}`)
       return
     }
 
     if (route.data.type === "plugin") {
-      setTerminalTitle(renderer, `OC | ${route.data.name}`)
+      setTerminalTitle(renderer, `DeepSeek | ${route.data.name}`)
     }
   })
 
@@ -706,7 +686,7 @@ function App() {
         if (!providerID || !modelID)
           return toast.show({
             variant: "warning",
-            message: `Invalid model format: ${args.model}`,
+            message: `模型格式无效：${args.model}`,
             duration: 3000,
           })
         local.model.set({ providerID, modelID }, { recent: true })
@@ -760,37 +740,13 @@ function App() {
       .catch(toast.error)
   })
 
-  // Opens the release highlights once after an update, but only into an idle home screen during startup.
-  const storage = useStorage()
-  const paths = useTuiPaths()
-  let highlighted = false
-  createEffect(() => {
-    if (highlighted || !plugins.ready() || client.connection.status() !== "connected") return
-    highlighted = true
-    const items = app.highlights ?? []
-    if (config.data.highlights === false) return
-    if (route.data.type !== "home" || dialog.stack.length > 0 || promptRef.current?.current.text) return
-    if (args.prompt || args.continue || args.sessionID || args.newSessionID) return
-    if (process.env.OPENCODE_DRIVE || process.env.OPENCODE_STORY || process.env.OPENCODE_ROUTE) return
-    void claim(storage, {
-      version: app.version,
-      count: items.length,
-      history: existsSync(path.join(paths.state, "prompt-history.jsonl")),
-    })
-      .then((show) => {
-        if (show && dialog.stack.length === 0)
-          dialog.replace(() => <DialogHighlights version={app.version} items={items} />)
-      })
-      .catch(toast.error)
-  })
-
   const connected = useConnected()
   const appCommands = createMemo(() =>
     [
       {
         name: COMMAND_PALETTE_COMMAND,
-        title: "Show command palette",
-        category: "System",
+        title: "打开命令面板",
+        category: "系统",
         palette: undefined,
         run: () => {
           dialog.replace(() => <CommandPaletteDialog />)
@@ -798,20 +754,20 @@ function App() {
       },
       {
         name: "session.list",
-        title: "Switch session",
-        category: "Session",
+        title: "历史会话列表",
+        category: "会话",
         suggested: data.session.list().length > 0,
-        slash: { name: "sessions", aliases: ["resume", "continue"] },
+        slash: { name: "sessions", aliases: ["session", "resume", "continue", "会话"] },
         run: () => {
           dialog.replace(() => <DialogSessionList />)
         },
       },
       {
         name: "session.new",
-        title: "New session",
+        title: "新建会话",
         suggested: route.data.type === "session",
-        category: "Session",
-        slash: { name: "new" },
+        category: "会话",
+        slash: { name: "new", aliases: ["clear", "reset", "新建", "清空"] },
         run: () => {
           const model = local.model.current()
           const agent = local.agent.current()
@@ -819,33 +775,6 @@ function App() {
             route.data.type === "session"
               ? (data.session.get(route.data.sessionID)?.location ?? location.ref)
               : undefined
-          route.navigate({
-            type: "home",
-            location: newSessionLocation(
-              config.data.session.new_location,
-              data.location.default().directory,
-              current,
-              location.error?.location,
-            ),
-          })
-          if (agent) local.agent.set(agent.id)
-          if (model) local.model.set(model)
-          dialog.clear()
-        },
-      },
-      {
-        name: "session.clear",
-        title: "Clear session",
-        category: "Session",
-        slash: { name: "clear" },
-        run: () => {
-          const model = local.model.current()
-          const agent = local.agent.current()
-          const current =
-            route.data.type === "session"
-              ? (data.session.get(route.data.sessionID)?.location ?? location.ref)
-              : undefined
-          sessionTabs.close()
           route.navigate({
             type: "home",
             location: newSessionLocation(
@@ -862,9 +791,9 @@ function App() {
       },
       {
         name: "open.menu",
-        title: "Open session or project",
-        category: "Session",
-        slash: { name: "open", aliases: ["projects", "project"] },
+        title: "切换会话或工作目录",
+        category: "会话",
+        palette: undefined,
         run: () => {
           if (dialog.key === DialogOpenKey) return
           dialog.replace(() => <DialogOpen sessions={openSessions()} onLoad={setOpenSessions} />, undefined, {
@@ -875,80 +804,80 @@ function App() {
       },
       ...Array.from({ length: 9 }, (_, i) => ({
         name: `session.quick_switch.${i + 1}`,
-        title: `Switch to session in quick slot ${i + 1}`,
-        category: "Session",
+        title: `切换至快捷会话槽位 ${i + 1}`,
+        category: "会话",
         palette: undefined,
         enabled: () => !sessionTabs.enabled(),
         run: () => local.session.quickSwitch(i + 1),
       })),
       {
         name: "session.tab.next",
-        title: "Next tab",
-        category: "Session",
+        title: "下一个会话标签页",
+        category: "会话",
         palette: undefined,
         enabled: sessionTabs.enabled,
         run: () => sessionTabs.cycle(1),
       },
       {
         name: "session.tab.previous",
-        title: "Previous tab",
-        category: "Session",
+        title: "上一个会话标签页",
+        category: "会话",
         palette: undefined,
         enabled: sessionTabs.enabled,
         run: () => sessionTabs.cycle(-1),
       },
       {
         name: "session.tab.next_unread",
-        title: "Next unread tab",
-        category: "Session",
+        title: "下一个未读标签页",
+        category: "会话",
         palette: undefined,
         enabled: sessionTabs.enabled,
         run: () => sessionTabs.cycleUnread(1),
       },
       {
         name: "session.tab.previous_unread",
-        title: "Previous unread tab",
-        category: "Session",
+        title: "上一个未读标签页",
+        category: "会话",
         palette: undefined,
         enabled: sessionTabs.enabled,
         run: () => sessionTabs.cycleUnread(-1),
       },
       {
         name: "session.tab.close",
-        title: "Close tab",
-        category: "Session",
+        title: "关闭当前标签页",
+        category: "会话",
         enabled: sessionTabs.enabled,
         run: () => sessionTabs.close(),
       },
       {
         name: "session.tab.reopen",
-        title: "Reopen closed tab",
-        category: "Session",
+        title: "重新打开已关闭标签页",
+        category: "会话",
         enabled: sessionTabs.enabled,
         run: () => sessionTabs.reopen(),
       },
       ...Array.from({ length: 10 }, (_, i) => ({
         name: `session.tab.select.${i + 1}`,
-        title: `Switch to tab ${i + 1}`,
-        category: "Session",
+        title: `切换至标签页 ${i + 1}`,
+        category: "会话",
         palette: undefined,
         enabled: sessionTabs.enabled,
         run: () => sessionTabs.selectIndex(i),
       })),
       {
         name: "model.list",
-        title: "Switch model",
+        title: "切换模型",
         suggested: true,
-        category: "Agent",
-        slash: { name: "models" },
+        category: "账号与模型",
+        slash: { name: "model", aliases: ["models", "模型"] },
         run: () => {
           dialog.replace(() => <DialogModel />)
         },
       },
       {
         name: "model.cycle_recent",
-        title: "Model cycle",
-        category: "Agent",
+        title: "切换最近使用模型",
+        category: "账号与模型",
         palette: undefined,
         run: () => {
           local.model.cycle(1)
@@ -956,8 +885,8 @@ function App() {
       },
       {
         name: "model.cycle_recent_reverse",
-        title: "Model cycle reverse",
-        category: "Agent",
+        title: "反向切换最近使用模型",
+        category: "账号与模型",
         palette: undefined,
         run: () => {
           local.model.cycle(-1)
@@ -965,8 +894,8 @@ function App() {
       },
       {
         name: "model.cycle_favorite",
-        title: "Favorite cycle",
-        category: "Agent",
+        title: "切换收藏模型",
+        category: "账号与模型",
         palette: undefined,
         run: () => {
           local.model.cycleFavorite(1)
@@ -974,8 +903,8 @@ function App() {
       },
       {
         name: "model.cycle_favorite_reverse",
-        title: "Favorite cycle reverse",
-        category: "Agent",
+        title: "反向切换收藏模型",
+        category: "账号与模型",
         palette: undefined,
         run: () => {
           local.model.cycleFavorite(-1)
@@ -983,35 +912,35 @@ function App() {
       },
       {
         name: "agent.list",
-        title: "Switch agent",
-        category: "Agent",
-        slash: { name: "agents" },
+        title: "切换协作模式（构建 / 规划）",
+        category: "代理与推理",
+        slash: { name: "agent", aliases: ["agents", "mode", "模式"] },
         run: () => {
           dialog.replace(() => <DialogAgent />)
         },
       },
       {
         name: "usage.show",
-        title: "View usage",
-        category: "Agent",
-        slash: { name: "usage" },
+        title: "用量与上下文统计",
+        category: "账号与模型",
+        slash: { name: "usage", aliases: ["stats"] },
         run: () => {
           dialog.replace(() => <DialogUsage />)
         },
       },
       {
         name: "mcp.list",
-        title: "MCP servers",
-        category: "Agent",
-        slash: { name: "mcps" },
+        title: "MCP 服务管理",
+        category: "工具与扩展",
+        slash: { name: "mcp", aliases: ["mcps"] },
         run: () => {
           dialog.replace(() => <DialogMcp />)
         },
       },
       {
         name: "agent.cycle",
-        title: "Agent cycle",
-        category: "Agent",
+        title: "循环切换协作模式",
+        category: "代理与推理",
         palette: undefined,
         run: () => {
           local.agent.move(1)
@@ -1019,23 +948,24 @@ function App() {
       },
       {
         name: "variant.cycle",
-        title: "Variant cycle",
-        category: "Agent",
+        title: "循环切换推理强度",
+        category: "代理与推理",
+        palette: undefined,
         run: () => {
           local.model.variant.cycle()
         },
       },
       {
         name: "variant.list",
-        title: "Switch model variant",
-        category: "Agent",
+        title: "切换推理强度",
+        category: "代理与推理",
         palette: local.model.variant.list().length === 0 ? undefined : (true as const),
-        slash: { name: "variants", aliases: ["thinking", "effort"] },
+        slash: { name: "effort", aliases: ["variants", "thinking", "推理"] },
         run: () => {
           if (local.model.variant.list().length === 0) {
             return toast.show({
-              title: "No variants available",
-              message: "The current model does not support any variants.",
+              title: "当前模型无推理档位",
+              message: "所选模型不支持切换推理强度档位。",
               variant: "info",
             })
           }
@@ -1044,8 +974,8 @@ function App() {
       },
       {
         name: "agent.cycle.reverse",
-        title: "Agent cycle reverse",
-        category: "Agent",
+        title: "反向切换协作模式",
+        category: "代理与推理",
         palette: undefined,
         run: () => {
           local.agent.move(-1)
@@ -1053,172 +983,119 @@ function App() {
       },
       {
         name: "provider.connect",
-        title: "Connect an integration",
+        title: "账号登录与 API 密钥",
         suggested: !connected(),
-        slash: { name: "connect", aliases: ["login", "auth"] },
+        slash: { name: "account", aliases: ["connect", "login", "auth", "apikey", "账号"] },
         run: () => {
           dialog.replace(() => (
             <DialogIntegration onConnected={(integrationID) => openAfterSignIn(local, dialog, integrationID)} />
           ))
         },
-        category: "Integration",
+        category: "账号与模型",
       },
-      ...(app.highlights?.length
-        ? [
-            {
-              name: "opencode.highlights",
-              title: "Show release highlights",
-              slash: { name: "highlights" },
-              run: () => dialog.replace(() => <DialogHighlights version={app.version} items={app.highlights ?? []} />),
-              category: "System",
-            },
-          ]
-        : []),
       {
         name: "opencode.settings",
-        title: "Open settings",
+        title: "界面与运行设置",
         suggested: true,
         slash: { name: "settings" },
         run: () => {
           dialog.replace(() => <DialogConfig />)
         },
-        category: "System",
+        category: "系统",
       },
       {
         name: "opencode.status",
-        title: "View status",
-        slash: { name: "status" },
+        title: "系统状态与运行诊断",
+        slash: { name: "status", aliases: ["debug", "info", "状态", "诊断"] },
         run: () => {
           dialog.replace(() => <DialogStatus />)
         },
-        category: "System",
+        category: "系统",
       },
-      ...(updater.open
-        ? [
-            {
-              name: "opencode.update",
-              title: "Update OpenCode",
-              slash: { name: "update" },
-              run: () => updater.open?.("manual"),
-              category: "System",
-            },
-          ]
-        : []),
-      {
-        name: "server.pair",
-        title: "Pair device",
-        slash: { name: "pair", aliases: ["web"] },
-        run: () => {
-          dialog.replace(() => <DialogPair />)
-        },
-        category: "System",
-      },
-      ...(client.restart
-        ? [
-            {
-              name: "service.restart",
-              title: "Restart service",
-              slash: { name: "restart" },
-              run: async () => {
-                const restart = client.restart
-                if (!restart) return
-                dialog.clear()
-                toast.show({ variant: "info", message: "Restarting service…", duration: 30000 })
-                // restart resolves once the replacement service is healthy; the
-                // event stream reattaches through the reconnect loop.
-                await restart()
-                  .then(() => toast.show({ variant: "success", message: "Service restarted" }))
-                  .catch(toast.error)
-              },
-              category: "System",
-            },
-          ]
-        : []),
       {
         name: "location.reload",
-        title: "Reload configuration",
-        slash: { name: "reload" },
+        title: "重新加载配置与工作区",
+        slash: { name: "reload", aliases: ["restart", "重载"] },
         run: async () => {
           dialog.clear()
-          toast.show({ variant: "info", message: "Reloading configuration…", duration: 30000 })
+          toast.show({ variant: "info", message: "正在重新加载配置与工作区…", duration: 30000 })
+          const restart = client.restart
+          if (restart) {
+            await restart()
+              .then(() => toast.show({ variant: "success", message: "配置与工作区已重新加载" }))
+              .catch(toast.error)
+            return
+          }
           await client.api.location
             .reload()
             .then(() => {
-              toast.show({ variant: "success", message: "Configuration reloaded" })
+              toast.show({ variant: "success", message: "配置与工作区已重新加载" })
             })
             .catch(toast.error)
         },
-        category: "System",
-      },
-      {
-        name: "opencode.debug",
-        title: "View debug info",
-        slash: { name: "debug" },
-        run: () => {
-          dialog.replace(() => <DialogDebug />)
-        },
-        category: "System",
+        category: "系统",
       },
       {
         name: "theme.switch",
-        title: "Switch theme",
-        slash: { name: "themes" },
+        title: "切换主题配色",
+        slash: { name: "theme", aliases: ["themes", "主题"] },
         run: () => {
           dialog.replace(() => <DialogThemeList />)
         },
-        category: "System",
+        category: "系统",
       },
       {
         name: "theme.switch_mode",
-        title: mode() === "dark" ? "Switch to light mode" : "Switch to dark mode",
+        title: mode() === "dark" ? "切换为浅色模式" : "切换为深色模式",
         palette: undefined,
         enabled: () => supports(mode() === "dark" ? "light" : "dark"),
         run: () => {
           setMode(mode() === "dark" ? "light" : "dark")
           dialog.clear()
         },
-        category: "System",
+        category: "系统",
       },
       {
         name: "theme.mode.lock",
-        title: locked() ? "Unlock theme mode" : "Lock theme mode",
+        title: locked() ? "解锁主题深浅模式" : "锁定主题深浅模式",
         palette: undefined,
         run: () => {
           if (locked()) unlock()
           else lock()
           dialog.clear()
         },
-        category: "System",
+        category: "系统",
       },
       {
         name: "help.show",
-        title: "Help",
+        title: "快捷键与帮助",
         slash: { name: "help" },
         run: () => {
           dialog.replace(() => <DialogHelp />)
         },
-        category: "System",
+        category: "系统",
       },
       {
         name: "docs.open",
-        title: "Open docs",
+        title: "打开官方文档",
+        palette: undefined,
         run: () => {
-          openUrl("https://opencode.ai/docs").catch(() => {})
+          openUrl("https://api-docs.deepseek.com/").catch(() => {})
           dialog.clear()
         },
-        category: "System",
+        category: "系统",
       },
       {
         name: "app.exit",
-        title: "Exit the app",
+        title: "退出终端",
         slash: { name: "exit", aliases: ["quit", "q"] },
         run: () => exit(),
-        category: "System",
+        category: "系统",
       },
       {
         name: "app.debug",
-        title: "Toggle debug panel",
-        category: "System",
+        title: "切换调试面板",
+        category: "系统",
         palette: undefined,
         run: () => {
           renderer.toggleDebugOverlay()
@@ -1227,8 +1104,9 @@ function App() {
       },
       {
         name: "app.console",
-        title: "Toggle console",
-        category: "System",
+        title: "切换调试控制台",
+        category: "系统",
+        palette: undefined,
         run: () => {
           renderer.console.toggle()
           dialog.clear()
@@ -1236,8 +1114,8 @@ function App() {
       },
       {
         name: "terminal.suspend",
-        title: "Suspend terminal",
-        category: "System",
+        title: "挂起终端",
+        category: "系统",
         palette: undefined,
         enabled: process.platform !== "win32",
         run: async () => {
@@ -1248,8 +1126,8 @@ function App() {
       },
       {
         name: "terminal.title.toggle",
-        title: terminalTitleEnabled() ? "Disable terminal title" : "Enable terminal title",
-        category: "System",
+        title: terminalTitleEnabled() ? "禁用终端窗口标题" : "启用终端窗口标题",
+        category: "系统",
         palette: undefined,
         run: () => {
           const next = !terminalTitleEnabled()
@@ -1264,8 +1142,8 @@ function App() {
       },
       {
         name: "app.toggle.animations",
-        title: (config.data.animations ?? true) ? "Disable animations" : "Enable animations",
-        category: "System",
+        title: (config.data.animations ?? true) ? "关闭界面动画" : "开启界面动画",
+        category: "系统",
         palette: undefined,
         run: () => {
           void config
@@ -1277,23 +1155,9 @@ function App() {
         },
       },
       {
-        name: "app.toggle.file_context",
-        title: (config.data.prompt?.editor ?? true) ? "Disable file context" : "Enable file context",
-        category: "System",
-        palette: undefined,
-        run: () => {
-          void config
-            .update((draft) => {
-              draft.prompt = { ...draft.prompt, editor: !(config.data.prompt?.editor ?? true) }
-            })
-            .catch(toast.error)
-          dialog.clear()
-        },
-      },
-      {
         name: "app.toggle.diffwrap",
-        title: (config.data.diffs?.wrap ?? "word") === "word" ? "Disable diff wrapping" : "Enable diff wrapping",
-        category: "System",
+        title: (config.data.diffs?.wrap ?? "word") === "word" ? "关闭代码差异自动换行" : "开启代码差异自动换行",
+        category: "系统",
         palette: undefined,
         run: () => {
           void config
@@ -1309,8 +1173,8 @@ function App() {
       },
       {
         name: "app.toggle.paste_summary",
-        title: pasteSummaryEnabled() ? "Disable paste summary" : "Enable paste summary",
-        category: "System",
+        title: pasteSummaryEnabled() ? "关闭长文本粘贴折叠" : "开启长文本粘贴折叠",
+        category: "系统",
         palette: undefined,
         run: () => {
           void config
@@ -1365,7 +1229,6 @@ function App() {
     bindings: pinnedSessionBindingCommands,
   }))
 
-  // A route change, however it comes, closes the viewer over the session it left.
   createEffect(
     on(
       () => (route.data.type === "session" ? route.data.sessionID : route.data.type),
@@ -1419,13 +1282,11 @@ function App() {
       route.navigate({ type: "home" })
       toast.show({
         variant: "info",
-        message: title ? `Session "${title}" was deleted` : "The current session was deleted",
+        message: title ? `会话“${title}”已删除` : "当前会话已删除",
       })
     }
   })
 
-  // Suppress the full-screen overlay for transient startup and event-stream retry states.
-  // Initial connection gets a longer grace period; retries surface more quickly.
   const [showReconnecting, setShowReconnecting] = createSignal(false)
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   createEffect(() => {

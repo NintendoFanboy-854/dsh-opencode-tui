@@ -28,11 +28,9 @@ export function Reconnecting(props: { managed?: boolean }) {
         paddingRight={2}
         gap={1}
       >
-        <Spinner color={theme.text.base}>{props.managed ? "Restarting service…" : "Connection lost…"}</Spinner>
+        <Spinner color={theme.text.base}>{props.managed ? "正在重启后台服务…" : "服务连接已中断…"}</Spinner>
         <text fg={theme.text.muted}>
-          {props.managed
-            ? "Your session will resume automatically."
-            : "Reconnecting to the server automatically."}
+          {props.managed ? "服务就绪后当前会话将自动恢复。" : "正在自动尝试重新连接服务端。"}
         </text>
       </box>
     </box>

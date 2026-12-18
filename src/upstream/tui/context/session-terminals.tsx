@@ -18,10 +18,8 @@ export const { use: useSessionTerminals, provider: SessionTerminalsProvider } = 
     const event = useEvent()
     const [available, setAvailable] = createSignal(false)
     const [focus, setFocus] = createSignal<string>()
-    // Input written before a terminal's pane mounts waits here; the pane drains it when it attaches.
     const writers = new Map<string, (data: Uint8Array) => void>()
     const pending = new Map<string, Uint8Array[]>()
-    // Settles once the latest terminal support check finishes; pending until the first connection.
     const initial = Promise.withResolvers<void>()
     let check = initial.promise
     const storage = useStorage()
@@ -45,7 +43,6 @@ export const { use: useSessionTerminals, provider: SessionTerminalsProvider } = 
       })
     }
 
-    // `focus: false` shows the terminal without moving keyboard focus into it, for terminals the user didn't open.
     const selectTerminal = async (sessionID: string, ptyID: string | null, options?: { focus?: boolean }) => {
       if (ptyID !== null && !terminals[sessionID]?.some((terminal) => terminal.id === ptyID)) return
       setFocus(options?.focus === false ? undefined : (ptyID ?? undefined))
@@ -64,13 +61,11 @@ export const { use: useSessionTerminals, provider: SessionTerminalsProvider } = 
         }),
       )
     }
-    // The event stream opens with server.connected, so this runs for the first connection and every reconnect.
     onCleanup(
       event.on("server.connected", () => {
         check = client.api.server
           .info()
           .then((info) => {
-            // Servers that predate the field omit it; keep offering terminals as clients did before.
             setAvailable(info.capabilities?.persistentPty !== false)
             if (!available()) return
             Object.keys(terminals).forEach((sessionID) => {
@@ -106,7 +101,7 @@ export const { use: useSessionTerminals, provider: SessionTerminalsProvider } = 
           sessionID,
           args: [],
           cwd: session?.location.directory,
-          title: "Terminal",
+          title: "内嵌终端",
           env: {},
         })
         await refresh(sessionID)

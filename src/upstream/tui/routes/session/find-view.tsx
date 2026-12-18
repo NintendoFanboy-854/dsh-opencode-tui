@@ -25,10 +25,6 @@ import { use } from "./render-context"
 
 export const FIND_MODE = "find"
 
-/**
- * Takes the prompt's place while Find is open, in the prompt's shape: the query on the input row,
- * the match counter where the agent and model go and the keys in the footer. Incremental.
- */
 export function FindBar(props: {
   query: string
   index: number
@@ -51,13 +47,12 @@ export function FindBar(props: {
   Keymap.createLayer(() => ({
     mode: FIND_MODE,
     commands: [
-      { bind: "return,down", title: "Next match", group: "Find", run: () => props.onMove(1) },
-      { bind: "shift+return,up", title: "Previous match", group: "Find", run: () => props.onMove(-1) },
-      { bind: "escape", title: "Close find", group: "Find", run: props.onClose },
+      { bind: "return,down", title: "下一处匹配", group: "搜索", run: () => props.onMove(1) },
+      { bind: "shift+return,up", title: "上一处匹配", group: "搜索", run: () => props.onMove(-1) },
+      { bind: "escape", title: "关闭搜索", group: "搜索", run: props.onClose },
     ],
   }))
 
-  // The field keeps focus while Find is open: opening it again or closing a dialog refocuses it.
   createEffect(
     on([() => props.focus, active], () => {
       if (!active()) return
@@ -88,7 +83,7 @@ export function FindBar(props: {
             ref={input}
             width="100%"
             onInput={props.onInput}
-            placeholder="Find in session..."
+            placeholder="在当前会话中搜索…"
             placeholderColor={theme.text.muted}
             backgroundColor="transparent"
             focusedBackgroundColor="transparent"
@@ -99,11 +94,11 @@ export function FindBar(props: {
           />
           <box flexDirection="row" flexShrink={0} paddingTop={1}>
             <text fg={theme.text.base} wrapMode="none">
-              Find
+              会话内搜索
               <Show when={props.query}>
                 <span style={{ fg: theme.text.muted }}>
                   {" · "}
-                  {props.count ? `${props.index + 1} of ${props.count}` : "No matches"}
+                  {props.count ? `第 ${props.index + 1} / ${props.count} 处` : "无匹配结果"}
                 </span>
               </Show>
             </text>
@@ -123,39 +118,31 @@ export function FindBar(props: {
           customBorderChars={{ ...EmptyBorder, horizontal: background().a !== 0 ? "▀" : " " }}
         />
       </box>
-      {/* The keys sit where the prompt's footer shows its shortcuts. */}
       <box width="100%" height={1} flexDirection="row" justifyContent="flex-end" gap={2}>
         <Show when={dimensions().width >= 50}>
           <text fg={theme.text.base} wrapMode="none" flexShrink={0}>
-            enter <span style={{ fg: theme.text.muted }}>next</span>
+            enter <span style={{ fg: theme.text.muted }}>下一处</span>
           </text>
           <text fg={theme.text.base} wrapMode="none" flexShrink={0}>
-            shift+enter <span style={{ fg: theme.text.muted }}>previous</span>
+            shift+enter <span style={{ fg: theme.text.muted }}>上一处</span>
           </text>
         </Show>
         <text fg={theme.text.base} wrapMode="none" flexShrink={0}>
-          esc <span style={{ fg: theme.text.muted }}>close</span>
+          esc <span style={{ fg: theme.text.muted }}>关闭</span>
         </text>
       </box>
     </box>
   )
 }
 
-/**
- * Returns a `<markdown>` ref, applied after `useSessionLinks()`, that paints the part's Find
- * matches into its paragraphs, headings, table cells and code blocks. The part counts its matches
- * in what it shows, not in its source, and reports the count: the Nth match is the Nth one shown.
- */
 export function useFindHighlight(part: () => FindPart) {
   const ctx = use()
   const theme = useTheme()
   let markdown: MarkdownRenderable | undefined
   let links: MarkdownInlineHook | undefined
   let filter: readonly string[] | undefined
-  // Whether every block goes through the hook, which the part needs while it shows a match.
   let painting = false
   let settling = false
-  // What the part shows for the pattern, until a block is written again.
   let cache: { pattern: RegExp; items: ShownItem[] } | undefined
   const current = createMemo(() => {
     const match = ctx.find.current()
@@ -168,8 +155,6 @@ export function useFindHighlight(part: () => FindPart) {
     bg: theme.find.background.current,
   })
 
-  // Paragraphs, headings and table cells, after session links. Once the blocks are written, the
-  // part counts what it shows and marks the current match.
   const prose: MarkdownInlineHook = (spans, context) => {
     const linked = links ? links(spans, context) : spans
     const pattern = ctx.find.pattern()
@@ -194,7 +179,6 @@ export function useFindHighlight(part: () => FindPart) {
     if (occurrence !== -1 && range) item?.mark?.(range, occurrence)
   }
 
-  // Everything the part shows, in order, with the matches each piece shows and how many come before.
   function shown(pattern: RegExp) {
     if (cache?.pattern === pattern) return cache.items
     const pieces = (markdown?.blocks ?? []).flatMap(({ renderable: node }): Omit<ShownItem, "first">[] => {
@@ -209,7 +193,6 @@ export function useFindHighlight(part: () => FindPart) {
             },
           },
         ]
-      // Code blocks paint their own current match in `code`.
       if (node instanceof CodeRenderable) return [{ node, ranges: findRanges(node.content, pattern) }]
       if (!(node instanceof TextTableRenderable)) return []
       return node.content.flatMap((row, r) =>
@@ -221,7 +204,6 @@ export function useFindHighlight(part: () => FindPart) {
                 ? cells.map((value, j) => (j === c && value ? paintChunks(value, [range], paintCurrent) : value))
                 : cells,
             )
-            // The table keeps its row layout to itself; rows are spread over its height evenly enough to reveal one.
             ctx.find.located({ ...part(), occurrence }, () =>
               node.isDestroyed ? undefined : node.y + Math.floor((node.height * r) / node.content.length),
             )
@@ -240,7 +222,6 @@ export function useFindHighlight(part: () => FindPart) {
     return items
   }
 
-  // Fenced code keeps OpenTUI's per-chunk source ranges, so it maps its matches onto its chunks exactly.
   function code(this: CodeRenderable, chunks: TextChunk[], context: ChunkRenderContext) {
     const pattern = ctx.find.pattern()
     if (!pattern) return chunks
@@ -257,7 +238,6 @@ export function useFindHighlight(part: () => FindPart) {
     return paintChunks(chunks, display, (chunk, range) => (range.current ? paintCurrent(chunk) : paintMatch(chunk)))
   }
 
-  // Code blocks have no chunk callback until a query reaches them. `rerun` repaints the ones that have it.
   function attach(node: Renderable, rerun: boolean) {
     if (node instanceof CodeRenderable) {
       const callback = node.onChunks
@@ -270,8 +250,6 @@ export function useFindHighlight(part: () => FindPart) {
     node.getChildren().forEach((child) => attach(child, rerun))
   }
 
-  // Not deferred: a part that mounts while Find is open paints its matches right away. Streamed text
-  // and the markdown mode change what the part shows, so it counts again and picks up new blocks.
   createEffect(
     on([ctx.find.pattern, current, () => part().text, ctx.markdownMode], ([pattern, occurrence], previous) => {
       if (!markdown) return
@@ -285,7 +263,6 @@ export function useFindHighlight(part: () => FindPart) {
       }
       if (!painting && matches === 0) return
       painting = matches > 0
-      // The hook filter matches exact text, so every block reaches the hook while the part shows a match.
       markdown.inlineHookFilter = painting ? undefined : filter
       markdown.rerunInlineHook(() => true)
       attach(markdown, true)
@@ -304,17 +281,14 @@ type ShownItem = {
   node: Renderable
   ranges: FindRange[]
   first: number
-  /** Paints the piece's current match and reports where it is. */
   mark?: (range: FindRange, occurrence: number) => void
 }
 
 const count = (items: readonly ShownItem[]) => items.reduce((total, item) => total + item.ranges.length, 0)
 
-/** The screen row that shows a text offset of the renderable after wrapping. */
 const textRow = (node: TextBufferRenderable, offset: number) => () =>
   node.isDestroyed ? undefined : node.y + offsetRow(node.lineInfo, node.plainText, offset)
 
-/** Plain transcript text with its Find matches painted. */
 export function FindText(props: { part: FindPart; fg: TextRenderable["fg"] }) {
   const ctx = use()
   const theme = useTheme()

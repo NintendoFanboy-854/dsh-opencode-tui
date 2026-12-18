@@ -116,18 +116,18 @@ function countLabel(count: number, total: number, query: string) {
 
 function subagentStatusLabel(status: FooterSubagentTab["status"]) {
   if (status === "completed") {
-    return "done"
+    return "已完成"
   }
 
   if (status === "cancelled") {
-    return "cancelled"
+    return "已取消"
   }
 
   if (status === "error") {
-    return "error"
+    return "异常"
   }
 
-  return "running"
+  return "运行中"
 }
 
 function match<T extends PanelEntry>(query: string, entries: T[]) {
@@ -418,25 +418,25 @@ export function RunCommandMenuBody(props: {
     const session: CommandEntry[] = [
       {
         action: "editor",
-        category: "Session",
-        display: "Open editor",
+        category: "会话",
+        display: "外部编辑器编写",
         footer: "/editor",
-        keywords: "editor compose draft external editor",
+        keywords: "editor compose draft external editor 编辑器",
       },
       {
         action: "status",
-        category: "Session",
-        display: "Show status",
-        keywords: "status activity model context usage footer",
+        category: "会话",
+        display: "显示运行状态",
+        keywords: "status activity model context usage footer 状态",
       },
       ...(props.subagents().length > 0
         ? [
             {
               action: "subagent" as const,
-              category: "Session",
-              display: "View subagents",
+              category: "会话",
+              display: "查看子代理",
               footer:
-                activeSubagentCount() > 0 ? `${activeSubagentCount()} active` : `${props.subagents().length} recent`,
+                activeSubagentCount() > 0 ? `${activeSubagentCount()} 运行中` : `${props.subagents().length} 最近`,
               keywords: props
                 .subagents()
                 .map((item) => `${item.label} ${item.description} ${item.title ?? ""}`)
@@ -446,39 +446,41 @@ export function RunCommandMenuBody(props: {
         : []),
       {
         action: "slash",
-        category: "Session",
+        category: "会话",
         name: "compact",
-        display: "Compact session",
+        display: "压缩会话上下文",
         footer: "/compact",
-        keywords: "compact session context",
+        keywords: "compact session context 压缩",
       },
       {
         action: "slash",
-        category: "Session",
+        category: "会话",
         name: "new",
-        display: "New session",
+        display: "新建会话",
         footer: "/new",
-        keywords: "new session clear",
+        keywords: "new session clear 新建",
       },
     ]
     const agent: CommandEntry[] = [
       {
         action: "agent",
-        category: "Agent",
-        display: "Switch agent",
+        category: "代理",
+        display: "切换代理",
+        keywords: "switch agent 代理",
       },
       {
         action: "model",
-        category: "Agent",
-        display: "Switch model",
+        category: "代理",
+        display: "切换模型",
+        keywords: "switch model 模型",
       },
       ...(props.queued().length > 0
         ? [
             {
               action: "queued" as const,
-              category: "Agent",
-              display: "View pending prompts",
-              footer: `${props.queued().length} pending`,
+              category: "代理",
+              display: "查看待发队列",
+              footer: `${props.queued().length} 待发`,
               keywords: props
                 .queued()
                 .map((item) => item.prompt.text)
@@ -488,18 +490,18 @@ export function RunCommandMenuBody(props: {
         : []),
       {
         action: "variant.cycle",
-        category: "Agent",
-        display: "Variant cycle",
+        category: "代理",
+        display: "轮换思考强度",
         footer: props.variantCycle,
-        keywords: "variant cycle",
+        keywords: "variant cycle 思考强度",
       },
       ...(props.variants().length > 0
         ? [
             {
               action: "variant.list" as const,
-              category: "Agent",
-              display: "Switch model variant",
-              keywords: `variant variants ${props.variants().join(" ")}`,
+              category: "代理",
+              display: "选择思考强度",
+              keywords: `variant variants 思考强度 ${props.variants().join(" ")}`,
             },
           ]
         : []),
@@ -509,19 +511,19 @@ export function RunCommandMenuBody(props: {
       ...agent,
       {
         action: "clear",
-        category: "System",
-        display: "Clear screen",
+        category: "系统",
+        display: "清空屏幕",
         footer: props.clearShortcut,
-        keywords: "clear screen cls redraw",
+        keywords: "clear screen cls redraw 清屏",
       },
       {
         action: "settings",
-        category: "System",
-        display: "Settings",
+        category: "系统",
+        display: "界面与输出设置",
         footer: "/settings",
-        keywords: "/settings settings preferences configuration",
+        keywords: "/settings settings preferences configuration 设置",
       },
-      { action: "exit", category: "System", display: "Exit", footer: "/exit", keywords: "/exit exit" },
+      { action: "exit", category: "系统", display: "退出", footer: "/exit", keywords: "/exit exit 退出" },
     ]
   })
   const pick = (item: CommandEntry) => {
@@ -596,13 +598,13 @@ export function RunCommandMenuBody(props: {
 
   return (
     <PanelShell
-      title="Commands"
+      title="命令菜单"
       layout={controller.layout()}
       countVisible={false}
       query={controller.query()}
       count={controller.items().length}
       total={entries().length}
-      placeholder="Search"
+      placeholder="搜索…"
       theme={props.theme}
       inputRef={controller.inputRef}
       onQuery={controller.setQuery}
@@ -616,7 +618,7 @@ export function RunCommandMenuBody(props: {
         rows={controller.menu.limit}
         limit={controller.menu.limit()}
         compact={controller.layout().compact}
-        empty="No results found"
+        empty="未找到匹配命令"
         border={false}
         paddingLeft={panelPad(props.mono)}
         paddingRight={panelPad(props.mono)}
@@ -645,7 +647,7 @@ export function RunAgentSelectBody(props: {
         category: "",
         display: agent.id,
         description: agent.description,
-        footer: props.current() === agent.id ? "current" : undefined,
+        footer: props.current() === agent.id ? "当前" : undefined,
         footerTone: "selection" as const,
         keywords: `${agent.id} ${agent.name} ${agent.description ?? ""}`,
         id: agent.id,
@@ -662,12 +664,12 @@ export function RunAgentSelectBody(props: {
 
   return (
     <PanelShell
-      title="Select agent"
+      title="切换代理"
       layout={controller.layout()}
       query={controller.query()}
       count={controller.items().length}
       total={entries().length}
-      placeholder="Search"
+      placeholder="搜索…"
       theme={props.theme}
       inputRef={controller.inputRef}
       onQuery={controller.setQuery}
@@ -681,7 +683,7 @@ export function RunAgentSelectBody(props: {
         rows={controller.menu.limit}
         limit={controller.menu.limit()}
         compact={controller.layout().compact}
-        empty="No agents found"
+        empty="未找到可用代理"
         border={false}
         paddingLeft={panelPad(props.mono)}
         paddingRight={panelPad(props.mono)}
@@ -702,74 +704,75 @@ export function RunSettingsBody(props: {
   animations?: boolean
 }) {
   const [saving, setSaving] = createSignal<SettingEntry["key"]>()
+  const toggleText = (value: "show" | "hide") => (value === "show" ? "显示" : "隐藏")
   const entries = createMemo<SettingEntry[]>(() => [
     {
-      category: "Transcript",
-      display: "Verbosity",
-      footer: saving() === "verbosity" ? "saving" : verbosityLabel(matchMiniVerbosity(props.settings())),
+      category: "对话输出",
+      display: "输出详略度",
+      footer: saving() === "verbosity" ? "保存中…" : verbosityLabel(matchMiniVerbosity(props.settings())),
       footerTone: saving() === "verbosity" ? "running" : "selection",
-      keywords: `verbosity quiet default everything custom noise ${verbosityLabel(matchMiniVerbosity(props.settings()))}`,
+      keywords: `verbosity quiet default everything custom noise 输出详略度 ${verbosityLabel(matchMiniVerbosity(props.settings()))}`,
       key: "verbosity",
     },
     {
-      category: "Transcript",
-      display: "Thinking",
-      footer: saving() === "thinking" ? "saving" : props.settings().thinking,
+      category: "对话输出",
+      display: "思考过程",
+      footer: saving() === "thinking" ? "保存中…" : toggleText(props.settings().thinking),
       footerTone: saving() === "thinking" ? "running" : "selection",
-      keywords: `thinking reasoning ${props.settings().thinking}`,
+      keywords: `thinking reasoning 思考过程 ${props.settings().thinking}`,
       key: "thinking",
     },
     {
-      category: "Transcript",
-      display: "Tools",
-      footer: saving() === "tools" ? "saving" : props.settings().tools,
+      category: "对话输出",
+      display: "工具调用",
+      footer: saving() === "tools" ? "保存中…" : toggleText(props.settings().tools),
       footerTone: saving() === "tools" ? "running" : "selection",
-      keywords: `tools files skills activity work steps intermediate ${props.settings().tools}`,
+      keywords: `tools files skills activity work steps intermediate 工具调用 ${props.settings().tools}`,
       key: "tools",
     },
     {
-      category: "Transcript",
-      display: "Shell",
-      footer: saving() === "shell_output" ? "saving" : props.settings().shell_output,
+      category: "对话输出",
+      display: "终端命令输出",
+      footer: saving() === "shell_output" ? "保存中…" : toggleText(props.settings().shell_output),
       footerTone: saving() === "shell_output" ? "running" : "selection",
-      keywords: `shell tool command output ${props.settings().shell_output}`,
+      keywords: `shell tool command output 终端输出 ${props.settings().shell_output}`,
       key: "shell_output",
     },
     {
-      category: "Transcript",
-      display: "Turn summary",
-      footer: saving() === "turn_summary" ? "saving" : props.settings().turn_summary,
+      category: "对话输出",
+      display: "轮次摘要",
+      footer: saving() === "turn_summary" ? "保存中…" : toggleText(props.settings().turn_summary),
       footerTone: saving() === "turn_summary" ? "running" : "selection",
-      keywords: `turn summary agent model duration ${props.settings().turn_summary}`,
+      keywords: `turn summary agent model duration 轮次摘要 ${props.settings().turn_summary}`,
       key: "turn_summary",
     },
     {
-      category: "Terminal",
-      display: "Footer details",
-      footer: saving() === "footer" ? "saving" : props.settings().footer,
+      category: "终端界面",
+      display: "底部状态栏详情",
+      footer: saving() === "footer" ? "保存中…" : toggleText(props.settings().footer),
       footerTone: saving() === "footer" ? "running" : "selection",
-      keywords: `footer status activity model context usage ${props.settings().footer}`,
+      keywords: `footer status activity model context usage 底部状态栏 ${props.settings().footer}`,
       key: "footer",
     },
     {
-      category: "Terminal",
-      display: "Splash",
-      footer: saving() === "splash" ? "saving" : props.settings().splash,
+      category: "终端界面",
+      display: "启动与退出横幅",
+      footer: saving() === "splash" ? "保存中…" : toggleText(props.settings().splash),
       footerTone: saving() === "splash" ? "running" : "selection",
-      keywords: `splash entry exit banner ${props.settings().splash}`,
+      keywords: `splash entry exit banner 横幅 ${props.settings().splash}`,
       key: "splash",
     },
     {
-      category: "Terminal",
-      display: "Monochrome UI",
-      footer: saving() === "mono" ? "saving" : props.settings().mono ? "on" : "off",
+      category: "终端界面",
+      display: "单色兼容界面",
+      footer: saving() === "mono" ? "保存中…" : props.settings().mono ? "开启" : "关闭",
       footerTone: saving() === "mono" ? "running" : "selection",
-      keywords: `mono monochrome ascii legacy compat terminal ${props.settings().mono ? "on" : "off"}`,
+      keywords: `mono monochrome ascii legacy compat terminal 单色 ${props.settings().mono ? "on" : "off"}`,
       key: "mono",
     },
     {
-      category: "Terminal",
-      display: "Work spinner",
+      category: "终端界面",
+      display: "运行指示动画",
       icon: (color) => (
         <OneCellSpinner
           animation={props.mono ? SEED_MONO : WORK_SPINNERS[props.settings().work_spinner]}
@@ -781,10 +784,10 @@ export function RunSettingsBody(props: {
       ),
       footer:
         saving() === "work_spinner"
-          ? "saving"
+          ? "保存中…"
           : props.settings().work_spinner.replace("block-", "").replaceAll("-", " "),
       footerTone: saving() === "work_spinner" ? "running" : "selection",
-      keywords: `work spinner animation ${props.settings().work_spinner}`,
+      keywords: `work spinner animation 动画 ${props.settings().work_spinner}`,
       key: "work_spinner",
     },
   ])
@@ -827,17 +830,17 @@ export function RunSettingsBody(props: {
 
   return (
     <PanelShell
-      title="Settings"
+      title="界面与输出设置"
       layout={controller.layout()}
       countVisible={false}
       query={controller.query()}
       count={controller.items().length}
       total={entries().length}
-      placeholder="Search"
+      placeholder="搜索…"
       theme={props.theme}
       inputRef={controller.inputRef}
       onQuery={controller.setQuery}
-      hint="left/right change"
+      hint="左右方向键切换"
       mono={props.mono}
     >
       <RunFooterMenu
@@ -848,7 +851,7 @@ export function RunSettingsBody(props: {
         rows={controller.menu.limit}
         limit={controller.menu.limit()}
         compact={controller.layout().compact}
-        empty="No settings found"
+        empty="未找到匹配设置项"
         border={false}
         paddingLeft={panelPad(props.mono)}
         paddingRight={panelPad(props.mono)}
@@ -912,16 +915,16 @@ export function RunSubagentSelectBody(props: {
 
   return (
     <PanelShell
-      title="Select subagent"
+      title="选择子代理"
       layout={controller.layout()}
       query={controller.query()}
       count={controller.items().length}
       total={entries().length}
-      placeholder="Search"
+      placeholder="搜索…"
       theme={props.theme}
       inputRef={controller.inputRef}
       onQuery={controller.setQuery}
-      hint={`tab show ${active() ? "inactive" : "active"}`}
+      hint={`tab 切换查看${active() ? "已结束" : "运行中"}`}
       mono={props.mono}
     >
       <RunFooterMenu
@@ -932,7 +935,7 @@ export function RunSubagentSelectBody(props: {
         rows={controller.menu.rows}
         limit={controller.menu.limit()}
         compact={controller.layout().compact}
-        empty="No subagents found"
+        empty="暂无子代理"
         border={false}
         paddingLeft={panelPad(props.mono)}
         paddingRight={panelPad(props.mono)}
@@ -958,7 +961,7 @@ export function RunQueuedPromptSelectBody(props: {
     props.prompts().map((prompt) => ({
       category: "",
       display: prompt.prompt.text.replaceAll("\n", " "),
-      footer: prompt.delivery === "queue" ? "queued" : "steering",
+      footer: prompt.delivery === "queue" ? "排队中" : "插队引导",
       keywords: prompt.prompt.text,
       prompt,
     })),
@@ -978,8 +981,8 @@ export function RunQueuedPromptSelectBody(props: {
     commands: [
       {
         id: "queued_prompt.undo",
-        title: "Undo",
-        group: "Prompt",
+        title: "撤回至输入框",
+        group: "输入",
         run() {
           const item = controller.items()[controller.menu.selected()]
           if (!item) return false
@@ -988,8 +991,8 @@ export function RunQueuedPromptSelectBody(props: {
       },
       {
         id: "queued_prompt.delete",
-        title: "Delete pending prompt",
-        group: "Prompt",
+        title: "删除待发消息",
+        group: "输入",
         run() {
           const item = controller.items()[controller.menu.selected()]
           if (!item) return false
@@ -1001,19 +1004,19 @@ export function RunQueuedPromptSelectBody(props: {
 
   return (
     <PanelShell
-      title="Pending prompts"
+      title="待发消息队列"
       layout={controller.layout()}
       query={controller.query()}
       count={controller.items().length}
       total={entries().length}
-      placeholder="Search"
+      placeholder="搜索…"
       theme={props.theme}
       inputRef={controller.inputRef}
       onQuery={controller.setQuery}
       hint={[
-        controller.items()[controller.menu.selected()]?.prompt.delivery === "steer" ? "enter queue" : "enter steer",
-        deleteShortcut() ? `${deleteShortcut()} delete` : undefined,
-        undoShortcut() ? `${undoShortcut()} undo` : undefined,
+        controller.items()[controller.menu.selected()]?.prompt.delivery === "steer" ? "enter 改为排队" : "enter 立即插队",
+        deleteShortcut() ? `${deleteShortcut()} 删除` : undefined,
+        undoShortcut() ? `${undoShortcut()} 撤回` : undefined,
       ]
         .filter(Boolean)
         .join(" · ")}
@@ -1027,7 +1030,7 @@ export function RunQueuedPromptSelectBody(props: {
         rows={controller.menu.rows}
         limit={controller.menu.limit()}
         compact={controller.layout().compact}
-        empty="No pending prompts"
+        empty="暂无待发消息"
         border={false}
         paddingLeft={panelPad(props.mono)}
         paddingRight={panelPad(props.mono)}
@@ -1050,17 +1053,17 @@ export function RunVariantSelectBody(props: {
   const entries = createMemo<VariantEntry[]>(() => [
     {
       category: "",
-      display: "Default",
-      footer: props.current() === undefined ? "current" : undefined,
+      display: "默认",
+      footer: props.current() === undefined ? "当前" : undefined,
       footerTone: "selection",
-      keywords: "default",
+      keywords: "default 默认",
       variant: undefined,
       current: props.current() === undefined,
     },
     ...props.variants().map((variant) => ({
       category: "",
       display: variant,
-      footer: props.current() === variant ? "current" : undefined,
+      footer: props.current() === variant ? "当前" : undefined,
       footerTone: "selection" as const,
       keywords: variant,
       variant,
@@ -1077,12 +1080,12 @@ export function RunVariantSelectBody(props: {
 
   return (
     <PanelShell
-      title="Select variant"
+      title="选择思考强度"
       layout={controller.layout()}
       query={controller.query()}
       count={controller.items().length}
       total={entries().length}
-      placeholder="Search"
+      placeholder="搜索…"
       theme={props.theme}
       inputRef={controller.inputRef}
       onQuery={controller.setQuery}
@@ -1096,7 +1099,7 @@ export function RunVariantSelectBody(props: {
         rows={controller.menu.limit}
         limit={controller.menu.limit()}
         compact={controller.layout().compact}
-        empty="No results found"
+        empty="未找到匹配项"
         border={false}
         paddingLeft={panelPad(props.mono)}
         paddingRight={panelPad(props.mono)}
@@ -1125,9 +1128,9 @@ export function RunModelSelectBody(props: {
             const title = model.name ?? modelID
             const current = props.current()?.providerID === provider.id && props.current()?.modelID === modelID
             const footer = current
-              ? "current"
-              : model.cost?.input === 0 && provider.id === "opencode"
-                ? "Free"
+              ? "当前"
+              : model.cost?.input === 0 && (provider.id === "deepseek" || provider.id === "opencode")
+                ? "免费"
                 : title !== modelID
                   ? modelID
                   : undefined
@@ -1145,7 +1148,7 @@ export function RunModelSelectBody(props: {
           }),
       )
       .sort((a, b) => {
-        const provider = Number(a.providerID !== "opencode") - Number(b.providerID !== "opencode")
+        const provider = Number(a.providerID !== "deepseek") - Number(b.providerID !== "deepseek")
         if (provider !== 0) {
           return provider
         }
@@ -1168,12 +1171,12 @@ export function RunModelSelectBody(props: {
 
   return (
     <PanelShell
-      title="Select model"
+      title="切换模型"
       layout={controller.layout()}
       query={controller.query()}
       count={controller.items().length}
       total={entries().length}
-      placeholder="Search"
+      placeholder="搜索…"
       theme={props.theme}
       inputRef={controller.inputRef}
       onQuery={controller.setQuery}
@@ -1193,7 +1196,7 @@ export function RunModelSelectBody(props: {
         rows={controller.menu.limit}
         limit={controller.menu.limit()}
         compact={controller.layout().compact}
-        empty={props.providers() ? "No results found" : "Models loading"}
+        empty={props.providers() ? "未找到匹配模型" : "正在加载模型…"}
         border={false}
         paddingLeft={panelPad(props.mono)}
         paddingRight={panelPad(props.mono)}

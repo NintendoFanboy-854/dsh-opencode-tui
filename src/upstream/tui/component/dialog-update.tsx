@@ -45,13 +45,13 @@ export function DialogUpdate(props: {
     if (type === "installing") return []
     const confirm =
       type === "available"
-        ? { label: "Update", run: props.install }
+        ? { label: "立即更新", run: props.install }
         : type === "installed"
-          ? { label: "Restart", run: props.restart }
+          ? { label: "重启生效", run: props.restart }
           : undefined
     return [
       {
-        label: "Skip",
+        label: "跳过",
         run: () => {
           props.skip()
           dialog.clear()
@@ -71,11 +71,11 @@ export function DialogUpdate(props: {
   Keymap.createLayer(() => ({
     mode: "modal",
     commands: [
-      { bind: "return", title: "Confirm update action", group: "Dialog", run: () => void buttons()[active()]?.run() },
-      { bind: "left", title: "Previous update action", group: "Dialog", run: () => move(-1) },
-      { bind: "shift+tab", title: "Previous update action", group: "Dialog", run: () => move(-1) },
-      { bind: "right", title: "Next update action", group: "Dialog", run: () => move(1) },
-      { bind: "tab", title: "Next update action", group: "Dialog", run: () => move(1) },
+      { bind: "return", title: "确认更新操作", group: "弹窗", run: () => void buttons()[active()]?.run() },
+      { bind: "left", title: "上一个操作", group: "弹窗", run: () => move(-1) },
+      { bind: "shift+tab", title: "上一个操作", group: "弹窗", run: () => move(-1) },
+      { bind: "right", title: "下一个操作", group: "弹窗", run: () => move(1) },
+      { bind: "tab", title: "下一个操作", group: "弹窗", run: () => move(1) },
     ],
   }))
 
@@ -85,10 +85,10 @@ export function DialogUpdate(props: {
         <DialogHeader
           title={
             state().type === "installing"
-              ? "Updating OpenCode"
+              ? "正在更新 DeepSeek Harness"
               : state().type === "available" || state().type === "failed"
-                ? "Update available"
-                : "Update"
+                ? "发现新版本"
+                : "检查版本更新"
           }
         />
       }
@@ -106,25 +106,23 @@ export function DialogUpdate(props: {
         {(current) => (
           <Switch>
             <Match when={current.type === "checking"}>
-              <Spinner shimmer={theme.text.base}>Checking for updates…</Spinner>
+              <Spinner shimmer={theme.text.base}>正在检查更新…</Spinner>
             </Match>
             <Match when={current.type === "available"}>
-              <text fg={theme.text.muted}>
-                An update is available. After installing, you'll be prompted to restart OpenCode.
-              </text>
+              <text fg={theme.text.muted}>检测到新版本。安装完成后重启 DeepSeek Harness 即可生效。</text>
             </Match>
             <Match when={current.type === "installing"}>
               <Spinner shimmer={theme.text.base}>
-                {current.type === "installing" ? `Installing OpenCode ${current.version}…` : ""}
+                {current.type === "installing" ? `正在安装 DeepSeek Harness ${current.version}…` : ""}
               </Spinner>
             </Match>
             <Match when={current.type === "installed"}>
               <text fg={theme.text.muted} wrapMode="word">
-                Update successful! Restart closes OpenCode, then run opencode to use the new version.
+                更新安装完成。确认重启后将退出当前进程，重新运行 dsh 即可使用新版本。
               </text>
             </Match>
             <Match when={current.type === "current"}>
-              <text fg={theme.text.muted}>OpenCode is already up to date.</text>
+              <text fg={theme.text.muted}>当前已是最新版本的 DeepSeek Harness。</text>
             </Match>
             <Match when={current.type === "unavailable"}>
               <text fg={theme.text.muted} wrapMode="word">

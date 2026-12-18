@@ -26,16 +26,16 @@ export function SidebarTodo(props: { context: Plugin.Context; sessionID: string 
             if (list().length <= 2) return
             void updateView((draft) => {
               draft.open = !draft.open
-            }).catch((error) => console.error("Failed to persist todo sidebar state", error))
+            }).catch((error) => console.error("保存待办侧栏折叠状态失败", error))
           }}
         >
           <Show when={list().length > 2}>
             <text fg={theme.text.base}>{view.open ? "▼" : "▶"}</text>
           </Show>
           <text fg={theme.text.base}>
-            <b>Todo</b>
+            <b>待办事项</b>
             <Show when={list().length > 2 && !view.open}>
-              <span style={{ fg: theme.text.muted }}> ({remaining()} remaining)</span>
+              <span style={{ fg: theme.text.muted }}> ({remaining()} 项待完成)</span>
             </Show>
           </text>
         </box>

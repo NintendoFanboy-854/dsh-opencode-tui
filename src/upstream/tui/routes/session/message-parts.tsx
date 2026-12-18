@@ -55,8 +55,6 @@ export function ReasoningPart(props: {
 }) {
   const theme = useTheme()
   const ctx = use()
-  // Collapsed by default in hide mode: a single line throughout, so the
-  // layout never shifts. Click to open the full markdown block, click to close.
   const [expanded, setExpanded] = createSignal(false)
 
   const content = createMemo(() => reasoningContent(props.part))
@@ -111,10 +109,6 @@ export function ReasoningPart(props: {
   )
 }
 
-/**
- * Reasoning in the reasoning colors. Rendered mode draws it with OpenTUI's native Markdown, as answers are drawn, so
- * none of it goes to the highlighter; source mode keeps the highlighted Markdown source.
- */
 export function ReasoningBody(props: { content: string; streaming: boolean; sourceStreaming: boolean }) {
   const ctx = use()
   const theme = useTheme()
@@ -151,7 +145,6 @@ export function ReasoningBody(props: { content: string; streaming: boolean; sour
 }
 
 export function reasoningContent(part: SessionMessageAssistantReasoning) {
-  // OpenRouter encrypts some reasoning blocks; drop the placeholder.
   return part.text.replace("[REDACTED]", "").trim()
 }
 
@@ -177,7 +170,7 @@ function ReasoningHeader(props: {
     <Switch>
       <Match when={!props.done}>
         <box flexDirection="row">
-          <Spinner color={fg()}>{props.title ? "Thinking: " + props.title : "Thinking"}</Spinner>
+          <Spinner color={fg()}>{props.title ? `思考中：${props.title}` : "思考中"}</Spinner>
         </box>
       </Match>
       <Match when={true}>
@@ -185,9 +178,9 @@ function ReasoningHeader(props: {
           <Show when={props.toggleable}>
             <span>{props.open ? "- " : "+ "}</span>
           </Show>
-          <span>Thought</span>
+          <span>已思考</span>
           <Show when={props.title || props.duration}>
-            <span>: </span>
+            <span>：</span>
           </Show>
           <Show when={props.title}>
             <span>{props.title}</span>
@@ -224,7 +217,6 @@ export function TextPart(props: {
   return (
     <Show when={props.part.text.trim()}>
       <box paddingLeft={3} flexShrink={0}>
-        {/* Configure custom nodes before parsing; apply content before streaming so completion keeps the final tokens. */}
         <markdown
           ref={(renderable) => {
             links(renderable)
@@ -246,8 +238,6 @@ export function TextPart(props: {
   )
 }
 
-// The gallery items `match` selects. A tile opens the viewer over the whole session's gallery at that item, while the
-// transcript shows media.
 export function SessionMedia(props: { match: (item: MediaItem) => boolean; paddingLeft?: number }) {
   const ctx = use()
   const media = useMedia()
@@ -261,7 +251,6 @@ export function SessionMedia(props: { match: (item: MediaItem) => boolean; paddi
       <box flexShrink={0} paddingTop={1} paddingLeft={paddingLeft()} paddingRight={2} paddingBottom={1}>
         <MediaStrip
           items={items()}
-          // The left border of a user message takes one more cell.
           width={ctx.width - paddingLeft() - 3}
           height={Math.max(4, Math.min(8, Math.floor(ctx.terminal.height / 4)))}
           onOpen={(index) => {

@@ -38,8 +38,6 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
   dialog.setCentered(true)
 
   createEffect(() => {
-    // The running-shell inventory drops exited commands. Keep this view tied to
-    // the opened ID and its original Location, not the list's current selection.
     const id = props.shell.id
     const location = { directory: props.location.directory }
     let cursor: number | undefined
@@ -77,11 +75,9 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
         .catch((cause: unknown) => {
           if (disposed) return
           missing = isShellNotFoundError(cause)
-          setError(missing ? "Shell output is no longer available." : "Unable to read shell output. Retrying…")
+          setError(missing ? "该终端命令输出已不可用。" : "读取终端输出失败，正在重试…")
         })
         .then((more) => {
-          // Poll only while the viewer is open, including after exit so the final
-          // file flush is observed. Never overlap reads or reload earlier pages.
           if (!disposed && !missing) timer = setTimeout(poll, more ? 0 : pollInterval)
         })
     }
@@ -93,10 +89,10 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
   })
 
   const status = () => {
-    if (info().status === "running") return "Running"
-    if (info().status === "timeout") return "Timed out"
-    if (info().status === "killed") return "Killed"
-    return info().exit === undefined ? "Exited" : `Exited · code ${info().exit}`
+    if (info().status === "running") return "运行中"
+    if (info().status === "timeout") return "已超时"
+    if (info().status === "killed") return "已终止"
+    return info().exit === undefined ? "已退出" : `已退出 · 状态码 ${info().exit}`
   }
 
   const copy = (kind: "command" | "output") => {
@@ -110,24 +106,24 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
 
   const copyAction = (kind: "command" | "output", key: string) =>
     copied() === kind
-      ? { title: "✓ copied", color: theme.text.feedback.success.base, onTrigger: () => copy(kind) }
-      : { title: `copy ${kind}`, key, onTrigger: () => copy(kind) }
+      ? { title: "✓ 已复制", color: theme.text.feedback.success.base, onTrigger: () => copy(kind) }
+      : { title: kind === "command" ? "复制命令" : "复制输出", key, onTrigger: () => copy(kind) }
 
   Keymap.createLayer(() => ({
     mode: "modal",
     commands: [
       ...(newDesigns()
         ? [
-            { bind: "c", title: "Copy command", group: "Shell", run: () => copy("command") },
-            { bind: "o", title: "Copy output", group: "Shell", run: () => copy("output") },
+            { bind: "c", title: "复制命令", group: "终端", run: () => copy("command") },
+            { bind: "o", title: "复制输出内容", group: "终端", run: () => copy("output") },
           ]
         : []),
-      { bind: "up", title: "Scroll output up", group: "Shell", run: () => scroll?.scrollBy(-1) },
-      { bind: "down", title: "Scroll output down", group: "Shell", run: () => scroll?.scrollBy(1) },
-      { bind: "pageup", title: "Previous output page", group: "Shell", run: () => scroll?.scrollBy(-height()) },
-      { bind: "pagedown", title: "Next output page", group: "Shell", run: () => scroll?.scrollBy(height()) },
-      { bind: "home", title: "First loaded output", group: "Shell", run: () => scroll?.scrollTo(0) },
-      { bind: "end", title: "Follow shell output", group: "Shell", run: () => scroll?.scrollTo(Infinity) },
+      { bind: "up", title: "向上滚动输出", group: "终端", run: () => scroll?.scrollBy(-1) },
+      { bind: "down", title: "向下滚动输出", group: "终端", run: () => scroll?.scrollBy(1) },
+      { bind: "pageup", title: "上一页输出", group: "终端", run: () => scroll?.scrollBy(-height()) },
+      { bind: "pagedown", title: "下一页输出", group: "终端", run: () => scroll?.scrollBy(height()) },
+      { bind: "home", title: "跳至起始位置", group: "终端", run: () => scroll?.scrollTo(0) },
+      { bind: "end", title: "跟随最新输出", group: "终端", run: () => scroll?.scrollTo(Infinity) },
     ],
   }))
 
@@ -138,7 +134,7 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
           gap={dimensions().width < 60 ? 1 : 2}
           titleView={
             <text fg={theme.text.base} attributes={TextAttributes.BOLD} flexGrow={1}>
-              Shell output
+              终端命令输出
             </text>
           }
         >
@@ -148,7 +144,7 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
       footer={{
         actions: {
           primary: [
-            { title: "follow", key: "end", onTrigger: () => scroll?.scrollTo(Infinity) },
+            { title: "跟随末尾", key: "end", onTrigger: () => scroll?.scrollTo(Infinity) },
             copyAction("command", "c"),
             copyAction("output", "o"),
           ],
@@ -158,9 +154,9 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
         <DialogFooter
           actions={{
             secondary: [
-              { title: "scroll", key: "↑/↓" },
-              { title: "follow", key: "end" },
-              { title: "back", key: "esc" },
+              { title: "滚动", key: "↑/↓" },
+              { title: "跟随末尾", key: "end" },
+              { title: "返回", key: "esc" },
             ],
           }}
         />
@@ -171,7 +167,7 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
           {props.shell.command}
         </text>
         <Show when={omitted()}>
-          <text fg={theme.text.muted}>Earlier output omitted · showing recent output</text>
+          <text fg={theme.text.muted}>早期输出已省略 · 当前仅显示最近输出</text>
         </Show>
         <scrollbox
           id="shell-output-scroll"
@@ -183,9 +179,7 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
         >
           <text fg={theme.text.base} wrapMode="word">
             {text() ||
-              (output() === undefined
-                ? "Loading output…"
-                : "No captured output. Output redirected to files is not shown here.")}
+              (output() === undefined ? "正在加载输出…" : "未捕获到标准输出（重定向至文件的输出不会在此显示）。")}
           </text>
         </scrollbox>
         <Show when={error()}>
