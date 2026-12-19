@@ -36,7 +36,7 @@ export type SessionRow = SessionEntry | SessionGroup
 export type AppendPart =
   | { type: "text" }
   | { type: "reasoning"; time?: { completed?: number } }
-  | { type: "tool"; name: string }
+  | { type: "tool"; name: string; category?: string; state?: unknown }
 
 export type ProjectionEntry = {
   entry: SessionEntry
@@ -82,11 +82,28 @@ const explorationTools = new Set(["read", "glob", "grep", "webfetch", "websearch
  * and web fetches. Low wraps every run of tools and thoughts in one activity summary.
  * Questions always stand alone.
  */
+function partToolCategory(part: Extract<AppendPart, { type: "tool" }>): string | undefined {
+  if (typeof part.category === "string" && part.category.trim()) return part.category.trim().toLowerCase()
+  const state = part.state
+  if (state && typeof state === "object" && !Array.isArray(state) && "metadata" in state) {
+    const metadata = (state as { metadata?: unknown }).metadata
+    if (metadata && typeof metadata === "object" && !Array.isArray(metadata) && "category" in metadata) {
+      const cat = (metadata as { category?: unknown }).category
+      if (typeof cat === "string" && cat.trim()) return cat.trim().toLowerCase()
+    }
+  }
+  return undefined
+}
+
 export function partPath(part: AppendPart, verbosity: Verbosity): readonly GroupKind[] {
   if (part.type === "tool" && part.name.toLowerCase() === "question") return []
   const activity: GroupKind[] = verbosity === "low" && part.type !== "text" ? ["activity"] : []
   if (part.type === "reasoning") return [...activity, "reasoning"]
-  if (part.type === "tool" && explorationTools.has(part.name.toLowerCase())) return [...activity, "exploration"]
+  if (part.type === "tool") {
+    const category = partToolCategory(part)
+    if (category === "read" || category === "search" || category === "fetch") return [...activity, "exploration"]
+    if (!category && explorationTools.has(part.name.toLowerCase())) return [...activity, "exploration"]
+  }
   return activity
 }
 

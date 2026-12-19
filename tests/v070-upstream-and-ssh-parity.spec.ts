@@ -447,9 +447,8 @@ describe('v0.7.0 Upstream Model Catalog, OFF_HIDDEN_PROVIDERS & Slash Command Pa
     expect(liveCatalog.models[0]?.badge).toEqual({ text: '1214', tone: 'info' })
     expect(liveCatalog.models[0]?.contextWindow).toBe(1_048_576)
     expect(liveCatalog.models[0]?.supportsVision).toBe(true)
-    expect(OFF_HIDDEN_PROVIDERS.has('deepseek-official')).toBe(true)
-    expect(OFF_HIDDEN_PROVIDERS.has('deepseek-account')).toBe(true)
-    expect(liveCatalog.models[0]?.effortLevels).toEqual(['low', 'high', 'max'])
+    expect(OFF_HIDDEN_PROVIDERS.size).toBe(0)
+    expect(liveCatalog.models[0]?.effortLevels).toEqual(['off', 'low', 'high', 'max'])
     expect(liveCatalog.models[2]?.effortLevels).toEqual([])
     expect(liveCatalog.failures).toEqual([
       { providerId: 'custom-gw', providerName: 'Custom Gateway', message: '401 Unauthorized' },
@@ -492,7 +491,7 @@ describe('v0.7.0 Upstream Model Catalog, OFF_HIDDEN_PROVIDERS & Slash Command Pa
       false,
       'zh-CN',
     )
-    expect(dualCatalog.models.find((m) => m.provider === 'deepseek-account')?.effortLevels).toEqual(['low', 'high', 'max'])
+    expect(dualCatalog.models.find((m) => m.provider === 'deepseek-account')?.effortLevels).toEqual(['off', 'low', 'high', 'max'])
     expect(groupModelsByProvider(dualCatalog.models, [], 'zh-CN').map((g) => [g.providerId, g.providerLabel])).toEqual([
       ['deepseek-account', 'DeepSeek 账号'],
       ['deepseek-official', 'DeepSeek API'],
@@ -663,6 +662,9 @@ describe('v0.7.0 Upstream Model Catalog, OFF_HIDDEN_PROVIDERS & Slash Command Pa
 
       await bridge.submitInput('/effort')
       expect(bridge.state.reasoningEffort).toBe('max')
+
+      await bridge.submitInput('/effort')
+      expect(bridge.state.reasoningEffort).toBe('off')
 
       await bridge.submitInput('/effort')
       expect(bridge.state.reasoningEffort).toBe('low')
@@ -1167,6 +1169,6 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
     }
 
     const readme = await readFile(path.join(PACKAGE_ROOT, 'README.md'), 'utf8')
-    expect(readme).toContain('v0.9.1')
+    expect(readme).toContain('v0.9.3')
   }, 25_000)
 })

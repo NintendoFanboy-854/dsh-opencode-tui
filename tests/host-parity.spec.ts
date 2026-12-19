@@ -647,7 +647,7 @@ describe('real profile patch composition over @deepseek-ai/dsh-base', () => {
     const pkgManifest = JSON.parse(
       await readFile(path.join(PACKAGE_ROOT, 'package.json'), 'utf8'),
     ) as { version?: string; peerDependencies?: Record<string, string> }
-    expect(pkgManifest.version).toBe('0.9.1')
+    expect(pkgManifest.version).toBe('0.9.3')
     expect(pkgManifest.peerDependencies?.['@deepseek-ai/dsh-plugin-market']).toBeDefined()
     const compat = evaluatePluginCompatibility(pkgManifest as Record<string, unknown>, {}, '0.3.0-rc.2')
     expect(compat).toBeUndefined()

@@ -4,7 +4,7 @@ import type {
   SessionMessageAssistantTool,
   SessionMessageInfo,
 } from "@opencode/client"
-import { canonicalToolName, executeCalls } from "../../util/tool-display"
+import { canonicalToolName, executeCalls, toolHarnessPresentation, toolMetadataCategory } from "../../util/tool-display"
 import { visitEntries } from "./anchor-view"
 import { instructionPaths, type PartRef, type SessionEntry, type SessionNode } from "./grouping/session"
 import { reasoningContent } from "./message-parts"
@@ -46,8 +46,17 @@ export function summarizeActivity(
 /** Status for a running item, independent of its details, so it doesn't flicker as they arrive. */
 export function busyLabel(part: Item["part"]) {
   if (part.type === "reasoning") return "思考中…"
-  const name = canonicalToolName(part.name)
   const preparing = part.state.status === "streaming"
+  const presentation = toolHarnessPresentation(part.state)
+  const category = toolMetadataCategory(part.state)
+  const title = presentation?.callView?.title
+  if (title) return `${preparing ? "正在准备" : "正在执行"} ${title}…`
+  if (category === "execute") return preparing ? "正在准备代码…" : "正在运行命令…"
+  if (category === "read") return "正在读取文件…"
+  if (category === "edit" || category === "delete" || category === "move") return preparing ? "正在准备修改…" : "正在编辑文件…"
+  if (category === "search") return "正在搜索文件…"
+  if (category === "fetch") return "正在检索网页…"
+  const name = canonicalToolName(part.name)
   if (name === "shell") return preparing ? "正在准备命令…" : "正在运行命令…"
   if (name === "execute") return preparing ? "正在准备代码…" : "正在执行代码…"
   if (name === "read") return "正在读取文件…"
@@ -100,7 +109,12 @@ export function activitySummary(items: readonly Item[], instructions: number, cl
       return
     }
     if (isActive(item, closed)) return
-    if (name === "shell") counts.command++
+    const category = toolMetadataCategory(item.part.state)
+    if (category === "read") counts.read++
+    else if (category === "search" || category === "fetch") counts.search++
+    else if (category === "execute") counts.command++
+    else if (category === "edit" || category === "delete" || category === "move") counts.edit++
+    else if (name === "shell") counts.command++
     else if (name === "read") counts.read++
     else if (name === "edit" || name === "write" || name === "patch") counts.edit++
     else if (name === "grep" || name === "glob" || name === "websearch") counts.search++

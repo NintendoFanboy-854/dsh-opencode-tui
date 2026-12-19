@@ -94,8 +94,25 @@ export interface CollectedModelCatalogResult {
   readonly modelBadge: ModelBadgeView | null
 }
 
-/** Providers where reasoning effort `'off'` is hidden unless `'off'` is the model's explicit `defaultEffort`. */
-export const OFF_HIDDEN_PROVIDERS: ReadonlySet<string> = new Set(['deepseek-account', 'deepseek-official'])
+/** @deprecated T-09 removed hardcoded provider filtering; reasoning efforts come strictly from `ctx.llm.resolveModel()`. Retained empty for cross-branch compile compatibility with parallel `T-11`. */
+export const OFF_HIDDEN_PROVIDERS: ReadonlySet<string> = new Set<string>()
+
+export interface ThemeRegistryEntry {
+  readonly id: ThemeName | 'deepseek'
+  readonly zhDesc: string
+  readonly enDesc: string
+}
+
+/** Unified theme registry including `'deepseek'`. */
+export const THEME_REGISTRY: ReadonlyArray<ThemeRegistryEntry> = [
+  { id: 'opencode', zhDesc: 'DeepSeek 默认配色', enDesc: 'DeepSeek default palette' },
+  { id: 'deepseek', zhDesc: 'DeepSeek 官方主题配色', enDesc: 'DeepSeek official palette' },
+  { id: 'tokyonight', zhDesc: 'Tokyo Night 蓝紫夜景配色', enDesc: 'Tokyo Night indigo dark/light palette' },
+  { id: 'catppuccin', zhDesc: 'Catppuccin 柔和暖调配色', enDesc: 'Catppuccin pastel dark/light palette' },
+  { id: 'dracula', zhDesc: 'Dracula 高对比暗紫配色', enDesc: 'Dracula high-contrast purple palette' },
+  { id: 'gruvbox', zhDesc: 'Gruvbox 暖棕复古配色', enDesc: 'Gruvbox warm retro palette' },
+  { id: 'nord', zhDesc: 'Nord 极地冷蓝配色', enDesc: 'Nord arctic blue palette' },
+]
 
 const MAX_FALLBACK_FILE_SUGGESTIONS = 30
 const IGNORED_FALLBACK_DIRS = new Set(['.git', 'node_modules'])
@@ -117,22 +134,10 @@ const ZH_BUILTIN_COMMAND_ALIASES: Readonly<Record<string, string>> = {
   '导出': 'export',
 }
 
-const STANDARD_CREDENTIAL_REF_COMPLETIONS: ReadonlyArray<{ readonly ref: string; readonly label: string }> = [
-  { ref: 'DEEPSEEK_API_KEY', label: 'DeepSeek 官方 API Key' },
-  { ref: 'OPENAI_API_KEY', label: 'OpenAI API Key' },
-  { ref: 'ANTHROPIC_API_KEY', label: 'Anthropic Claude API Key' },
-  { ref: 'GEMINI_API_KEY', label: 'Google Gemini API Key' },
-  { ref: 'OPENROUTER_API_KEY', label: 'OpenRouter 聚合路由 API Key' },
-]
-
-const THEME_COMPLETION_ITEMS: ReadonlyArray<{ readonly id: ThemeName; readonly zhDesc: string; readonly enDesc: string }> = [
-  { id: 'opencode', zhDesc: 'DeepSeek 默认配色', enDesc: 'DeepSeek default palette' },
-  { id: 'tokyonight', zhDesc: 'Tokyo Night 蓝紫夜景配色', enDesc: 'Tokyo Night indigo dark/light palette' },
-  { id: 'catppuccin', zhDesc: 'Catppuccin 柔和暖调配色', enDesc: 'Catppuccin pastel dark/light palette' },
-  { id: 'dracula', zhDesc: 'Dracula 高对比暗紫配色', enDesc: 'Dracula high-contrast purple palette' },
-  { id: 'gruvbox', zhDesc: 'Gruvbox 暖棕复古配色', enDesc: 'Gruvbox warm retro palette' },
-  { id: 'nord', zhDesc: 'Nord 极地冷蓝配色', enDesc: 'Nord arctic blue palette' },
-]
+const THEME_COMPLETION_ITEMS: ReadonlyArray<{ readonly id: ThemeName; readonly zhDesc: string; readonly enDesc: string }> =
+  THEME_REGISTRY.filter(
+    (entry): entry is { readonly id: ThemeName; readonly zhDesc: string; readonly enDesc: string } => entry.id !== 'deepseek',
+  )
 
 const ZH_CN_STATUS_ENUM_MAP: Readonly<Record<string, string>> = {
   connected: '已连接', connecting: '连接中', reconnecting: '重连中', disconnected: '已断开',
@@ -157,6 +162,11 @@ const ZH_CN_STATUS_ENUM_MAP: Readonly<Record<string, string>> = {
   live: '活动', archived: '已归档', pinned: '已置顶', subagent: '子代理',
   accept: '接受', dismiss: '忽略', enable: '启用', create: '创建',
   continuable: '可持续', 'one-shot': '单次', external: '外部', unknown: '未知',
+  removing: '正在卸载旧版', installing: '正在安装新版', restoring: '正在自动回滚',
+  applied: '已热更新生效', 'restart-required': '需重启宿主进程生效', overridden: '被高优先级配置覆盖',
+  'no-hmr': '当前运行模式未启用热更新', 'package-moved': '包安装路径已变更',
+  'host-module': '涉及宿主进程已导入模块', 'unmanaged-plugin': '涉及非 Loader 托管插件',
+  'module-comparison': '无法比对已加载模块与磁盘文件',
 }
 
 /** Localize machine status, phase, permission, effort, and sequence enums into `zh-CN` when active. */
@@ -932,9 +942,43 @@ export function completeSlashCommandArgs(
             : `${row.label ?? row.ref} (${row.configured ? 'configured' : 'not configured'})`,
         })
       }
-      for (const std of STANDARD_CREDENTIAL_REF_COMPLETIONS) {
-        if (!seen.has(std.ref)) {
-          items.push({ value: std.ref, label: std.ref, description: std.label })
+      const llmSvc = ctx !== undefined ? safeCtxGet<{ listConfigurableProviders?: () => unknown }>(ctx, 'llm') : undefined
+      const cfgProviders = llmSvc !== undefined && typeof llmSvc.listConfigurableProviders === 'function'
+        ? safeTry(() => llmSvc.listConfigurableProviders!(), undefined)
+        : undefined
+      if (Array.isArray(cfgProviders)) {
+        for (const p of cfgProviders) {
+          if (!isPlainRecord(p)) continue
+          const ref = typeof p.credentialRef === 'string'
+            ? p.credentialRef.trim()
+            : (typeof p.apiKeyEnv === 'string' ? p.apiKeyEnv.trim() : '')
+          if (ref.length > 0 && !seen.has(ref)) {
+            seen.add(ref)
+            const label = typeof p.displayName === 'string' && p.displayName.trim().length > 0
+              ? p.displayName.trim()
+              : (typeof p.id === 'string' ? p.id : ref)
+            items.push({ value: ref, label: ref, description: label })
+          }
+        }
+      }
+      const settingsSvc = ctx !== undefined ? safeCtxGet<{ describe?: (opts?: unknown) => unknown }>(ctx, 'settings') : undefined
+      const descriptors = settingsSvc !== undefined && typeof settingsSvc.describe === 'function'
+        ? safeTry(() => settingsSvc.describe!({ redactSecrets: true }), undefined)
+        : undefined
+      if (Array.isArray(descriptors)) {
+        for (const d of descriptors) {
+          if (!isPlainRecord(d) || !Array.isArray(d.secrets)) continue
+          const ns = typeof d.namespace === 'string' ? d.namespace : ''
+          for (const sec of d.secrets) {
+            if (!isPlainRecord(sec)) continue
+            const ref = typeof sec.ref === 'string'
+              ? sec.ref.trim()
+              : (typeof sec.name === 'string' ? sec.name.trim() : '')
+            if (ref.length > 0 && !seen.has(ref)) {
+              seen.add(ref)
+              items.push({ value: ref, label: ref, description: ns || ref })
+            }
+          }
         }
       }
       return filterCompletionItems(items, prefix)
@@ -1969,11 +2013,81 @@ async function collectSchedules(ctx: Context): Promise<ScheduleTaskRow[]> {
   })
 }
 
-const FILE_MUTATING_TOOL_NAMES = new Set([
-  'write', 'edit', 'multi_edit', 'write_file', 'edit_file', 'create_file',
-  'delete_file', 'move_file', 'notebook_edit', 'apply_patch',
-  'document_convert', 'document_recalculate',
-])
+export interface ToolSemantics {
+  readonly kind?: string
+  readonly card?: string
+  readonly isInspection: boolean
+  readonly mutatesFiles: boolean
+}
+
+const FALLBACK_INSPECTION_RE = /^(?:read|fs_read|read_file|view|view_file|file_read)$/i
+const FALLBACK_MUTATING_RE = /^(?:write|edit|multi_edit|write_file|edit_file|write_to_file|create_file|delete_file|move_file|notebook_edit|apply_patch|patch|bash|shell|sh|exec_command|run_command|execute_command|document_create|document_edit|document_render|document_convert|document_recalculate|present)$/i
+
+/**
+ * Dynamically classify a tool invocation using `ctx.tools.get(toolName, agent)` presenter metadata
+ * (`presentCall.kind` and `presentResult.card`), falling back to minimal name inference only when
+ * metadata is absent or generic (`other`/`generic`).
+ */
+export function classifyToolSemantics(
+  ctx: Context | undefined,
+  agent: Agent | undefined,
+  toolName: string,
+  args?: unknown,
+  result?: unknown,
+  callViewKind?: string,
+  resultViewCard?: string,
+): ToolSemantics {
+  let kind: string | undefined = typeof callViewKind === 'string' && callViewKind.length > 0 ? callViewKind : undefined
+  let card: string | undefined = typeof resultViewCard === 'string' && resultViewCard.length > 0 ? resultViewCard : undefined
+
+  const toolsSvc = ctx !== undefined ? safeCtxGet<{ get?: (name: string, a?: Agent) => unknown }>(ctx, 'tools') : undefined
+  const toolDef = toolsSvc !== undefined && typeof toolsSvc.get === 'function'
+    ? safeTry(() => toolsSvc.get!(toolName, agent), undefined)
+    : undefined
+
+  if (isPlainRecord(toolDef)) {
+    if (kind === undefined && typeof toolDef.presentCall === 'function') {
+      const presented = safeTry(() => (toolDef.presentCall as (a: unknown) => unknown)(args), undefined)
+      if (isPlainRecord(presented) && typeof presented.kind === 'string' && presented.kind.length > 0) {
+        kind = presented.kind
+      }
+    }
+    if (card === undefined && result !== undefined && typeof toolDef.presentResult === 'function') {
+      const presented = safeTry(() => (toolDef.presentResult as (a: unknown, r: unknown) => unknown)(args, result), undefined)
+      if (isPlainRecord(presented) && typeof presented.card === 'string' && presented.card.length > 0) {
+        card = presented.card
+      }
+    }
+  }
+
+  const hasSpecificKind = kind !== undefined && kind !== 'other'
+  const hasSpecificCard = card !== undefined && card !== 'generic'
+
+  if (hasSpecificKind || hasSpecificCard) {
+    const isInspection = kind === 'read' || card === 'read'
+    const mutatesFiles =
+      kind === 'edit'
+      || kind === 'delete'
+      || kind === 'move'
+      || kind === 'execute'
+      || card === 'diff'
+      || card === 'terminal'
+    return {
+      ...(kind !== undefined ? { kind } : {}),
+      ...(card !== undefined ? { card } : {}),
+      isInspection,
+      mutatesFiles,
+    }
+  }
+
+  const normalized = toolName.trim().toLowerCase()
+  return {
+    ...(kind !== undefined ? { kind } : {}),
+    ...(card !== undefined ? { card } : {}),
+    isInspection: FALLBACK_INSPECTION_RE.test(normalized),
+    mutatesFiles: FALLBACK_MUTATING_RE.test(normalized),
+  }
+}
 
 function formatChangedFileDisplay(rawPath: string, baseCwd: string): string {
   const cleanRaw = rawPath.trim()
@@ -1989,6 +2103,7 @@ function formatChangedFileDisplay(rawPath: string, baseCwd: string): string {
 function foldPersistedWorkspaceChangesFallback(
   events: readonly SessionEvent[],
   baseCwd: string,
+  ctx?: Context,
 ): WorkspaceChangedFileRow[] {
   const byDisplay = new Map<string, WorkspaceChangedFileRow>()
   const pendingCalls = new Map<string, { readonly toolName: string; readonly args: unknown; readonly turn: number; readonly seq: number }>()
@@ -2035,7 +2150,8 @@ function foldPersistedWorkspaceChangesFallback(
         }
       }
     }
-    if (!FILE_MUTATING_TOOL_NAMES.has(toolName)) return
+    const sem = classifyToolSemantics(ctx, undefined, toolName, args)
+    if (!sem.mutatesFiles) return
     const targetPath = recMeta?.file ?? recMeta?.path ?? recArgs?.file_path ?? recArgs?.path ?? recArgs?.target_file ?? recArgs?.notebook_path
     const added = typeof recMeta?.added === 'number'
       ? recMeta.added
@@ -2865,8 +2981,7 @@ function resolveForkBoundary(events: readonly SessionEvent[], atSeq: number | un
 
 /**
  * Build live property getters `{ get provider(), get model(), get reasoningEffort() }`
- * backed by `ctx.agentDefaultModel.currentSelection()` (omitting `'off'` on `OFF_HIDDEN_PROVIDERS`
- * unless the model's explicit `defaultEffort === 'off'`).
+ * backed by `ctx.agentDefaultModel.currentSelection()` without hardcoded provider filtering.
  */
 export function buildLiveDefaultAgentOptions(ctx: Context): AgentOptions | undefined {
   const defaults = safeCtxGet<AgentDefaultModelConfig>(ctx, 'agentDefaultModel')
@@ -2887,9 +3002,6 @@ export function buildLiveDefaultAgentOptions(ctx: Context): AgentOptions | undef
       if (sel === undefined || sel.reasoningEffort === undefined) return undefined
       const effStr = String(sel.reasoningEffort)
       if (effStr.length === 0) return undefined
-      if (effStr === 'off' && OFF_HIDDEN_PROVIDERS.has(sel.provider)) {
-        return undefined
-      }
       return brandString<ReasoningEffortId>(effStr)
     },
   }
@@ -4089,7 +4201,7 @@ export function applyCollaborationModeToHost(ctx: Context, agent: Agent | undefi
 }
 
 function filterVisibleReasoningEfforts(
-  providerId: string,
+  _providerId: string,
   rawReasoning: unknown,
 ): { readonly efforts: readonly string[]; readonly defaultEffort?: string; readonly hasDefaultEffort: boolean } {
   if (!isPlainRecord(rawReasoning)) {
@@ -4104,14 +4216,12 @@ function filterVisibleReasoningEfforts(
   const rawDefault = rawReasoning.defaultEffort !== undefined && rawReasoning.defaultEffort !== null
     ? String(rawReasoning.defaultEffort)
     : undefined
-  const hidesOff = OFF_HIDDEN_PROVIDERS.has(providerId)
   const visible: string[] = []
   for (const item of rawEffortsList) {
     const effId = typeof item === 'string'
       ? item.trim()
       : (isPlainRecord(item) && item.id !== undefined ? String(item.id).trim() : '')
     if (effId.length === 0) continue
-    if (hidesOff && effId === 'off' && rawDefault !== 'off') continue
     if (!visible.includes(effId)) visible.push(effId)
   }
   const defaultEffort = rawDefault !== undefined && visible.includes(rawDefault) ? rawDefault : undefined

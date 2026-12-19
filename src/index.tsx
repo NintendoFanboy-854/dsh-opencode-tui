@@ -23,6 +23,7 @@ import {
   safeCtxGet,
 } from './bridge/adaptive-schema.ts'
 import { createCordisTuiBridge } from './bridge/cordis-store.ts'
+import { THEME_REGISTRY } from './bridge/fleet-bridge.ts'
 import { sanitizeChildShellEnvironment } from './bridge/host-services.ts'
 import {
   mountUpstreamOpenCodeTui,
@@ -49,17 +50,11 @@ export {
   type MountedUpstreamOpenCodeTui,
 } from './dsh-adapter/index.ts'
 
-const CLI_VERSION = '0.9.1'
+const CLI_VERSION = '0.9.3'
 
-const VALID_THEMES: readonly ConfigThemeName[] = [
-  'deepseek',
-  'opencode',
-  'tokyonight',
-  'catppuccin',
-  'dracula',
-  'gruvbox',
-  'nord',
-]
+const VALID_THEMES: readonly ConfigThemeName[] = THEME_REGISTRY.map(
+  (entry) => entry.id as ConfigThemeName,
+)
 
 const VALID_MODES: readonly ThemeModeName[] = ['dark', 'light']
 const VALID_LOCALES: readonly UiLocale[] = ['zh-CN', 'en-US']

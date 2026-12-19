@@ -229,31 +229,62 @@ function buildPlanReviewForm(
   sessionID: string,
 ): FormInfo {
   const formId = ensurePrefix(shared.idCodec.toFormId(planItem.id), 'frm_')
+  const rawPlan = planItem as unknown as {
+    readonly options?: ReadonlyArray<{
+      readonly id?: string
+      readonly value?: string
+      readonly label?: string
+      readonly description?: string
+    }>
+    readonly approveValue?: string
+  }
+  const dynamicOptions = Array.isArray(rawPlan.options) && rawPlan.options.length > 0
+    ? rawPlan.options
+      .map((opt) => {
+        const value = (opt.value ?? opt.id ?? opt.label ?? '').trim()
+        const label = (opt.label ?? opt.value ?? opt.id ?? '').trim()
+        if (!value || !label) return null
+        return {
+          value,
+          label,
+          ...(typeof opt.description === 'string' && opt.description.trim().length > 0
+            ? { description: opt.description.trim() }
+            : {}),
+        }
+      })
+      .filter((o): o is { value: string; label: string; description?: string } => o !== null)
+    : []
+
+  const options = dynamicOptions.length > 0
+    ? dynamicOptions
+    : [
+      {
+        value: 'approve',
+        label: '批准并执行',
+        description: '退出只读规划模式并开始执行代码实现',
+      },
+      {
+        value: 'revise',
+        label: '退回修改',
+        description: '保持规划模式并发送补充修改意见',
+      },
+    ]
+
+  const approveValue = rawPlan.approveValue ?? options[0]?.value ?? 'approve'
   const fields: [FormField, ...FormField[]] = [
     {
       key: 'decision',
       type: 'string',
       title: planItem.title ? `是否批准规划方案：${planItem.title}？` : '是否批准当前规划方案？',
       required: true,
-      options: [
-        {
-          value: 'approve',
-          label: '批准并执行',
-          description: '退出只读规划模式并开始执行代码实现',
-        },
-        {
-          value: 'revise',
-          label: '退回修改',
-          description: '保持规划模式并发送补充修改意见',
-        },
-      ],
+      options,
     },
     {
       key: 'feedback',
       type: 'string',
       title: '修改意见（可选）',
       placeholder: '请描述下一轮规划需要调整的内容或约束条件',
-      when: [{ key: 'decision', op: 'eq', value: 'revise' }],
+      when: [{ key: 'decision', op: 'neq', value: approveValue }],
     },
   ]
   return {
@@ -263,6 +294,7 @@ function buildPlanReviewForm(
     metadata: {
       kind: 'plan-review',
       message: planItem.planMarkdown,
+      ...(dynamicOptions.length > 0 ? { optionCount: dynamicOptions.length } : {}),
     },
     fields,
   }
@@ -270,6 +302,7 @@ function buildPlanReviewForm(
 
 function mapQuestionItemToFormField(q: AskUserQuestionItem, locale: string): FormField {
   const isEn = locale === 'en-US'
+  const qRec = q as unknown as { readonly custom?: boolean }
   if (q.intent?.kind === 'approval') {
     const intent = q.intent
     const questionText = intent.display?.question
@@ -280,10 +313,13 @@ function mapQuestionItemToFormField(q: AskUserQuestionItem, locale: string): For
       : intent.approve
     const options = [
       { value: intent.approve, label: approveLabel },
-      ...(intent.remember !== undefined
+      ...(intent.remember?.approve !== undefined
         ? [{ value: intent.remember.approve, label: isEn ? 'Always allow' : '始终允许' }]
         : []),
       { value: intent.reject, label: intent.reject },
+      ...(intent.remember?.reject !== undefined
+        ? [{ value: intent.remember.reject, label: isEn ? 'Always deny' : '始终拒绝' }]
+        : []),
     ]
     return {
       key: q.id,
@@ -292,17 +328,24 @@ function mapQuestionItemToFormField(q: AskUserQuestionItem, locale: string): For
       ...(q.detail ? { description: q.detail } : (q.header ? { description: q.header } : {})),
       required: true,
       options,
-      custom: false,
+      custom: typeof qRec.custom === 'boolean' ? qRec.custom : false,
     }
   }
 
   const rawOptions = Array.isArray(q.options) ? q.options : []
-  const mappedOptions = rawOptions.map(opt => ({
-    value: opt.label,
-    label: opt.label,
-    ...(opt.description !== undefined ? { description: opt.description } : {}),
-  }))
+  const mappedOptions = rawOptions.map((opt) => {
+    const optRec = opt as unknown as { readonly id?: string; readonly value?: string; readonly label: string; readonly description?: string }
+    const val = typeof optRec.value === 'string' && optRec.value.trim().length > 0
+      ? optRec.value.trim()
+      : (typeof optRec.id === 'string' && optRec.id.trim().length > 0 ? optRec.id.trim() : optRec.label)
+    return {
+      value: val,
+      label: optRec.label,
+      ...(optRec.description !== undefined ? { description: optRec.description } : {}),
+    }
+  })
   const description = q.detail ?? q.header
+  const allowCustom = typeof qRec.custom === 'boolean' ? qRec.custom : true
 
   if (q.multiSelect === true && mappedOptions.length > 0) {
     return {
@@ -311,7 +354,7 @@ function mapQuestionItemToFormField(q: AskUserQuestionItem, locale: string): For
       title: q.question,
       ...(description !== undefined ? { description } : {}),
       options: mappedOptions,
-      custom: true,
+      custom: allowCustom,
     }
   }
 
@@ -322,7 +365,7 @@ function mapQuestionItemToFormField(q: AskUserQuestionItem, locale: string): For
       title: q.question,
       ...(description !== undefined ? { description } : {}),
       options: mappedOptions,
-      custom: true,
+      custom: allowCustom,
     }
   }
 
@@ -331,6 +374,7 @@ function mapQuestionItemToFormField(q: AskUserQuestionItem, locale: string): For
     type: 'string',
     title: q.question,
     ...(description !== undefined ? { description } : {}),
+    ...(typeof qRec.custom === 'boolean' ? { custom: qRec.custom } : {}),
   }
 }
 
@@ -394,21 +438,21 @@ function collectProjectedForms(shared: DshAdapterSharedContext): ProjectedFormSo
     if (first !== undefined && (first.id === 'plan-review' || first.intent?.kind === 'plan-review')) {
       seenDshIds.add(qItem.id)
       const planMarkdown = typeof first.detail === 'string' && first.detail.trim().length > 0 ? first.detail : first.question
-      const syntheticPlan: PendingPlanReviewItem = {
+      const approveLabel = first.intent?.kind === 'plan-review' ? first.intent.approve : 'Approve'
+      const syntheticPlan = {
         id: qItem.id,
         planMarkdown,
         ...(first.header !== undefined ? { title: first.header } : {}),
+        ...(Array.isArray(first.options) && first.options.length > 0 ? { options: first.options } : {}),
+        approveValue: approveLabel,
         approve() {
-          const approveLabel = first.intent?.kind === 'plan-review' ? first.intent.approve : 'Approve'
           shared.bridge.resolveUserQuestion(qItem.id, {
             answers: [{ id: first.id, selected: [approveLabel] }],
           })
         },
         keepPlanning(feedback?: string) {
           const clean = feedback?.trim()
-          const declineOpt = (first.options ?? []).find(
-            o => o.label !== (first.intent?.kind === 'plan-review' ? first.intent.approve : 'Approve'),
-          )
+          const declineOpt = (first.options ?? []).find(o => o.label !== approveLabel)
           shared.bridge.resolveUserQuestion(qItem.id, {
             answers: [
               {
@@ -422,7 +466,7 @@ function collectProjectedForms(shared: DshAdapterSharedContext): ProjectedFormSo
         cancel() {
           shared.bridge.dismissUserQuestion(qItem.id)
         },
-      }
+      } as PendingPlanReviewItem
       out.push({
         kind: 'plan-review',
         dshId: qItem.id,
@@ -463,13 +507,24 @@ function convertFormAnswerToDsh(
 ): AskUserQuestionAnswer {
   const answers: AskUserQuestionAnswerItem[] = qItem.items.map((q) => {
     const rawVal: FormValue | undefined = formAnswer[q.id]
-    const knownLabels = new Set((q.options ?? []).map(o => o.label))
+    const aliasToCanonical = new Map<string, string>()
+    for (const opt of q.options ?? []) {
+      const optRec = opt as unknown as { readonly id?: string; readonly value?: string; readonly label: string }
+      const canonical = optRec.label
+      aliasToCanonical.set(canonical, canonical)
+      if (typeof optRec.value === 'string' && optRec.value.trim().length > 0) {
+        aliasToCanonical.set(optRec.value.trim(), canonical)
+      }
+      if (typeof optRec.id === 'string' && optRec.id.trim().length > 0) {
+        aliasToCanonical.set(optRec.id.trim(), canonical)
+      }
+    }
     if (q.intent?.kind === 'approval') {
-      knownLabels.add(q.intent.approve)
-      knownLabels.add(q.intent.reject)
+      aliasToCanonical.set(q.intent.approve, q.intent.approve)
+      aliasToCanonical.set(q.intent.reject, q.intent.reject)
       if (q.intent.remember !== undefined) {
-        knownLabels.add(q.intent.remember.approve)
-        knownLabels.add(q.intent.remember.reject)
+        aliasToCanonical.set(q.intent.remember.approve, q.intent.remember.approve)
+        aliasToCanonical.set(q.intent.remember.reject, q.intent.remember.reject)
       }
     }
 
@@ -478,7 +533,9 @@ function convertFormAnswerToDsh(
       const customParts: string[] = []
       for (const entry of rawVal) {
         const str = String(entry)
-        if (knownLabels.size === 0 || knownLabels.has(str)) selected.push(str)
+        const matchedCanonical = aliasToCanonical.get(str)
+        if (aliasToCanonical.size === 0) selected.push(str)
+        else if (matchedCanonical !== undefined) selected.push(matchedCanonical)
         else customParts.push(str)
       }
       const custom = customParts.join(', ').trim()
@@ -494,9 +551,10 @@ function convertFormAnswerToDsh(
     }
 
     const strVal = String(rawVal)
-    if (knownLabels.size > 0) {
-      if (knownLabels.has(strVal)) {
-        return { id: q.id, selected: [strVal] }
+    if (aliasToCanonical.size > 0) {
+      const matchedCanonical = aliasToCanonical.get(strVal)
+      if (matchedCanonical !== undefined) {
+        return { id: q.id, selected: [matchedCanonical] }
       }
       return { id: q.id, selected: [], ...(strVal.trim().length > 0 ? { custom: strVal.trim() } : {}) }
     }
@@ -875,15 +933,22 @@ export function createInteractionRoutes(shared: DshAdapterSharedContext): {
       }
     }
 
-    const dshOutcome: ApprovalOutcome = decision === 'reject' ? 'rejected' : 'allowed-once'
+    const dshOutcome = (decision === 'reject'
+      ? 'rejected'
+      : (decision === 'always' ? 'allowed-always' : 'allowed-once')) as ApprovalOutcome
     repliedApprovalIds.add(targetDshId)
     knownApprovalIds.delete(targetDshId)
 
     const bridgeAny = shared.bridge as unknown as {
-      resolveApproval: (id: string, outcome: ApprovalOutcome, meta?: { decision?: string; message?: string }) => void
+      resolveApproval: (
+        id: string,
+        outcome: ApprovalOutcome,
+        meta?: { decision?: string; message?: string; persist?: boolean },
+      ) => void
     }
     bridgeAny.resolveApproval(targetDshId, dshOutcome, {
       decision,
+      ...(decision === 'always' ? { persist: true } : {}),
       ...(rejectMessage !== undefined ? { message: rejectMessage } : {}),
     })
     if (matched !== undefined && typeof matched.resolve === 'function') {

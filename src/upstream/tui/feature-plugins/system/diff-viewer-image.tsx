@@ -7,7 +7,7 @@ import { useTheme } from "../../context/theme"
 import { useDialog } from "../../ui/dialog"
 
 export function isDiffImageFile(file: string) {
-  return /\.(png|jpe?g|webp|gif)$/i.test(file)
+  return /\.(png|jpe?g|webp|gif|bmp)$/i.test(file)
 }
 
 export function DiffViewerImage(props: {

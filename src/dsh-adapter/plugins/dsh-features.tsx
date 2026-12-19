@@ -27,10 +27,15 @@ import { createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-j
 export const DSH_PLUGIN_ID = 'dsh.features'
 export const DSH_STATE_URL = 'http://dsh.local/api/dsh/state'
 export const DSH_ACTION_URL = 'http://dsh.local/api/dsh/action'
+export const DSH_SETTINGS_URL = 'http://dsh.local/api/dsh/settings'
 export const DSH_PLUGINS_URL = 'http://dsh.local/api/plugin'
+export const DSH_UPDATE_STATUS_URL = 'http://dsh.local/api/dsh/update/status'
+export const DSH_UPDATE_CHECK_URL = 'http://dsh.local/api/dsh/update/check'
+export const DSH_UPDATE_APPLY_URL = 'http://dsh.local/api/dsh/update/apply'
+export const DSH_UPDATE_CANCEL_URL = 'http://dsh.local/api/dsh/update/cancel'
 export const MAX_FEEDBACK_NOTE_BYTES = 8192
 
-const READ_INSPECTION_TOOLS = /^(?:read|fs_read|read_file|view|view_file|file_read)$/i
+const FALLBACK_INSPECTION_RE = /^(?:read|fs_read|read_file|view|view_file|file_read)$/i
 
 declare global {
   // Zero-TCP in-process fetch hook wired by `src/dsh-adapter/` before `Tui.run()` boots.
@@ -135,8 +140,41 @@ export interface DshSubagentSummary {
   readonly role?: string
 }
 
+export interface DshPermissionPresetOption {
+  readonly name: string
+  readonly title?: string
+  readonly description?: string
+}
+
+export interface DshCapabilities {
+  readonly subagents?: boolean
+  readonly teams?: boolean
+  readonly goals?: boolean
+  readonly schedules?: boolean
+  readonly workflows?: boolean
+  readonly skills?: boolean
+  readonly settings?: boolean
+  readonly permissionPresets?: boolean
+  readonly accountAuth?: boolean
+  readonly persistentPty?: boolean
+  readonly pluginManager?: boolean
+}
+
+export interface DshSettingsDescriptor {
+  readonly ns?: string
+  readonly namespace?: string
+  readonly title?: string
+  readonly description?: string
+  readonly revision?: number
+  readonly schema?: Record<string, unknown>
+  readonly value?: Record<string, unknown>
+  readonly secrets?: ReadonlyArray<{ readonly name?: string; readonly ref?: string; readonly path?: string | readonly string[]; readonly hasSecret?: boolean }>
+}
+
 export interface DshStateSnapshot {
   readonly permissionMode: string
+  readonly permissionPresetOptions?: readonly DshPermissionPresetOption[]
+  readonly capabilities?: DshCapabilities
   readonly registeredToolNames: readonly string[]
   readonly presets: readonly DshPresetEntry[]
   readonly activePreset?: string
@@ -397,6 +435,38 @@ export function normalizeDshState(payload: unknown): DshStateSnapshot {
 
   const registeredToolNames = asStringArray(unwrapped.registeredToolNames)
 
+  const rawPermPresets = Array.isArray(unwrapped.permissionPresetOptions) ? unwrapped.permissionPresetOptions : []
+  const permissionPresetOptions: DshPermissionPresetOption[] = rawPermPresets
+    .map((entry): DshPermissionPresetOption | undefined => {
+      if (typeof entry === 'string' && entry.trim()) return { name: entry.trim(), title: entry.trim() }
+      if (isRecord(entry)) {
+        const name = (asString(entry.name) || asString(entry.id)).trim()
+        if (!name) return undefined
+        const title = (asString(entry.title) || asString(entry.label) || name).trim()
+        const description = asString(entry.description).trim() || undefined
+        return { name, title, ...(description ? { description } : {}) }
+      }
+      return undefined
+    })
+    .filter((entry): entry is DshPermissionPresetOption => entry !== undefined)
+
+  const rawCaps = isRecord(unwrapped.capabilities) ? unwrapped.capabilities : undefined
+  const capabilities: DshCapabilities | undefined = rawCaps
+    ? {
+        ...(typeof rawCaps.subagents === 'boolean' ? { subagents: rawCaps.subagents } : {}),
+        ...(typeof rawCaps.teams === 'boolean' ? { teams: rawCaps.teams } : {}),
+        ...(typeof rawCaps.goals === 'boolean' ? { goals: rawCaps.goals } : {}),
+        ...(typeof rawCaps.schedules === 'boolean' ? { schedules: rawCaps.schedules } : {}),
+        ...(typeof rawCaps.workflows === 'boolean' ? { workflows: rawCaps.workflows } : {}),
+        ...(typeof rawCaps.skills === 'boolean' ? { skills: rawCaps.skills } : {}),
+        ...(typeof rawCaps.settings === 'boolean' ? { settings: rawCaps.settings } : {}),
+        ...(typeof rawCaps.permissionPresets === 'boolean' ? { permissionPresets: rawCaps.permissionPresets } : {}),
+        ...(typeof rawCaps.accountAuth === 'boolean' ? { accountAuth: rawCaps.accountAuth } : {}),
+        ...(typeof rawCaps.persistentPty === 'boolean' ? { persistentPty: rawCaps.persistentPty } : {}),
+        ...(typeof rawCaps.pluginManager === 'boolean' ? { pluginManager: rawCaps.pluginManager } : {}),
+      }
+    : undefined
+
   const rawPresets = Array.isArray(unwrapped.presets)
     ? unwrapped.presets
     : Array.isArray(unwrapped.availablePresets)
@@ -644,6 +714,8 @@ export function normalizeDshState(payload: unknown): DshStateSnapshot {
 
   return {
     permissionMode,
+    ...(permissionPresetOptions.length > 0 ? { permissionPresetOptions } : {}),
+    ...(capabilities !== undefined ? { capabilities } : {}),
     registeredToolNames,
     presets,
     activePreset,
@@ -859,15 +931,50 @@ export function DshPermissionDialog(props: {
   const currentMode = createMemo(() => canonicalizePermissionValue(state().permissionMode))
   const toolCountLabel = createMemo(() => `已加载 ${state().registeredToolNames.length} 个工具`)
 
-  const options = createMemo<DialogSelectOption<string>[]>(() =>
-    PERMISSION_MODES.map((item) => ({
+  const options = createMemo<DialogSelectOption<string>[]>(() => {
+    const live = state().permissionPresetOptions
+    if (Array.isArray(live) && live.length > 0) {
+      const mapped: DialogSelectOption<string>[] = live.map((item) => {
+        const canonical = canonicalizePermissionValue(item.name)
+        const known = PERMISSION_MODES.find((m) => m.value === canonical)
+        const hasCustomTitle = Boolean(item.title && item.title.trim() && item.title.trim() !== item.name)
+        const hasCustomDesc = Boolean(item.description && item.description.trim() && item.description.trim() !== item.name)
+        const title = hasCustomTitle ? item.title! : (known?.title ?? item.title ?? item.name)
+        const description = hasCustomDesc ? item.description! : (known?.description ?? item.description ?? item.name)
+        const aliases = known?.aliases ?? []
+        const filterValue = known?.value ?? item.name
+        return {
+          title,
+          value: filterValue,
+          description,
+          category: undefined,
+          searchText: `${item.name} ${filterValue} ${title} ${aliases.join(' ')}`,
+          footer: (item.name === currentMode() || filterValue === currentMode()) ? `当前启用 · ${toolCountLabel()}` : toolCountLabel(),
+        }
+      })
+      const seenValues = new Set(mapped.map((m) => m.value))
+      for (const mode of PERMISSION_MODES) {
+        if (!seenValues.has(mode.value)) {
+          mapped.push({
+            title: mode.title,
+            value: mode.value,
+            description: mode.description,
+            category: undefined,
+            searchText: `${mode.value} ${mode.title} ${(mode.aliases ?? []).join(' ')}`,
+            footer: mode.value === currentMode() ? `当前启用 · ${toolCountLabel()}` : toolCountLabel(),
+          })
+        }
+      }
+      return mapped
+    }
+    return PERMISSION_MODES.map((item) => ({
       title: item.title,
       value: item.value,
       description: item.description,
       searchText: `${item.value} ${item.title} ${(item.aliases ?? []).join(' ')}`,
       footer: item.value === currentMode() ? `当前启用 · ${toolCountLabel()}` : toolCountLabel(),
-    })),
-  )
+    }))
+  })
 
   return (
     <DialogSelect
@@ -1842,6 +1949,38 @@ export function DshFeedbackDialog(props: { customFetch?: typeof globalThis.fetch
   )
 }
 
+function formatGalleryDisplayPath(raw: string | undefined, cwd?: string, home?: string, maxLen = 46): string | undefined {
+  if (!raw) return undefined
+  let value = raw.trim()
+  if (!value) return undefined
+  if (/^file:\/\//i.test(value)) {
+    try {
+      value = decodeURIComponent(value.replace(/^file:\/\//i, ''))
+    } catch {
+      value = value.replace(/^file:\/\//i, '')
+    }
+  }
+  const norm = value.replace(/\\/g, '/')
+  const normCwd = cwd ? cwd.replace(/\\/g, '/').replace(/\/+$/, '') : ''
+  const normHome = home ? home.replace(/\\/g, '/').replace(/\/+$/, '') : ''
+  if (normCwd && (norm === normCwd || norm.startsWith(`${normCwd}/`))) {
+    const rel = norm.slice(normCwd.length).replace(/^\/+/, '')
+    if (rel) return rel
+  }
+  if (normHome && (norm === normHome || norm.startsWith(`${normHome}/`))) {
+    return `~/${norm.slice(normHome.length).replace(/^\/+/, '')}`
+  }
+  if (norm.length <= maxLen) return norm
+  const lastSlash = norm.lastIndexOf('/')
+  const fileName = lastSlash >= 0 ? norm.slice(lastSlash + 1) : norm
+  const keepTail = Math.max(fileName.length + 1, Math.min(28, norm.length))
+  if (keepTail + 12 >= maxLen) {
+    return `…/${fileName}`
+  }
+  const headLen = maxLen - keepTail - 1
+  return `${norm.slice(0, headLen)}…${norm.slice(norm.length - keepTail)}`
+}
+
 export function DshImagesDialog(props: {
   context?: Plugin.Context
   customFetch?: typeof globalThis.fetch
@@ -1918,7 +2057,9 @@ export function DshImagesDialog(props: {
             const stateRec = isRecord(rawPart.state) ? rawPart.state : undefined
             const metaRec = isRecord(stateRec?.metadata) ? stateRec.metadata : undefined
             const dshToolName = asString(metaRec?.dshToolName).trim()
-            if (READ_INSPECTION_TOOLS.test(toolName) || READ_INSPECTION_TOOLS.test(dshToolName)) {
+            const isMetaInspection = metaRec?.isInspection === true || metaRec?.category === 'read' || metaRec?.kind === 'read'
+            const hasMetaClass = typeof metaRec?.isInspection === 'boolean' || typeof metaRec?.category === 'string' || typeof metaRec?.kind === 'string'
+            if (isMetaInspection || (!hasMetaClass && (FALLBACK_INSPECTION_RE.test(toolName) || FALLBACK_INSPECTION_RE.test(dshToolName)))) {
               continue
             }
             if (Array.isArray(stateRec?.content)) {
@@ -1939,19 +2080,31 @@ export function DshImagesDialog(props: {
     return base
   })
 
-  const options = createMemo<DialogSelectOption<number>[]>(() =>
-    galleryItems().map((img, idx) => {
+  const activeCwd = () => {
+    const ctxRec = props.context as unknown as { data?: { path?: { cwd?: string } } } | undefined
+    const stateRec = state() as unknown as { cwd?: string }
+    return (typeof stateRec.cwd === 'string' && stateRec.cwd.trim()) || ctxRec?.data?.path?.cwd || process.cwd()
+  }
+
+  const options = createMemo<DialogSelectOption<number>[]>(() => {
+    const cwd = activeCwd()
+    const home = typeof process !== 'undefined' ? process.env.HOME : undefined
+    return galleryItems().map((img, idx) => {
       const dims = img.width && img.height ? `${img.width}×${img.height}` : undefined
+      const displayDesc =
+        formatGalleryDisplayPath(img.path, cwd, home)
+        ?? formatGalleryDisplayPath(img.description, cwd, home)
+        ?? formatGalleryDisplayPath(img.uri, cwd, home)
       return {
         title: img.label,
         value: idx,
         category: img.category,
-        description: img.description,
-        searchText: `${img.label} ${img.category} ${img.description ?? ''} ${img.mime}`,
+        description: displayDesc,
+        searchText: `${img.label} ${img.category} ${displayDesc ?? ''} ${img.description ?? ''} ${img.mime}`,
         footer: [dims, img.mime].filter(Boolean).join(' · '),
       }
-    }),
-  )
+    })
+  })
 
   const openAtIndex = (selectedIndex: number) => {
     const items = galleryItems()
@@ -2199,17 +2352,638 @@ export function DshSidebarSection(props: {
   )
 }
 
+export function DshSettingsDialog(props: {
+  customFetch?: typeof globalThis.fetch
+}) {
+  const dialog = useDialog()
+  const toast = useToast()
+  const theme = useTheme().surface('dialog')
+  const [descriptors, setDescriptors] = createSignal<DshSettingsDescriptor[]>([])
+  const [available, setAvailable] = createSignal(true)
+  const [loading, setLoading] = createSignal(true)
+  const [busy, setBusy] = createSignal(false)
+  const fetchFn = () => props.customFetch ?? globalThis.__dshInProcessFetch ?? globalThis.fetch
+
+  const loadDescriptors = async () => {
+    setLoading(true)
+    try {
+      const res = await fetchFn()(DSH_SETTINGS_URL)
+      if (!res.ok) {
+        setAvailable(false)
+        setDescriptors([])
+        return
+      }
+      const data = await res.json() as { available?: boolean; descriptors?: DshSettingsDescriptor[] }
+      setAvailable(data.available !== false)
+      setDescriptors(Array.isArray(data.descriptors) ? data.descriptors : [])
+    } catch {
+      setAvailable(false)
+      setDescriptors([])
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  onMount(() => {
+    void loadDescriptors()
+  })
+
+  const options = createMemo<DialogSelectOption<{ ns: string; key: string; schema: Record<string, unknown>; current: unknown; revision?: number; isSecret: boolean }>[]>(() => {
+    const out: DialogSelectOption<{ ns: string; key: string; schema: Record<string, unknown>; current: unknown; revision?: number; isSecret: boolean }>[] = []
+    for (const desc of descriptors()) {
+      const ns = (desc.ns || desc.namespace || '').trim()
+      if (!ns) continue
+      const schema = isRecord(desc.schema) ? desc.schema : {}
+      const propsMap = isRecord(schema.properties) ? schema.properties : {}
+      const valMap = isRecord(desc.value) ? desc.value : {}
+      const secretNames = new Set(
+        (desc.secrets ?? [])
+          .map((s) => (typeof s.path === 'string' ? s.path : (Array.isArray(s.path) ? s.path.join('.') : (s.name || s.ref || ''))))
+          .filter(Boolean),
+      )
+      for (const [key, rawField] of Object.entries(propsMap)) {
+        const fieldSchema = isRecord(rawField) ? rawField : {}
+        const isSecret = secretNames.has(key) || fieldSchema.format === 'password'
+        const current = valMap[key]
+        const rawDisplayVal = isSecret
+          ? '••••••••'
+          : (current === undefined ? '未设置' : (typeof current === 'object' ? JSON.stringify(current) : String(current)))
+        const displayVal = (!isSecret && key === 'upstreamRepo')
+          ? rawDisplayVal.replace(/\/opencode\b/gi, '/上游终端基线')
+          : rawDisplayVal
+        out.push({
+          title: `${ns}.${key}`,
+          value: { ns, key, schema: fieldSchema, current, revision: desc.revision, isSecret },
+          description: asString(fieldSchema.description) || asString(fieldSchema.title) || asString(fieldSchema.type) || '配置项',
+          footer: displayVal,
+          searchText: `${ns} ${key} ${asString(fieldSchema.title)} ${asString(fieldSchema.description)}`,
+        })
+      }
+    }
+    return out
+  })
+
+  const applySettingOp = async (ns: string, key: string, nextValue: unknown, expectedRevision?: number) => {
+    if (busy()) return
+    setBusy(true)
+    try {
+      const res = await fetchFn()(DSH_SETTINGS_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ns,
+          ops: [{ op: 'set', path: [key], value: nextValue }],
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        }),
+      })
+      const body = await res.json().catch(() => ({})) as { ok?: boolean; error?: { message?: string }; descriptors?: DshSettingsDescriptor[] }
+      if (!res.ok || body.ok === false) {
+        toast.show({
+          variant: 'error',
+          title: '宿主配置',
+          message: body.error?.message || `更新 ${ns}.${key} 失败 (HTTP ${String(res.status)})`,
+        })
+        return
+      }
+      if (Array.isArray(body.descriptors)) setDescriptors(body.descriptors)
+      toast.show({ variant: 'success', title: '宿主配置', message: `已更新 ${ns}.${key}` })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <DialogSelect
+      title="宿主与插件配置"
+      description={loading() ? '正在读取宿主配置 Schema…' : (!available() ? '当前宿主未挂载 settings 服务' : `共发现 ${descriptors().length} 个配置命名空间`)}
+      placeholder="搜索配置项（namespace.key）"
+      options={options()}
+      locked={busy() || loading()}
+      footer={<text fg={theme.text.muted}>回车切换布尔值、枚举项或打开编辑框</text>}
+      onSelect={(option) => {
+        const { ns, key, schema, current, revision, isSecret } = option.value
+        const fieldType = asString(schema.type)
+        const enumVals = Array.isArray(schema.enum) ? schema.enum : undefined
+        if (fieldType === 'boolean') {
+          void applySettingOp(ns, key, !Boolean(current), revision)
+          return
+        }
+        if (enumVals && enumVals.length > 0) {
+          dialog.replace(() => (
+            <DialogSelect
+              title={`选择 ${ns}.${key}`}
+              options={enumVals.map((v) => ({ title: String(v), value: v, footer: v === current ? '当前值' : '' }))}
+              current={current}
+              onSelect={(picked) => {
+                void applySettingOp(ns, key, picked.value, revision).then(() => dialog.clear())
+              }}
+            />
+          ))
+          return
+        }
+        toast.show({
+          variant: 'info',
+          title: `${ns}.${key}`,
+          message: isSecret
+            ? '敏感字段已脱敏，请通过 /apikey 或宿主配置接口更新'
+            : `当前值：${current === undefined ? '未设置' : String(current)}`,
+        })
+      }}
+    />
+  )
+}
+
+interface DshUpdateVersionItem {
+  readonly version: string
+  readonly publishedAt?: string
+  readonly tags: readonly string[]
+  readonly prerelease: boolean
+  readonly deprecated?: string
+  readonly bundle: boolean
+  readonly compatible: boolean
+  readonly incompatibleReason?: string
+}
+
+interface DshUpdateLogItem {
+  readonly timestamp: number
+  readonly requestId?: string
+  readonly jobId: string
+  readonly stream: 'stdout' | 'stderr'
+  readonly text: string
+  readonly exitCode?: number | null
+}
+
+interface DshUpdateStatusData {
+  readonly pluginUpdate: {
+    readonly available: boolean
+    readonly targetBundle: string | null
+    readonly installedVersion: string | null
+    readonly updateKind: 'registry' | 'git' | null
+    readonly latestVersion: string | null
+    readonly hasUpdate: boolean
+    readonly versions: readonly DshUpdateVersionItem[]
+    readonly omittedVersions: number
+    readonly status: string
+    readonly step: string | null
+    readonly activeRequestId: string | null
+    readonly lastCheckedAt: string | null
+    readonly lastResult: {
+      readonly from: string
+      readonly to: string
+      readonly step: string
+      readonly application: string
+      readonly restartReason?: string
+      readonly error?: string
+      readonly restored: boolean
+    } | null
+    readonly logs: readonly DshUpdateLogItem[]
+    readonly error: string | null
+  }
+  readonly upstreamSync: {
+    readonly present: boolean
+    readonly schemaVersion: number
+    readonly upstreamRepo: string
+    readonly upstreamTag: string
+    readonly upstreamCommit: string
+    readonly syncedAt: string | null
+    readonly opentuiVersion: string | null
+    readonly opentuiPackages: readonly string[]
+    readonly protectedLocalFiles: readonly string[]
+    readonly hygieneGates: Readonly<Record<string, unknown>>
+    readonly remoteStatus: 'skipped' | 'offline' | 'up-to-date' | 'update-available'
+    readonly latestRemoteTag: string | null
+    readonly lastCheckedAt: string | null
+    readonly error: string | null
+  }
+  readonly settings: {
+    readonly autoCheckUpdates: boolean
+    readonly updateCheckIntervalHours: number
+    readonly updateSource: 'registry' | 'git'
+    readonly upstreamRepo: string
+  }
+}
+
+function formatUpdateStepLabel(step: string | null): string {
+  switch (step) {
+    case 'checking': return '正在检查版本'
+    case 'removing': return '正在卸载旧版'
+    case 'installing': return '正在安装新版'
+    case 'restoring': return '更新失败正在自动回滚'
+    default: return '空闲'
+  }
+}
+
+function formatRestartReasonLabel(reason?: string): string {
+  switch (reason) {
+    case 'no-hmr': return '当前运行模式未启用热更新'
+    case 'package-moved': return '包安装路径已变更'
+    case 'host-module': return '涉及宿主进程已导入模块'
+    case 'unmanaged-plugin': return '涉及非 Loader 托管插件'
+    case 'module-comparison': return '无法比对已加载模块与磁盘文件'
+    default: return reason ? `原因：${reason}` : '请重启宿主进程以应用变更'
+  }
+}
+
+function formatRemoteStatusLabel(status: string): string {
+  switch (status) {
+    case 'up-to-date': return '已与远端最新标签一致'
+    case 'update-available': return '远端存在新标签'
+    case 'offline': return '离线或网络不可达'
+    default: return '未发起远端联网检查'
+  }
+}
+
+export function DshUpdateDialog(props: {
+  customFetch?: typeof globalThis.fetch
+}) {
+  const dialog = useDialog()
+  const toast = useToast()
+  const theme = useTheme().surface('dialog')
+  const [statusData, setStatusData] = createSignal<DshUpdateStatusData | null>(null)
+  const [loading, setLoading] = createSignal(true)
+  const [busy, setBusy] = createSignal(false)
+  const fetchFn = () => props.customFetch ?? globalThis.__dshInProcessFetch ?? globalThis.fetch
+
+  const loadStatus = async () => {
+    try {
+      const res = await fetchFn()(DSH_UPDATE_STATUS_URL)
+      if (!res.ok) return
+      const data = await res.json() as DshUpdateStatusData
+      setStatusData(data)
+    } catch {
+      // Leave previous snapshot in place on transient read failure.
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  onMount(() => {
+    dialog.setSize('large')
+    void loadStatus()
+    const unsub = subscribeDshStateRefresh(() => {
+      void loadStatus()
+    })
+    const timer = setInterval(() => {
+      if (statusData()?.pluginUpdate.status === 'updating' || busy()) {
+        void loadStatus()
+      }
+    }, 300)
+    timer.unref?.()
+    onCleanup(() => {
+      clearInterval(timer)
+      unsub()
+    })
+  })
+
+  const runCheck = async () => {
+    if (busy()) return
+    setBusy(true)
+    try {
+      const res = await fetchFn()(DSH_UPDATE_CHECK_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ checkUpstreamRemote: false }),
+      })
+      if (res.ok) {
+        const data = await res.json() as DshUpdateStatusData
+        setStatusData(data)
+        const latest = data.pluginUpdate.latestVersion
+        if (data.pluginUpdate.hasUpdate && latest) {
+          toast.show({ variant: 'info', title: '插件更新', message: `检测到可用新版本 v${latest}` })
+        } else if (!data.pluginUpdate.available) {
+          toast.show({ variant: 'warning', title: '插件更新', message: '当前宿主未挂载插件管理服务' })
+        } else {
+          toast.show({ variant: 'success', title: '插件更新', message: '当前已是最新兼容版本' })
+        }
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const runApply = async (version: string) => {
+    if (busy()) return
+    const snap = statusData()
+    const requestId = `tui-upd-${Date.now().toString(36)}`
+    setBusy(true)
+    try {
+      const res = await fetchFn()(DSH_UPDATE_APPLY_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ...(snap?.pluginUpdate.targetBundle ? { bundleName: snap.pluginUpdate.targetBundle } : {}),
+          version,
+          requestId,
+        }),
+      })
+      const body = await res.json().catch(() => ({})) as {
+        from?: string
+        to?: string
+        application?: string
+        restartReason?: string
+        error?: string
+        restored?: boolean
+      }
+      await loadStatus()
+      if (body.application === 'applied') {
+        toast.show({ variant: 'success', title: '插件更新', message: `已热更新生效：v${body.from ?? ''} -> v${body.to ?? version}` })
+      } else if (body.application === 'restart-required') {
+        toast.show({
+          variant: 'warning',
+          title: '插件更新',
+          message: `已安装完成，请重启宿主进程生效（${formatRestartReasonLabel(body.restartReason)}）`,
+        })
+      } else if (body.application === 'cancelled') {
+        toast.show({ variant: 'info', title: '插件更新', message: '已取消更新' })
+      } else if (body.restored) {
+        toast.show({ variant: 'error', title: '插件更新', message: `安装失败，已自动回滚至 v${body.from ?? ''}` })
+      } else {
+        toast.show({ variant: 'error', title: '插件更新', message: body.error || '更新失败' })
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const runCancel = async () => {
+    const reqId = statusData()?.pluginUpdate.activeRequestId
+    if (!reqId) return
+    const res = await fetchFn()(DSH_UPDATE_CANCEL_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: reqId }),
+    })
+    const body = await res.json().catch(() => ({})) as { outcome?: string }
+    const msg = body.outcome === 'cancelled'
+      ? '已取消更新'
+      : body.outcome === 'too-late'
+        ? '已进入生效阶段，无法取消'
+        : '当前没有可取消的更新任务'
+    toast.show({ variant: 'info', title: '插件更新', message: msg })
+    await loadStatus()
+  }
+
+  const options = createMemo<DialogSelectOption<{ kind: string; version?: string }>[]>(() => {
+    const out: DialogSelectOption<{ kind: string; version?: string }>[] = []
+    const snap = statusData()
+    const pu = snap?.pluginUpdate
+    if (pu?.activeRequestId) {
+      out.push({
+        title: '取消当前更新任务',
+        value: { kind: 'cancel' },
+        description: `当前阶段：${formatUpdateStepLabel(pu.step)}`,
+        footer: pu.activeRequestId,
+        searchText: 'cancel 取消 更新',
+      })
+    }
+    out.push({
+      title: '立即检查更新',
+      value: { kind: 'check' },
+      description: pu?.lastCheckedAt ? `上次检查：${pu.lastCheckedAt}` : '尚未执行检查',
+      footer: snap?.settings.autoCheckUpdates ? '自动检查已开启' : '自动检查已关闭',
+      searchText: 'check 检查 更新',
+    })
+    for (const ver of pu?.versions ?? []) {
+      const badge = ver.compatible
+        ? (ver.deprecated ? '已弃用' : (ver.tags.includes('latest') ? '最新稳定版' : '兼容'))
+        : '不兼容'
+      out.push({
+        title: `升级至 v${ver.version}`,
+        value: { kind: 'apply', version: ver.version },
+        description: ver.incompatibleReason || ver.deprecated || ver.publishedAt || '点击回车执行升级',
+        footer: badge,
+        searchText: `${ver.version} ${ver.tags.join(' ')}`,
+      })
+    }
+    out.push({
+      title: '查看上游终端基线同步状态',
+      value: { kind: 'upstream' },
+      description: snap?.upstreamSync.upstreamTag
+        ? `当前锁定标签：${snap.upstreamSync.upstreamTag}`
+        : '查看本地锁文件与静态门禁阈值',
+      footer: '/upstream-sync',
+      searchText: 'upstream 同步 基线',
+    })
+    return out
+  })
+
+  const statusSummary = createMemo(() => {
+    const snap = statusData()
+    if (loading()) return '正在读取更新状态…'
+    if (!snap) return '未能读取更新状态'
+    const pu = snap.pluginUpdate
+    if (!pu.available) return '当前宿主未挂载插件管理服务，已降级为只读状态'
+    const current = pu.installedVersion ? `v${pu.installedVersion}` : '未知'
+    const latest = pu.latestVersion ? `v${pu.latestVersion}` : '暂无更高版本'
+    if (pu.status === 'updating') return `${formatUpdateStepLabel(pu.step)}（当前 ${current}）`
+    if (pu.lastResult) {
+      const r = pu.lastResult
+      if (r.application === 'applied') return `已热更新生效：v${r.from} -> v${r.to}`
+      if (r.application === 'restart-required') return `已安装完成，请重启宿主进程生效（${formatRestartReasonLabel(r.restartReason)}）`
+      if (r.application === 'cancelled') return `已取消更新（保持 v${r.from}）`
+      if (r.restored) return `安装失败，已自动回滚至 v${r.from}`
+      if (r.application === 'failed') return `更新失败：${r.error || '未知错误'}`
+    }
+    return `当前 ${current} | 最新 ${latest} | 自动检查：${snap.settings.autoCheckUpdates ? '开启' : '关闭'}`
+  })
+
+  const logTail = createMemo(() => {
+    const logs = statusData()?.pluginUpdate.logs ?? []
+    return logs.slice(-5).map((item) => item.text.replace(/\s+$/u, '')).filter(Boolean)
+  })
+
+  return (
+    <DialogSelect
+      title="插件自动更新与版本管理"
+      description={statusSummary()}
+      placeholder="选择操作或目标版本"
+      options={options()}
+      locked={loading()}
+      footer={
+        <box flexDirection="column">
+          <Show when={logTail().length > 0}>
+            <For each={logTail()}>
+              {(line) => <text fg={theme.text.muted} wrapMode="none" truncate>{line}</text>}
+            </For>
+          </Show>
+          <text fg={theme.text.muted}>回车执行所选操作；更新进行中可选择取消任务</text>
+        </box>
+      }
+      onSelect={(option) => {
+        if (option.value.kind === 'check') {
+          void runCheck()
+        } else if (option.value.kind === 'cancel') {
+          void runCancel()
+        } else if (option.value.kind === 'apply' && option.value.version) {
+          void runApply(option.value.version)
+        } else if (option.value.kind === 'upstream') {
+          dialog.replace(() => <DshUpstreamSyncDialog customFetch={props.customFetch} />)
+        }
+      }}
+    />
+  )
+}
+
+export function DshUpstreamSyncDialog(props: {
+  customFetch?: typeof globalThis.fetch
+}) {
+  const dialog = useDialog()
+  const toast = useToast()
+  const theme = useTheme().surface('dialog')
+  const [statusData, setStatusData] = createSignal<DshUpdateStatusData | null>(null)
+  const [loading, setLoading] = createSignal(true)
+  const fetchFn = () => props.customFetch ?? globalThis.__dshInProcessFetch ?? globalThis.fetch
+
+  const loadStatus = async () => {
+    try {
+      const res = await fetchFn()(DSH_UPDATE_STATUS_URL)
+      if (!res.ok) return
+      setStatusData(await res.json() as DshUpdateStatusData)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  onMount(() => {
+    dialog.setSize('large')
+    void loadStatus()
+  })
+
+  const runRemoteCheck = async () => {
+    const res = await fetchFn()(DSH_UPDATE_CHECK_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ checkUpstreamRemote: true }),
+    })
+    if (res.ok) {
+      const data = await res.json() as DshUpdateStatusData
+      setStatusData(data)
+      toast.show({
+        variant: data.upstreamSync.remoteStatus === 'offline' ? 'warning' : 'info',
+        title: '上游基线检查',
+        message: formatRemoteStatusLabel(data.upstreamSync.remoteStatus),
+      })
+    }
+  }
+
+  const options = createMemo<DialogSelectOption<{ kind: string }>[]>(() => {
+    const up = statusData()?.upstreamSync
+    const shortCommit = up?.upstreamCommit ? up.upstreamCommit.slice(0, 7) : '未记录'
+    const gateEntries = Object.entries(up?.hygieneGates ?? {})
+    const gateLabelMap: Record<string, string> = {
+      maxUnshimmedBunRefs: '未垫片运行时引用上限',
+      maxVisibleOpenCodeMentions: '可见旧品牌词上限',
+      maxFitCoverCount: '裁切填充模式上限',
+      maxOnKeyPressProps: '旧版按键属性上限',
+    }
+    const formatGateLabel = (key: string) => gateLabelMap[key] ?? key.replace(/opencode/gi, '旧品牌')
+    const out: DialogSelectOption<{ kind: string }>[] = [
+      {
+        title: '检查远端最新标签',
+        value: { kind: 'remote-check' },
+        description: formatRemoteStatusLabel(up?.remoteStatus ?? 'skipped'),
+        footer: up?.latestRemoteTag || '未拉取',
+      },
+      {
+        title: `上游基线快照：${up?.upstreamTag || '未锁定'}`,
+        value: { kind: 'noop' },
+        description: `提交：${shortCommit} | 锁定标签：${up?.upstreamTag || '未锁定'}`,
+        footer: up?.present ? '锁文件有效' : '锁文件缺失',
+      },
+      {
+        title: `核心渲染库版本：${up?.opentuiVersion || '未记录'}`,
+        value: { kind: 'noop' },
+        description: `关联包数量：${String(up?.opentuiPackages.length ?? 0)} | 受保护本地文件：${String(up?.protectedLocalFiles.length ?? 0)}`,
+        footer: up?.syncedAt || '未同步',
+      },
+    ]
+    if (gateEntries.length > 0) {
+      for (const [gateKey, gateVal] of gateEntries.slice(0, 4)) {
+        out.push({
+          title: `静态门禁：${formatGateLabel(gateKey)}`,
+          value: { kind: 'noop' },
+          description: '上游三路同步后必须通过的静态校验阈值',
+          footer: typeof gateVal === 'object' ? JSON.stringify(gateVal) : String(gateVal),
+        })
+      }
+    }
+    out.push({
+      title: '命令行三路同步指引',
+      value: { kind: 'guide' },
+      description: 'npm run sync:upstream -- --check',
+      footer: '回车查看提示',
+    })
+    out.push({
+      title: '返回插件更新面板',
+      value: { kind: 'back' },
+      description: '切换回 /update 自动更新与版本管理',
+      footer: '/update',
+    })
+    return out
+  })
+
+  return (
+    <DialogSelect
+      title="上游终端基线锁定与同步状态"
+      description={loading() ? '正在读取 upstream-lock.json…' : (statusData()?.upstreamSync.present ? '已加载本地上游锁定快照' : '当前目录未检测到 upstream-lock.json（并行构建或精简环境）')}
+      placeholder="查看锁定信息或发起远端检查"
+      options={options()}
+      locked={loading()}
+      footer={<text fg={theme.text.muted}>开发者可在仓库根目录执行 npm run sync:upstream -- --check 进行干跑核查</text>}
+      onSelect={(option) => {
+        if (option.value.kind === 'remote-check') {
+          void runRemoteCheck()
+        } else if (option.value.kind === 'guide') {
+          toast.show({ variant: 'info', title: '三路同步指引', message: '请在终端执行 npm run sync:upstream -- --check' })
+        } else if (option.value.kind === 'back') {
+          dialog.replace(() => <DshUpdateDialog customFetch={props.customFetch} />)
+        }
+      }}
+    />
+  )
+}
+
 function DshPluginCommands(props: { context: Plugin.Context }) {
-  props.context.keymap.layer(() => ({
-    mode: 'global',
-    commands: [
+  const { state } = useDshSnapshot()
+  const toast = useToast()
+  let notifiedVersion: string | null = null
+
+  onMount(() => {
+    const checkNotice = async () => {
+      try {
+        const res = await dshFetch(DSH_UPDATE_STATUS_URL, { method: 'GET' })
+        if (!res.ok) return
+        const body = await res.json() as Partial<DshUpdateStatusData>
+        const latest = body.pluginUpdate?.latestVersion
+        if (body.pluginUpdate?.hasUpdate && latest && notifiedVersion !== latest) {
+          notifiedVersion = latest
+          toast.show({
+            variant: 'info',
+            title: '插件更新',
+            message: `检测到新版本 v${latest}，输入 /update 查看并升级`,
+          })
+        }
+      } catch {
+        // Non-blocking background check notice.
+      }
+    }
+    const unsub = subscribeDshStateRefresh(() => {
+      void checkNotice()
+    })
+    onCleanup(unsub)
+  })
+
+  props.context.keymap.layer(() => {
+    const caps = state().capabilities
+    const commands = [
       {
         id: 'dsh.permission',
         title: '权限审批模式',
         description: '切换文件编辑与终端命令执行审批策略',
         group: '扩展与协作',
         slash: { name: 'permission', aliases: ['权限'] },
-        palette: true,
+        palette: true as const,
+        enabled: caps?.permissionPresets !== false,
         run() {
           props.context.ui.dialog.show(() => <DshPermissionDialog />)
         },
@@ -2220,7 +2994,8 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
         description: '在会话首轮对话前选择代理角色预设',
         group: '扩展与协作',
         slash: { name: 'preset', aliases: ['presets', '预设'] },
-        palette: true,
+        palette: true as const,
+        enabled: true,
         run() {
           props.context.ui.dialog.show(() => <DshPresetDialog />)
         },
@@ -2231,7 +3006,8 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
         description: '查看共享团队任务、负责人与写入范围冲突告警',
         group: '扩展与协作',
         slash: { name: 'team', aliases: ['团队'] },
-        palette: true,
+        palette: true as const,
+        enabled: caps?.teams !== false,
         run() {
           props.context.ui.dialog.show(() => <DshTeamDialog />)
         },
@@ -2242,7 +3018,8 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
         description: '创建、暂停、启用或删除 Cron 周期与延时任务',
         group: '扩展与协作',
         slash: { name: 'schedule', aliases: ['schedules', '定时'] },
-        palette: true,
+        palette: true as const,
+        enabled: caps?.schedules !== false,
         run() {
           props.context.ui.dialog.show(() => <DshScheduleDialog />)
         },
@@ -2253,7 +3030,8 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
         description: '查看已加载的 Cordis 扩展包、搜索安装插件或配置市场索引',
         group: '扩展与协作',
         slash: { name: 'market', aliases: ['plugins', '市场'] },
-        palette: true,
+        palette: true as const,
+        enabled: true,
         run() {
           props.context.ui.dialog.show(() => <DshMarketDialog />)
         },
@@ -2264,8 +3042,9 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
         description: '从本地 .zip 导出文件导入 DeepSeek 历史对话',
         group: '扩展与协作',
         slash: { name: 'import', aliases: ['导入'] },
-        palette: true,
-        run(input) {
+        palette: true as const,
+        enabled: true,
+        run(input?: string) {
           const initialPath = typeof input === 'string' && input.trim() ? input.trim() : undefined
           props.context.ui.dialog.show(() => <DshImportDialog initialPath={initialPath} />)
         },
@@ -2276,7 +3055,8 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
         description: '对最近一条助手回复提交评价与补充备注',
         group: '扩展与协作',
         slash: { name: 'rate', aliases: ['feedback', '反馈'] },
-        palette: true,
+        palette: true as const,
+        enabled: true,
         run() {
           props.context.ui.dialog.show(() => <DshFeedbackDialog />)
         },
@@ -2287,13 +3067,54 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
         description: '预览会话图片附件、已渲染的幻灯片、表格页、PDF 页面与图表',
         group: '扩展与协作',
         slash: { name: 'images', aliases: ['media', 'gallery', '图片'] },
-        palette: true,
+        palette: true as const,
+        enabled: true,
         run() {
           props.context.ui.dialog.show(() => <DshImagesDialog context={props.context} />)
         },
       },
-    ],
-  }))
+      {
+        id: 'dsh.settings',
+        title: '宿主与插件配置',
+        description: '查看并实时热更新宿主插件配置 Schema（敏感字段自动脱敏）',
+        group: '扩展与协作',
+        slash: { name: 'dsh-settings', aliases: ['设置'] },
+        palette: true as const,
+        enabled: caps?.settings !== false,
+        run() {
+          props.context.ui.dialog.show(() => <DshSettingsDialog />)
+        },
+      },
+      {
+        id: 'dsh.update',
+        title: '插件自动更新与版本管理',
+        description: '检查、升级或取消当前插件包更新，查看流式安装日志与回滚结果',
+        group: '扩展与协作',
+        slash: { name: 'update', aliases: ['更新'] },
+        palette: true as const,
+        enabled: true,
+        run() {
+          props.context.ui.dialog.show(() => <DshUpdateDialog />)
+        },
+      },
+      {
+        id: 'dsh.upstream-sync',
+        title: '上游终端基线同步状态',
+        description: '查看 upstream-lock.json 锁定版本、受保护文件与静态门禁阈值',
+        group: '扩展与协作',
+        slash: { name: 'upstream-sync', aliases: ['上游同步'] },
+        palette: true as const,
+        enabled: true,
+        run() {
+          props.context.ui.dialog.show(() => <DshUpstreamSyncDialog />)
+        },
+      },
+    ].filter((cmd) => cmd.enabled)
+    return {
+      mode: 'global' as const,
+      commands,
+    }
+  })
   return null
 }
 

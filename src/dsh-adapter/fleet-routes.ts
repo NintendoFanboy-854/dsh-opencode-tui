@@ -22,7 +22,13 @@ import { Event } from '@opencode/schema/event'
 import { Shell } from '@opencode/schema/shell'
 import { createEffect, createRoot } from 'solid-js'
 import { errorMessageText, isPlainRecord, safeCtxGet, safeTry } from '../bridge/adaptive-schema.ts'
-import { sanitizeChildShellEnvironment } from '../bridge/host-services.ts'
+import { classifyToolSemantics } from '../bridge/fleet-bridge.ts'
+import {
+  getOrCreatePluginUpdateController,
+  PLUGIN_UPDATE_SETTINGS_NS,
+  sanitizeChildShellEnvironment,
+  type PluginUpdateSource,
+} from '../bridge/host-services.ts'
 import type {
   BackgroundJobRow,
   McpServerRow,
@@ -41,7 +47,6 @@ import {
   type RouteHandler,
 } from './shared-types.ts'
 
-const READ_INSPECTION_TOOLS = /^(?:read|fs_read|read_file|view|view_file|file_read)$/i
 const IMAGE_TARGET_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)(?:[?#].*)?$/iu
 const IMAGE_URI_SCHEME_RE = /^(?:media:|data:image\/|http:\/\/dsh\.local\/api\/(?:experimental|dsh)\/media\/)/iu
 const DSH_LOCAL_MEDIA_HASH_RE = /^http:\/\/dsh\.local\/api\/(?:experimental|dsh)\/media\/([^/?#]+)/iu
@@ -389,6 +394,15 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
     out.push(desc)
   }
 
+  const readMediaDims = (hash: string | undefined): { readonly width?: number; readonly height?: number } => {
+    if (!hash) return {}
+    const entry = shared.media.get(hash) as { readonly width?: number; readonly height?: number } | undefined
+    return {
+      ...(typeof entry?.width === 'number' && entry.width > 0 ? { width: entry.width } : {}),
+      ...(typeof entry?.height === 'number' && entry.height > 0 ? { height: entry.height } : {}),
+    }
+  }
+
   const registerDeliverableItem = (deliv: PresentedDeliverableItem): void => {
     if (!deliv.isImage) return
     const key = deliv.hostPath ?? deliv.path
@@ -404,12 +418,14 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
     const targetPath = expandedTarget ? path.resolve(baseDir, expandedTarget) : undefined
     const hash = targetPath ? shared.media.registerFilePathSync?.(targetPath, mime) : undefined
     if (hash) seen.add(`media:${hash}`)
+    const dims = readMediaDims(hash)
     pushUnique({
       id: `deliverable:${deliv.callId}:${deliv.displayPath}`,
       title: deliv.description ? `${deliv.displayPath} — ${deliv.description}` : deliv.displayPath,
       mime,
       ...(hash !== undefined ? { uri: `media:${hash}` } : {}),
       ...(targetPath !== undefined ? { hostPath: targetPath } : {}),
+      ...dims,
     })
   }
 
@@ -420,13 +436,17 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
     seen.add(dedupKey)
     const mime = img.mediaType || 'image/png'
     let uri: string | undefined
+    let hash: string | undefined
     if (img.pngBytes !== undefined && img.pngBytes.byteLength > 0) {
-      const hash = shared.media.registerBuffer(img.pngBytes, mime, img.hostPath)
+      hash = shared.media.registerBuffer(img.pngBytes, mime, img.hostPath)
       uri = `media:${hash}`
     } else if (img.hostPath !== undefined) {
-      const hash = shared.media.registerFilePathSync?.(img.hostPath, mime)
+      hash = shared.media.registerFilePathSync?.(img.hostPath, mime)
       if (hash) uri = `media:${hash}`
     }
+    const mediaDims = readMediaDims(hash)
+    const width = img.width ?? mediaDims.width
+    const height = img.height ?? mediaDims.height
     pushUnique({
       id: img.id,
       title: img.name || titleFallback,
@@ -434,8 +454,8 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
       ...(uri !== undefined ? { uri } : {}),
       ...(img.hostPath !== undefined ? { hostPath: img.hostPath } : {}),
       ...(img.bytes !== undefined ? { bytes: img.bytes } : {}),
-      ...(img.width !== undefined ? { width: img.width } : {}),
-      ...(img.height !== undefined ? { height: img.height } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
     })
   }
 
@@ -443,8 +463,16 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
     if (rawTarget.startsWith('media:')) {
       const hash = rawTarget.slice('media:'.length).trim()
       if (!hash) return
-      const entry = shared.media.get(hash)
-      const canonicalHash = (entry as { readonly hash?: string } | undefined)?.hash ?? hash
+      const entry = shared.media.get(hash) as {
+        readonly hash?: string
+        readonly bytes: Uint8Array
+        readonly mime: string
+        readonly path?: string
+        readonly name?: string
+        readonly width?: number
+        readonly height?: number
+      } | undefined
+      const canonicalHash = entry?.hash ?? hash
       const mediaUri = `media:${canonicalHash}`
       pushUnique({
         id: `md:${itemId}:${String(refIdx)}`,
@@ -453,6 +481,8 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
         uri: mediaUri,
         ...(entry?.path !== undefined ? { hostPath: entry.path } : {}),
         ...(entry?.bytes !== undefined ? { bytes: entry.bytes.byteLength } : {}),
+        ...(typeof entry?.width === 'number' && entry.width > 0 ? { width: entry.width } : {}),
+        ...(typeof entry?.height === 'number' && entry.height > 0 ? { height: entry.height } : {}),
       })
       return
     }
@@ -461,8 +491,16 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
     if (dshLocalMatch?.[1]) {
       const hash = decodeURIComponent(dshLocalMatch[1]).trim()
       if (!hash) return
-      const entry = shared.media.get(hash)
-      const canonicalHash = (entry as { readonly hash?: string } | undefined)?.hash ?? hash
+      const entry = shared.media.get(hash) as {
+        readonly hash?: string
+        readonly bytes: Uint8Array
+        readonly mime: string
+        readonly path?: string
+        readonly name?: string
+        readonly width?: number
+        readonly height?: number
+      } | undefined
+      const canonicalHash = entry?.hash ?? hash
       pushUnique({
         id: `md:${itemId}:${String(refIdx)}`,
         title: alt || entry?.name || (entry?.path ? path.basename(entry.path) : `图像 ${canonicalHash.slice(0, 10)}`),
@@ -470,6 +508,8 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
         uri: `media:${canonicalHash}`,
         ...(entry?.path !== undefined ? { hostPath: entry.path } : {}),
         ...(entry?.bytes !== undefined ? { bytes: entry.bytes.byteLength } : {}),
+        ...(typeof entry?.width === 'number' && entry.width > 0 ? { width: entry.width } : {}),
+        ...(typeof entry?.height === 'number' && entry.height > 0 ? { height: entry.height } : {}),
       })
       return
     }
@@ -483,12 +523,14 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
         const bytes = new Uint8Array(Buffer.from(rawTarget.slice(commaIdx + 1), 'base64'))
         if (bytes.byteLength > 0) {
           const hash = shared.media.registerBuffer(bytes, mime, undefined, alt || undefined)
+          const dims = readMediaDims(hash)
           pushUnique({
             id: `md:${itemId}:${String(refIdx)}`,
             title: alt || `内联图像 ${String(refIdx + 1)}`,
             mime,
             uri: `media:${hash}`,
             bytes: bytes.byteLength,
+            ...dims,
           })
           return
         }
@@ -532,12 +574,14 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
     if (!isFile) return
     const mime = inferMimeFromPath(absPath, 'image/png')
     const hash = shared.media.registerFilePathSync?.(absPath, mime)
+    const dims = readMediaDims(hash)
     pushUnique({
       id: `md:${itemId}:${String(refIdx)}`,
       title: alt || path.basename(absPath),
       mime,
       uri: hash !== undefined ? `media:${hash}` : pathToFileURL(absPath).href,
       hostPath: absPath,
+      ...dims,
     })
   }
 
@@ -547,13 +591,17 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
     seen.add(key)
     const mime = preview.mediaType || 'image/png'
     let uri: string | undefined
+    let hash: string | undefined
     if (preview.pngBytes !== undefined && preview.pngBytes.byteLength > 0) {
-      const hash = shared.media.registerBuffer(preview.pngBytes, mime, preview.hostPath)
+      hash = shared.media.registerBuffer(preview.pngBytes, mime, preview.hostPath)
       uri = `media:${hash}`
     } else if (preview.hostPath !== undefined) {
-      const hash = shared.media.registerFilePathSync?.(preview.hostPath, mime)
+      hash = shared.media.registerFilePathSync?.(preview.hostPath, mime)
       if (hash) uri = `media:${hash}`
     }
+    const mediaDims = readMediaDims(hash)
+    const width = preview.width ?? mediaDims.width
+    const height = preview.height ?? mediaDims.height
     pushUnique({
       id: preview.id,
       title: preview.title,
@@ -561,8 +609,8 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
       ...(uri !== undefined ? { uri } : {}),
       ...(preview.hostPath !== undefined ? { hostPath: preview.hostPath } : {}),
       ...(preview.bytes !== undefined ? { bytes: preview.bytes } : {}),
-      ...(preview.width !== undefined ? { width: preview.width } : {}),
-      ...(preview.height !== undefined ? { height: preview.height } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
     })
   }
 
@@ -582,7 +630,16 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
         }
       }
     } else if (item.kind === 'tool' && Array.isArray(item.card.images)) {
-      if (READ_INSPECTION_TOOLS.test(item.card.toolName.trim())) continue
+      const sem = classifyToolSemantics(
+        shared.ctx,
+        undefined,
+        item.card.toolName,
+        item.card.parsedArguments,
+        undefined,
+        (item.card.callView as { readonly kind?: string } | undefined)?.kind,
+        item.card.resultView?.card,
+      )
+      if (sem.isInspection) continue
       for (const img of item.card.images) registerTranscriptImage(img, item.card.toolName)
     } else if (item.kind === 'deliverables' && Array.isArray(item.files)) {
       for (const deliv of item.files) registerDeliverableItem(deliv)
@@ -596,6 +653,7 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
   for (const entry of shared.media.listEntries?.() ?? []) {
     if (!entry.mime.startsWith('image/')) continue
     const mediaUri = `media:${entry.hash}`
+    const typedEntry = entry as { readonly width?: number; readonly height?: number }
     pushUnique({
       id: mediaUri,
       title: entry.name || (entry.path ? path.basename(entry.path) : `图像 ${entry.hash.slice(0, 10)}`),
@@ -603,6 +661,8 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
       uri: mediaUri,
       ...(entry.path !== undefined ? { hostPath: entry.path } : {}),
       bytes: entry.bytes.byteLength,
+      ...(typeof typedEntry.width === 'number' && typedEntry.width > 0 ? { width: typedEntry.width } : {}),
+      ...(typeof typedEntry.height === 'number' && typedEntry.height > 0 ? { height: typedEntry.height } : {}),
     })
   }
 
@@ -1398,6 +1458,22 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
       permissionMode: state.permissionPreset ?? 'workspace-write',
       permissionPresetOptions: state.permissionPresetOptions ?? [],
       registeredToolNames: state.registeredToolNames ?? [],
+      capabilities: (() => {
+        const bridgeAny = shared.bridge as unknown as Record<string, unknown>
+        return {
+          subagents: resolveCtxService(shared.ctx, 'subagents') !== undefined || typeof bridgeAny.inspectSubagent === 'function' || (state.fleet?.subagents?.length ?? 0) > 0,
+          teams: resolveCtxService(shared.ctx, 'teams') !== undefined || resolveCtxService(shared.ctx, 'agentTeams') !== undefined || typeof bridgeAny.setTeamMode === 'function' || typeof bridgeAny.toggleTeam === 'function' || Boolean(state.fleet?.teamEnabled) || (state.fleet?.teamTasks?.length ?? 0) > 0 || (state.commands?.some((c) => c.name === 'team') ?? false),
+          goals: resolveCtxService(shared.ctx, 'goals') !== undefined || resolveCtxService(shared.ctx, 'goal') !== undefined || Boolean(state.fleet?.activeGoal),
+          schedules: resolveCtxService(shared.ctx, 'schedules') !== undefined || resolveCtxService(shared.ctx, 'schedule') !== undefined || typeof bridgeAny.createSchedule === 'function' || typeof bridgeAny.addSchedule === 'function' || Array.isArray(state.fleet?.schedules),
+          workflows: resolveCtxService(shared.ctx, 'workflows') !== undefined || resolveCtxService(shared.ctx, 'workflow') !== undefined || (state.fleet?.workflows?.length ?? 0) > 0,
+          skills: resolveCtxService(shared.ctx, 'skills') !== undefined,
+          settings: resolveCtxService(shared.ctx, 'settings') !== undefined,
+          permissionPresets: resolveCtxService(shared.ctx, 'permissionPresets') !== undefined || typeof shared.bridge.setPermissionPreset === 'function' || state.permissionPreset !== null || (state.permissionPresetOptions?.length ?? 0) > 0,
+          accountAuth: resolveCtxService(shared.ctx, 'authorization') !== undefined || resolveCtxService(shared.ctx, 'credentials') !== undefined || Boolean(account),
+          persistentPty: resolveCtxService(shared.ctx, 'pty') !== undefined || resolveCtxService(shared.ctx, 'terminal') !== undefined,
+          pluginManager: resolveCtxService(shared.ctx, 'pluginManager') !== undefined,
+        }
+      })(),
       connectorAccounts: account?.connectorAccounts ?? [],
       accountState: account,
       feedbackRatings: collectFeedbackRatings(shared),
@@ -1838,6 +1914,171 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
     }
     if (method === 'POST' && pathname === '/api/dsh/action') {
       return handleDshAction(request)
+    }
+    const redactSettingsDescriptors = (rawDescriptors: unknown): unknown[] => {
+      if (!Array.isArray(rawDescriptors)) return []
+      return rawDescriptors.map((raw) => {
+        if (!isPlainRecord(raw)) return raw
+        const secrets = Array.isArray(raw.secrets) ? raw.secrets : []
+        const redactedValue = isPlainRecord(raw.value) ? { ...raw.value } : raw.value
+        const secretMeta = secrets.map((sec) => {
+          if (!isPlainRecord(sec)) return sec
+          const fieldPath = typeof sec.path === 'string'
+            ? sec.path
+            : (Array.isArray(sec.path) ? sec.path.join('.') : undefined)
+          const hasSecret = sec.hasSecret === true || sec.configured === true || sec.present === true || true
+          if (isPlainRecord(redactedValue) && fieldPath && fieldPath in redactedValue) {
+            redactedValue[fieldPath] = '••••••••'
+          }
+          return { ...sec, hasSecret }
+        })
+        return {
+          ...raw,
+          ...(raw.value !== undefined ? { value: redactedValue } : {}),
+          ...(secrets.length > 0 ? { secrets: secretMeta } : {}),
+        }
+      })
+    }
+    const updateController = getOrCreatePluginUpdateController({
+      ctx: shared.ctx,
+      enableAutoCheck: false,
+    })
+    const mergeUpdateSettingsDescriptor = (descriptors: unknown[]): unknown[] => {
+      const hasUpdateNs = descriptors.some(
+        d => isPlainRecord(d) && (d.ns === PLUGIN_UPDATE_SETTINGS_NS || d.namespace === PLUGIN_UPDATE_SETTINGS_NS),
+      )
+      if (hasUpdateNs) return descriptors
+      return [...descriptors, updateController.getSettingsDescriptor()]
+    }
+    if (method === 'GET' && pathname === '/api/dsh/settings') {
+      const settingsSvc = resolveCtxService<{ describe?: (opts?: { redactSecrets?: boolean }) => unknown }>(shared.ctx, 'settings')
+      if (settingsSvc === undefined || typeof settingsSvc.describe !== 'function') {
+        return jsonResponse({ available: true, descriptors: [updateController.getSettingsDescriptor()] })
+      }
+      const rawDescriptors = safeTry(() => settingsSvc.describe!({ redactSecrets: true }), [])
+      return jsonResponse({ available: true, descriptors: mergeUpdateSettingsDescriptor(redactSettingsDescriptors(rawDescriptors)) })
+    }
+    if (method === 'POST' && pathname === '/api/dsh/settings') {
+      const body = await readJsonBody(request)
+      const ns = typeof body.ns === 'string' ? body.ns.trim() : (typeof body.namespace === 'string' ? body.namespace.trim() : '')
+      const ops = Array.isArray(body.ops) ? body.ops : []
+      const expectedRevision = typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined
+      if (ns.length === 0) {
+        return errorResponse(400, 'BadRequest', 'Missing required "ns" string in /api/dsh/settings.')
+      }
+      if (ns === PLUGIN_UPDATE_SETTINGS_NS) {
+        const nextSettings = updateController.applySettingsOps(ops)
+        const settingsSvc = resolveCtxService<{ describe?: (opts?: { redactSecrets?: boolean }) => unknown }>(shared.ctx, 'settings')
+        const rawHostDescriptors = settingsSvc !== undefined && typeof settingsSvc.describe === 'function'
+          ? safeTry(() => settingsSvc.describe!({ redactSecrets: true }), [])
+          : []
+        return jsonResponse({
+          ok: true,
+          result: nextSettings,
+          descriptors: mergeUpdateSettingsDescriptor(redactSettingsDescriptors(rawHostDescriptors)),
+        })
+      }
+      const settingsSvc = resolveCtxService<{
+        describe?: (opts?: { redactSecrets?: boolean }) => unknown
+        mutate?: (ns: string, ops: readonly unknown[], expectedRevision?: number) => Promise<unknown> | unknown
+      }>(shared.ctx, 'settings')
+      if (settingsSvc === undefined || typeof settingsSvc.mutate !== 'function') {
+        return errorResponse(503, 'ServiceUnavailable', 'Host settings service is not mounted.')
+      }
+      try {
+        const result = await settingsSvc.mutate(ns, ops, expectedRevision)
+        const latest = typeof settingsSvc.describe === 'function'
+          ? safeTry(() => settingsSvc.describe!({ redactSecrets: true }), [])
+          : []
+        const redactedDescriptors = mergeUpdateSettingsDescriptor(redactSettingsDescriptors(latest))
+        const secretFieldNames = new Set<string>()
+        for (const desc of redactedDescriptors) {
+          if (!isPlainRecord(desc) || !Array.isArray(desc.secrets)) continue
+          for (const sec of desc.secrets) {
+            if (!isPlainRecord(sec)) continue
+            const fp = typeof sec.path === 'string'
+              ? sec.path
+              : (Array.isArray(sec.path) ? sec.path.join('.') : undefined)
+            if (fp) {
+              secretFieldNames.add(fp)
+              const leaf = fp.split('.').pop()
+              if (leaf) secretFieldNames.add(leaf)
+            }
+          }
+        }
+        const redactMutatePayload = (val: unknown): unknown => {
+          if (typeof val === 'string') {
+            return /^sk-[A-Za-z0-9_-]{8,}$/.test(val.trim()) ? '••••••••' : val
+          }
+          if (Array.isArray(val)) return val.map(redactMutatePayload)
+          if (!isPlainRecord(val)) return val
+          const out: Record<string, unknown> = {}
+          for (const [k, v] of Object.entries(val)) {
+            if (
+              secretFieldNames.has(k)
+              || /(?:api[_-]?key|secret|token|password)/iu.test(k)
+            ) {
+              out[k] = typeof v === 'string' && v.length > 0 ? '••••••••' : v
+            } else {
+              out[k] = redactMutatePayload(v)
+            }
+          }
+          return out
+        }
+        const safeResult = redactMutatePayload(result)
+        return jsonResponse({ ok: true, result: safeResult, descriptors: redactedDescriptors })
+      } catch (err) {
+        const msg = errorMessageText(err)
+        const code = typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : ''
+        if (code === 'SETTINGS_CONFLICT' || /\brevision\b.*\bconflict\b|\brevision\b.*\bmismatch\b/iu.test(msg)) {
+          return jsonResponse(
+            { error: { type: 'SETTINGS_CONFLICT', message: msg }, code: 'SETTINGS_CONFLICT' },
+            { status: 409 },
+          )
+        }
+        return errorResponse(500, 'SettingsMutateError', msg)
+      }
+    }
+
+    // --- Plugin Auto-Update & Upstream Sync Endpoints (`/api/dsh/update/*`) ---
+    if (method === 'GET' && pathname === '/api/dsh/update/status') {
+      return jsonResponse(updateController.getStatus())
+    }
+    if (method === 'POST' && pathname === '/api/dsh/update/check') {
+      const body = await readJsonBody(request)
+      const source: PluginUpdateSource | undefined =
+        body.source === 'git' || body.source === 'registry' ? body.source : undefined
+      const checkUpstreamRemote = body.checkUpstreamRemote === true
+      const bundleName = typeof body.bundleName === 'string' && body.bundleName.trim().length > 0
+        ? body.bundleName.trim()
+        : undefined
+      const status = await updateController.checkUpdates({ source, checkUpstreamRemote, bundleName })
+      return jsonResponse(status)
+    }
+    if (method === 'POST' && pathname === '/api/dsh/update/apply') {
+      const body = await readJsonBody(request)
+      const bundleName = typeof body.bundleName === 'string' && body.bundleName.trim().length > 0
+        ? body.bundleName.trim()
+        : undefined
+      const version = typeof body.version === 'string' && body.version.trim().length > 0
+        ? body.version.trim()
+        : undefined
+      const requestId = typeof body.requestId === 'string' && body.requestId.trim().length > 0
+        ? body.requestId.trim()
+        : undefined
+      const result = await updateController.applyUpdate({ bundleName, version, requestId })
+      return jsonResponse(result, { status: result.application === 'failed' ? 500 : 200 })
+    }
+    if (method === 'POST' && pathname === '/api/dsh/update/cancel') {
+      const body = await readJsonBody(request)
+      const requestId = typeof body.requestId === 'string' ? body.requestId.trim() : ''
+      if (requestId.length === 0) {
+        return errorResponse(400, 'BadRequest', 'Missing required "requestId" string in /api/dsh/update/cancel.')
+      }
+      const outcome = await updateController.cancelUpdate(requestId)
+      return jsonResponse(outcome)
     }
 
     // --- MCP Servers & Resources ---

@@ -58,6 +58,8 @@ import { type AutocompleteOption, type AutocompleteRef, Autocomplete } from "./a
 import { useRenderer } from "@opentui/solid"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import { Locale } from "../../util/locale"
+import { multiImageRowHeight } from "../../util/media"
+import { stringWidth } from "../../util/string-width"
 import { errorMessage } from "../../util/error"
 import { createColors, createFrames } from "../../ui/spinner"
 import { useDialog } from "../../ui/dialog"
@@ -458,7 +460,7 @@ export function Prompt(props: PromptProps) {
   const imageAttachments = createMemo(() =>
     (deduplicatePromptImages(store.prompt.files) ?? []).filter((file) => file.uri.startsWith("data:image/")),
   )
-  const imagePreviewHeight = createMemo(() => Math.max(4, Math.min(8, Math.floor(dimensions().height / 4))))
+  const imagePreviewHeight = createMemo(() => multiImageRowHeight(dimensions().height))
   const imagePreviewWidth = createMemo(() => imagePreviewHeight() * 2)
   const visibleImageAttachments = createMemo(() => imageAttachments().slice(0, 3))
 
@@ -1064,6 +1066,8 @@ export function Prompt(props: PromptProps) {
           bind: "!",
           title: "终端命令模式",
           group: "输入",
+          // 防止快速连续按键导致层启用状态滞后：仅当实时输入框为空且光标在开头时才进入终端命令模式
+          enabled: () => input?.plainText === "" && input.visualCursor.offset === 0,
           run: () => {
             setStore("placeholder", randomIndex(shell().length))
             setStore("mode", "shell")
@@ -1789,7 +1793,7 @@ export function Prompt(props: PromptProps) {
                         width={imagePreviewWidth()}
                         height={imagePreviewHeight()}
                         flexBasis={imagePreviewWidth()}
-                        flexShrink={1}
+                        flexShrink={0}
                         onMouseUp={(event: MouseEvent) => {
                           if (event.button !== 0) return
                           event.stopPropagation()
@@ -1807,7 +1811,7 @@ export function Prompt(props: PromptProps) {
                           <image
                             id={`prompt-image-preview-${index()}`}
                             source={file.uri}
-                            fit="cover"
+                            fit="fit"
                             protocol="auto"
                             width="100%"
                             height="100%"
@@ -1819,23 +1823,29 @@ export function Prompt(props: PromptProps) {
                   }}
                 </For>
                 <Show when={imageAttachments().length > visibleImageAttachments().length}>
-                  <box
-                    width={8}
-                    height={imagePreviewHeight()}
-                    flexBasis={8}
-                    flexShrink={1}
-                    alignItems="center"
-                    justifyContent="center"
-                    onMouseUp={(event: MouseEvent) => {
-                      if (event.button !== 0) return
-                      event.stopPropagation()
-                      openImagePreview(visibleImageAttachments().length)
-                    }}
-                  >
-                    <text fg={theme.text.muted} wrapMode="none" truncate>
-                      +{imageAttachments().length - visibleImageAttachments().length} 更多
-                    </text>
-                  </box>
+                  {(() => {
+                    const moreLabel = () => `+${imageAttachments().length - visibleImageAttachments().length} 更多`
+                    const moreWidth = () => stringWidth(moreLabel()) + 2
+                    return (
+                      <box
+                        width={moreWidth()}
+                        height={imagePreviewHeight()}
+                        flexBasis={moreWidth()}
+                        flexShrink={0}
+                        alignItems="center"
+                        justifyContent="center"
+                        onMouseUp={(event: MouseEvent) => {
+                          if (event.button !== 0) return
+                          event.stopPropagation()
+                          openImagePreview(visibleImageAttachments().length)
+                        }}
+                      >
+                        <text fg={theme.text.muted} wrapMode="none">
+                          {moreLabel()}
+                        </text>
+                      </box>
+                    )
+                  })()}
                 </Show>
               </box>
             </Show>

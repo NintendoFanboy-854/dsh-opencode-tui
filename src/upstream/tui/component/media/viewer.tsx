@@ -348,7 +348,15 @@ export function MediaViewer(props: { request: MediaViewerRequest }) {
     const rows = [
       ["名称", Locale.truncateMiddle(mediaName(item), 40)],
       ["类型", item.mime || item.kind],
-      ["分辨率", facts() ? `${facts()!.width}×${facts()!.height}` : "…"],
+      [
+        "分辨率",
+        facts()
+          ? `${facts()!.width}×${facts()!.height}${(() => {
+              const orientation = media.imageDimensions(item)?.orientation ?? item.orientation
+              return orientation && orientation !== 1 ? ` (EXIF ${orientation})` : ""
+            })()}`
+          : "…",
+      ],
       item.kind === "video" && ["时长", metadata() ? formatDuration(metadata()!.duration) : "…"],
       item.kind === "video" && ["帧率", metadata()?.fps ? `${+metadata()!.fps.toFixed(2)} fps` : "…"],
       item.kind === "video" && [
@@ -370,9 +378,7 @@ export function MediaViewer(props: { request: MediaViewerRequest }) {
         "渲染协议",
         media.protocol() === "kitty"
           ? `Kitty 图形 · ${fileState() === "ready" ? "文件传输" : fileState() === "probing" ? "探测中" : "内联传输"}`
-          : media.protocol() === "sixel"
-            ? "Sixel 图形"
-            : "真彩色半块字符",
+          : media.protocolDiagnostic(),
       ],
       [
         "缩放",

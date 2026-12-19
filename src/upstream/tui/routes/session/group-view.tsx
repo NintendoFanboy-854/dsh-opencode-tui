@@ -7,6 +7,7 @@ import { useTheme } from "../../context/theme"
 import { reasoningSummary } from "../../context/thinking"
 import { SplitBorder } from "../../ui/border"
 import { Locale } from "../../util/locale"
+import { toolMetadataCategory } from "../../util/tool-display"
 import { EntryAnchor, GroupAnchor, visitEntries } from "./anchor-view"
 import { groupID } from "./anchors"
 import { instructionPaths, type PartRef, type SessionEntry, type SessionGroup, type SessionNode } from "./grouping/session"
@@ -114,9 +115,16 @@ function GroupContent(props: GroupProps) {
       : props.completed || (tools().length > 0 && tools().every((tool) => tool.part.time.completed !== undefined))
   const label = createMemo(() => {
     const counts = tools().reduce<Record<string, number>>((result, item) => {
+      const category = toolMetadataCategory(item.part.state)
       const tool = toolDisplay(item.part.name)
       const name =
-        tool === "grep" || tool === "glob" || tool === "websearch" ? "search" : tool === "webfetch" ? "fetch" : tool
+        category === "read" || category === "search" || category === "fetch"
+          ? category
+          : tool === "grep" || tool === "glob" || tool === "websearch"
+            ? "search"
+            : tool === "webfetch"
+              ? "fetch"
+              : tool
       result[name] = (result[name] ?? 0) + 1
       return result
     }, {})

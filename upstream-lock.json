@@ -1,0 +1,117 @@
+{
+  "schemaVersion": 1,
+  "upstreamRepo": "anomalyco/opencode",
+  "upstreamTag": "v2.6.4",
+  "upstreamCommit": "a448ad5c1c124f63b3395a2099a9f19269282247",
+  "syncedAt": "2026-12-19T17:41:51Z",
+  "opentuiVersion": "0.9.18",
+  "opentuiPackages": {
+    "@opentui/core": "0.9.18",
+    "@opentui/solid": "0.9.18",
+    "@opentui/keymap": "0.9.18",
+    "@opentui/core-linux-x64": "0.9.18",
+    "@opentui/core-linux-x64-musl": "0.9.18"
+  },
+  "packageMappings": {
+    "src/upstream/tui": "packages/tui/src",
+    "src/upstream/client": "packages/client/src",
+    "src/upstream/core": "packages/core/src",
+    "src/upstream/latex": "packages/latex/src",
+    "src/upstream/merman": "packages/merman/src",
+    "src/upstream/plugin": "packages/plugin/src",
+    "src/upstream/protocol": "packages/protocol/src",
+    "src/upstream/schema": "packages/schema/src",
+    "src/upstream/simulation": "packages/simulation/src",
+    "src/upstream/theme": "packages/theme/src",
+    "src/upstream/ui": "packages/ui/src",
+    "src/upstream/util": "packages/util/src"
+  },
+  "protectedLocalFiles": [
+    {
+      "path": "src/upstream/tui/attention-sounds.node.ts",
+      "reason": "Node.js 26 垫片（替代 attention-sounds.bun.ts）",
+      "sha256": "962bf8dcc6f6bb74b353ea3a662d7d3e189af4281204dab2115903ee9bc44617"
+    },
+    {
+      "path": "src/upstream/tui/editor-zed-sqlite.node.ts",
+      "reason": "Node.js 26 垫片（替代 editor-zed-sqlite.bun.ts）",
+      "sha256": "aa2eda0d2fcf1299d25fff3b6112f0a19831f899d093e7e72e0815a15ceb257c"
+    },
+    {
+      "path": "src/upstream/tui/plugin/runtime-plugin-support.node.ts",
+      "reason": "Node.js 26 垫片（替代 runtime-plugin-support.bun.ts）",
+      "sha256": "1e3b05c073338aa9d711133f69f2b7d319f8b4f5d5378b59751861e20c6be0b9"
+    },
+    {
+      "path": "src/upstream/tui/util/string-width.node.ts",
+      "reason": "Node.js 26 CJK 字符宽度垫片（替代 string-width.bun.ts）",
+      "sha256": "03d27cce3ff9b9be528a328497ddefba635ced5fea0ffca97c59eb396c492876"
+    },
+    {
+      "path": "src/upstream/plugin/source.node.ts",
+      "reason": "Node.js 26 插件源码加载垫片",
+      "sha256": "9659fd02613073927701e0481ecdcc3c85d332481f06911442b574f8f970abab"
+    },
+    {
+      "path": "src/upstream/util/runtime/import.node.ts",
+      "reason": "Node.js 26 动态导入垫片",
+      "sha256": "4c9cf0565ad50fafc0467b375be66420e5301fc027fe61c14f01b00631c078e6"
+    },
+    {
+      "path": "src/upstream/tui/component/tips.ts",
+      "reason": "zh-CN 原生中文化与 DEEPSEEK 提示词",
+      "sha256": "8def4c20573c5857f3ec116ee0443e16f4579d608484752e4d00dee61af5e3a7"
+    },
+    {
+      "path": "src/upstream/tui/theme/assets/v2/deepseek.json",
+      "reason": "DEEPSEEK 品牌主题资产",
+      "sha256": "a0372584730078be568f455d3820db5e097f507cc1dded571198bf0b0ebf0a66"
+    },
+    {
+      "path": "src/upstream/tui/util/media.ts",
+      "reason": "二进制魔数与 EXIF 5..8 方向修正媒体管线",
+      "sha256": "985dc7179407d620c41d47590c1b4d3e32896e4a00cc760c332834287d8f0ce5"
+    },
+    {
+      "path": "src/upstream/tui/component/media/model.ts",
+      "reason": "原比例 fit=\"fit\" 无裁切媒体几何模型",
+      "sha256": "e4580e9ffe5463887fc1c87b6b7fbe5bd493904d5f16ec536709466a83f4993c"
+    },
+    {
+      "path": "src/upstream/tui/component/media/file.ts",
+      "reason": "媒体文件渲染与多图预算保护",
+      "sha256": "157c74f904beb5dd7a8038d707b52fc88627616ad4d3904f8001ca68104cc947"
+    },
+    {
+      "path": "src/upstream/tui/routes/session/gallery.ts",
+      "reason": "会话多图画廊与 +N 张徽章",
+      "sha256": "fc4c2152f84cb9b924de818c58b06ce1cc049fc3b0610110b90ae3c1b70918ed"
+    },
+    {
+      "path": "src/upstream/tui/routes/session/message-parts.tsx",
+      "reason": "消息渲染、READ_INSPECTION_TOOLS 过滤与 Harness 元数据卡片",
+      "sha256": "35c1327261b59eaa6b9fc803c7f14d3ead74d64e5cdeee6cba3f5c0f4888dd87"
+    },
+    {
+      "path": "src/upstream/tui/util/tool-display.ts",
+      "reason": "DeepSeek 搜索标签、Harness 元数据展示与 v2.6.4 URL 折叠",
+      "sha256": "24c90dbff805a7940cb7e2a9c582229f0c910ae7f0b015a2e02b9b4b52b05c17"
+    },
+    {
+      "path": "src/upstream/tui/config/keybind.ts",
+      "reason": "zh-CN 快捷键描述与 v2.6.4 辅助快捷键",
+      "sha256": "620c8dbb2a258d50863c46bc59d20ae18931b328ed1ffa79f87446b2e394725c"
+    },
+    {
+      "path": "src/upstream/tui/component/prompt/index.tsx",
+      "reason": "zh-CN 提示词输入、低延迟回车与 v2.6.4 ! 空输入守卫",
+      "sha256": "b0b82ded05cb509b46d3c601a2937c6eb364d19194c94f54f54768d54b290fc8"
+    }
+  ],
+  "hygieneGates": {
+    "maxUnshimmedBunRefs": 0,
+    "maxVisibleOpenCodeMentions": 0,
+    "maxFitCoverCount": 0,
+    "maxOnKeyPressProps": 0
+  }
+}

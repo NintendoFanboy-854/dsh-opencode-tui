@@ -16,8 +16,10 @@ import { toolDisplayContent, toolDisplayMetadata } from "../../util/tool-display
 export const READ_INSPECTION_TOOLS = /^(?:read|fs_read|read_file|view|view_file|file_read)$/i
 
 export function isReadInspectionToolPart(part: { readonly name: string; readonly state?: unknown }): boolean {
+  const metadata = toolDisplayMetadata(part.state)
+  if (typeof metadata.isInspection === "boolean") return metadata.isInspection
   if (READ_INSPECTION_TOOLS.test(part.name.trim())) return true
-  const dshToolName = toolDisplayMetadata(part.state).dshToolName
+  const dshToolName = metadata.dshToolName
   return typeof dshToolName === "string" && READ_INSPECTION_TOOLS.test(dshToolName.trim())
 }
 
@@ -35,6 +37,12 @@ export type MediaItem = Readonly<{
   source?: string
   /** The Location a `file://` uri lies in, so a remote server can still read it. */
   location?: LocationRef
+  /** Effective display width in pixels (post-EXIF orientation). */
+  width?: number
+  /** Effective display height in pixels (post-EXIF orientation). */
+  height?: number
+  /** EXIF orientation tag (1..8) when present. */
+  orientation?: number
 }>
 
 export const MEDIA_EXTENSIONS: Record<string, string> = {

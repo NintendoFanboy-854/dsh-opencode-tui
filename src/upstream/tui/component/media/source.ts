@@ -2,12 +2,23 @@ import { createEffect, createMemo, createSignal, on, onCleanup, useContext, type
 import { ClientContext } from "../../context/client"
 import { useMedia } from "../../context/media"
 import { useTuiTerminalEnvironment } from "../../context/runtime"
+import { peekUniversalImageBytes, sniffImageDimensions } from "../../util/media"
 import { resolveImageSource, resolveVideoFile, type MediaSources } from "./file"
 import type { MediaItem } from "./model"
 
 /** An `<image>` source for the item. `failed` covers a failed read and, through `onError`, a failed decode. */
 export function createImageSource(item: Accessor<MediaItem>) {
+  const media = useMedia()
+  const client = useContext(ClientContext)
   const [state, setState] = createResolved(item, resolveImageSource)
+  createEffect(() => {
+    const current = item()
+    if (media.imageDimensions(current)) return
+    const peeked = peekUniversalImageBytes(current.uri, client?.media)
+    if (!peeked) return
+    const dims = sniffImageDimensions(peeked)
+    if (dims) media.recordImageDimensions(current.uri, dims)
+  })
   return {
     source: () => state().value,
     failed: () => state().failed,
@@ -45,6 +56,9 @@ export function useMediaSources(): MediaSources {
         listings.set(key, listing)
         return listing
       }),
+    onDimensions: (current, dims) => {
+      media.recordImageDimensions(current.uri, dims)
+    },
   }
 }
 

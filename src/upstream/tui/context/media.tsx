@@ -14,6 +14,7 @@ import { mediaFileKey, type MediaItem } from "../component/media/model"
 import { MediaPip } from "../component/media/pip"
 import { MediaViewer } from "../component/media/viewer"
 import { useRichMedia } from "../config/flag"
+import type { ImageDimensions } from "../util/media"
 
 type MediaSound = Readonly<{ muted?: boolean; volume?: number; loop?: boolean }>
 export type MediaPlayback = Readonly<{ time?: number; playing?: boolean }> & MediaSound
@@ -39,19 +40,34 @@ function init(directory: string) {
   const [shown, setShown] = createSignal<ReadonlySet<string>>(new Set(), { equals: sameKeys })
   const [open, setOpen] = createSignal<ReadonlySet<string>>(new Set(), { equals: sameKeys })
   const [durations, setDurations] = createSignal<ReadonlyMap<string, number>>(new Map())
+  const [imageDims, setImageDims] = createSignal<ReadonlyMap<string, ImageDimensions>>(new Map())
+  const layoutGuards = new Set<{ beforeResize?: () => void; afterResize?: () => void }>()
   const read = () => {
     const resolution = renderer.resolution
     const hasValidResolution = Boolean(resolution && resolution.width > 0 && resolution.height > 0)
     const protocol = resolveImageRenderProtocol("auto", renderer.capabilities, hasValidResolution)
+    const protocolDiagnostic =
+      protocol === "kitty"
+        ? "Kitty 图形协议"
+        : protocol === "sixel"
+          ? "Sixel 图形协议"
+          : !hasValidResolution
+            ? "真彩色半块字符（未获取到终端像素分辨率）"
+            : "真彩色半块字符（终端未声明 Kitty/Sixel 能力）"
     const cellWidth =
       hasValidResolution && renderer.width > 0 ? resolution!.width / renderer.width : 0
     const rawAspect =
       cellWidth > 0 && renderer.height > 0 ? resolution!.height / renderer.height / cellWidth : 2
     const cellAspect = Number.isFinite(rawAspect) && rawAspect > 0 ? rawAspect : 2
-    return { protocol, cellWidth, cellAspect }
+    return { protocol, cellWidth, cellAspect, hasValidResolution, protocolDiagnostic }
   }
   const [terminal, setTerminal] = createSignal(read(), {
-    equals: (a, b) => a.protocol === b.protocol && a.cellAspect === b.cellAspect && a.cellWidth === b.cellWidth,
+    equals: (a, b) =>
+      a.protocol === b.protocol &&
+      a.cellAspect === b.cellAspect &&
+      a.cellWidth === b.cellWidth &&
+      a.hasValidResolution === b.hasValidResolution &&
+      a.protocolDiagnostic === b.protocolDiagnostic,
   })
   let poll: TimerHandle | undefined
   let polls = 0
@@ -183,9 +199,59 @@ function init(directory: string) {
   return {
     files: createMediaFiles(directory),
     protocol: () => terminal().protocol,
+    protocolDiagnostic: () => terminal().protocolDiagnostic,
+    hasResolution: () => terminal().hasValidResolution,
     thumbnailFps: () => THUMBNAIL_FPS[terminal().protocol],
     /** How many times taller than wide a cell is; twice as tall without a known pixel resolution. */
     cellAspect: () => terminal().cellAspect,
+    imageDimensions(itemOrUri: string | MediaItem): ImageDimensions | undefined {
+      const map = imageDims()
+      if (typeof itemOrUri === "string") return map.get(itemOrUri)
+      const cached =
+        map.get(itemOrUri.uri) ??
+        (itemOrUri.path ? map.get(itemOrUri.path) : undefined) ??
+        (itemOrUri.source ? map.get(itemOrUri.source) : undefined)
+      if (cached) return cached
+      if (itemOrUri.width && itemOrUri.height && itemOrUri.width > 0 && itemOrUri.height > 0) {
+        return {
+          width: itemOrUri.width,
+          height: itemOrUri.height,
+          rawWidth: itemOrUri.width,
+          rawHeight: itemOrUri.height,
+          ...(itemOrUri.orientation !== undefined ? { orientation: itemOrUri.orientation } : {}),
+        }
+      }
+      return undefined
+    },
+    recordImageDimensions(uri: string, dims: ImageDimensions) {
+      if (!uri || !Number.isFinite(dims.width) || !Number.isFinite(dims.height) || dims.width <= 0 || dims.height <= 0) {
+        return
+      }
+      const prev = imageDims().get(uri)
+      if (
+        prev &&
+        prev.width === dims.width &&
+        prev.height === dims.height &&
+        prev.rawWidth === dims.rawWidth &&
+        prev.rawHeight === dims.rawHeight &&
+        prev.orientation === dims.orientation
+      ) {
+        return
+      }
+      for (const guard of layoutGuards) guard.beforeResize?.()
+      setImageDims((current) => {
+        const next = new Map(current)
+        next.set(uri, dims)
+        return next
+      })
+      for (const guard of layoutGuards) guard.afterResize?.()
+    },
+    registerLayoutGuard(guard: { beforeResize?: () => void; afterResize?: () => void }) {
+      layoutGuards.add(guard)
+      return () => {
+        layoutGuards.delete(guard)
+      }
+    },
     /** Terminal pixels across a cell. Blocks draw two per cell; a pixel protocol without a resolution guesses 10. */
     cellPixels: () => (terminal().protocol === "blocks" ? 2 : terminal().cellWidth > 0 ? terminal().cellWidth : 10),
     viewer,

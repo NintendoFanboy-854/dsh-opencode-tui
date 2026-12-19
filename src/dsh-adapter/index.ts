@@ -106,7 +106,7 @@ const PACKAGE_RUNTIME_VERSION: string = (() => {
       // Try next candidate path across bundled dist/index.js and source tree.
     }
   }
-  return '0.9.1'
+  return '0.9.3'
 })()
 
 function createFallbackCordisContext(): Context {

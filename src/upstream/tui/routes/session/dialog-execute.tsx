@@ -19,6 +19,7 @@ import {
 import { useToast } from "../../ui/toast"
 import { Locale } from "../../util/locale"
 import { getScrollAcceleration } from "../../util/scroll"
+import { stringWidth } from "../../util/string-width"
 import { formatExecuteOutput } from "@opencode/util/execute-output"
 
 export function DialogExecute(props: { part: SessionMessageAssistantTool }) {
@@ -224,7 +225,8 @@ function lineCount(text: string | undefined) {
 
 function wrappedRows(text: string | undefined, width: number) {
   if (!text) return 0
-  return text.split("\n").reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / width)), 0)
+  const safeWidth = Math.max(1, width)
+  return text.split("\n").reduce((sum, line) => sum + Math.max(1, Math.ceil(stringWidth(line) / safeWidth)), 0)
 }
 
 function GutteredCode(props: { content: string; filetype: "typescript" | "json"; digits: number }) {

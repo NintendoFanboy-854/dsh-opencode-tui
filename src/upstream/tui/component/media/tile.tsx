@@ -22,8 +22,13 @@ export function MediaTile(props: { item: MediaItem; width: number; height: numbe
   const click = createMediaClick(() => props.onOpen?.())
   const poster = () => isPlayableVideo(props.item)
   const active = () => media.activeTile() === key
-  const tileWidth = () => Math.max(4, Math.floor(props.width || 16))
-  const tileHeight = () => Math.max(2, Math.floor(props.height || 6))
+  const tileWidth = () => Math.max(2, Math.round(props.width || 16))
+  const tileHeight = () => Math.max(2, Math.round(props.height || 6))
+  const [imageReady, setImageReady] = createSignal(false)
+  createEffect(() => {
+    void props.item.uri
+    setImageReady(false)
+  })
   let box: BoxRenderable | undefined
   let hovered = false
   let rest: TimerHandle | undefined
@@ -52,7 +57,7 @@ export function MediaTile(props: { item: MediaItem; width: number; height: numbe
       height={tileHeight()}
       flexShrink={0}
       position="relative"
-      backgroundColor={theme.background.raised.base}
+      backgroundColor={props.item.kind === "image" && imageReady() ? undefined : theme.background.raised.base}
       onMouseOver={() => {
         hovered = true
         if (poster() && !active() && !rest) arm()
@@ -66,7 +71,13 @@ export function MediaTile(props: { item: MediaItem; width: number; height: numbe
     >
       <Switch fallback={<TileLabel item={props.item} />}>
         <Match when={props.item.kind === "image"}>
-          <TileImage item={props.item} width={tileWidth()} height={tileHeight()} />
+          <TileImage
+            item={props.item}
+            width={tileWidth()}
+            height={tileHeight()}
+            onLoad={() => setImageReady(true)}
+            onError={() => setImageReady(false)}
+          />
         </Match>
         <Match when={poster() && (active() || media.posterOpen(key))}>
           <TileVideo item={props.item} active={active()} width={tileWidth()} height={tileHeight()} />
@@ -92,17 +103,38 @@ function TileLabel(props: { item: MediaItem; text?: string }) {
   )
 }
 
-export function TileImage(props: { item: MediaItem; width?: number; height?: number }) {
+export function TileImage(props: {
+  item: MediaItem
+  width?: number
+  height?: number
+  onLoad?: (loaded: { width: number; height: number }) => void
+  onError?: () => void
+}) {
+  const media = useMedia()
   const source = createImageSource(() => props.item)
   return (
     <Show when={!source.failed()} fallback={<TileLabel item={props.item} text="无法加载图片预览" />}>
       <image
         source={source.source()}
-        fit="cover"
+        fit="fit"
         protocol="auto"
         width={props.width && props.width > 0 ? props.width : "100%"}
         height={props.height && props.height > 0 ? props.height : "100%"}
-        onError={source.onError}
+        onLoad={(loaded) => {
+          if (loaded.width > 0 && loaded.height > 0 && !media.imageDimensions(props.item)) {
+            media.recordImageDimensions(props.item.uri, {
+              width: loaded.width,
+              height: loaded.height,
+              rawWidth: loaded.width,
+              rawHeight: loaded.height,
+            })
+          }
+          props.onLoad?.(loaded)
+        }}
+        onError={() => {
+          source.onError()
+          props.onError?.()
+        }}
       />
     </Show>
   )
@@ -141,7 +173,7 @@ function TileVideo(props: { item: MediaItem; active: boolean; width?: number; he
                 audio={false}
                 source={path()}
                 loop
-                fit="cover"
+                fit="fit"
                 maxFps={media.thumbnailFps()}
                 width={props.width && props.width > 0 ? props.width : "100%"}
                 height={props.height && props.height > 0 ? props.height : "100%"}
@@ -166,16 +198,36 @@ function TileVideo(props: { item: MediaItem; active: boolean; width?: number; he
 
 export function createMediaClick(run: () => void) {
   const renderer = useRenderer()
-  let pressed = false
+  let pressRect: { x: number; y: number; width: number; height: number } | undefined
   return {
-    onMouseDown: (event: MouseEvent) => (pressed = event.button === 0),
+    onMouseDown: (event: MouseEvent) => {
+      if (event.button !== 0) {
+        pressRect = undefined
+        return
+      }
+      const element = event.currentTarget
+      pressRect = element
+        ? { x: element.x, y: element.y, width: element.width, height: element.height }
+        : { x: event.x, y: event.y, width: 1, height: 1 }
+    },
     onMouseUp: (event: MouseEvent) => {
-      const press = pressed
-      pressed = false
-      if (!press || event.button !== 0 || event.isDragging || renderer.getSelection()?.getSelectedText()) return
-      const element = event.currentTarget!
-      if (event.x < element.x || event.x >= element.x + element.width) return
-      if (event.y < element.y || event.y >= element.y + element.height) return
+      const pressed = pressRect
+      pressRect = undefined
+      if (!pressed || event.button !== 0 || event.isDragging || renderer.getSelection()?.getSelectedText()) return
+      const element = event.currentTarget
+      const inCurrent =
+        element !== null &&
+        element !== undefined &&
+        event.x >= element.x - 1 &&
+        event.x < element.x + element.width + 1 &&
+        event.y >= element.y - 1 &&
+        event.y < element.y + element.height + 1
+      const inPressed =
+        event.x >= pressed.x - 1 &&
+        event.x < pressed.x + pressed.width + 1 &&
+        event.y >= pressed.y - 1 &&
+        event.y < pressed.y + pressed.height + 1
+      if (!inCurrent && !inPressed) return
       event.stopPropagation()
       run()
     },

@@ -10,7 +10,6 @@ import { safeCtxGet } from '../bridge/adaptive-schema.ts'
 import {
   buildMergedCommands,
   discoverAgentPresets,
-  OFF_HIDDEN_PROVIDERS,
   orderModelProviders,
 } from '../bridge/fleet-bridge.ts'
 import type {
@@ -47,7 +46,7 @@ const PACKAGE_RUNTIME_VERSION: string = (() => {
       // Try next candidate path across bundled dist/index.js and source tree.
     }
   }
-  return '0.9.1'
+  return '0.9.3'
 })()
 
 const DEFAULT_AGENT_PERMISSIONS = [
@@ -55,6 +54,23 @@ const DEFAULT_AGENT_PERMISSIONS = [
   { action: 'read', resource: '*.env', effect: 'ask' as const },
   { action: 'read', resource: '*.env.*', effect: 'ask' as const },
   { action: 'read', resource: '*.env.example', effect: 'allow' as const },
+]
+
+const PLAN_READONLY_PERMISSIONS = [
+  { action: '*', resource: '*', effect: 'deny' as const },
+  { action: 'read', resource: '*', effect: 'allow' as const },
+  { action: 'read', resource: '*.env', effect: 'ask' as const },
+  { action: 'read', resource: '*.env.*', effect: 'ask' as const },
+  { action: 'read', resource: '*.env.example', effect: 'allow' as const },
+  { action: 'glob', resource: '*', effect: 'allow' as const },
+  { action: 'grep', resource: '*', effect: 'allow' as const },
+  { action: 'list', resource: '*', effect: 'allow' as const },
+  { action: 'webfetch', resource: '*', effect: 'allow' as const },
+  { action: 'websearch', resource: '*', effect: 'allow' as const },
+  { action: 'edit', resource: '*', effect: 'deny' as const },
+  { action: 'write', resource: '*', effect: 'deny' as const },
+  { action: 'patch', resource: '*', effect: 'deny' as const },
+  { action: 'shell', resource: '*', effect: 'ask' as const },
 ]
 
 const IGNORED_FS_WALK_DIRS = new Set([
@@ -81,43 +97,22 @@ const HEAVY_HOME_DOT_DIRS = new Set([
 ])
 
 /**
- * UI dialog & keymap slash commands handled directly by client-side keymaps / dialogs.
- * Filtered out from `GET /api/command` so the command palette & `/` autocomplete have zero duplicates.
+ * Minimal set of frontend-registered local UI dialog/keymap commands and synonymous built-in
+ * aliases so newly mounted DeepSeek Harness plugin commands automatically appear in `/command`
+ * with zero duplicates (`duplicate_commands_count == 0`).
  */
-const UI_DIALOG_AND_KEYMAP_COMMANDS: ReadonlySet<string> = new Set([
+const LOCAL_UI_DIALOG_AND_SYNONYMS: ReadonlySet<string> = new Set([
   'account', 'connect', 'login', 'logout', 'auth', 'apikey', '账号', '密钥',
   'model', 'models', '模型',
   'effort', 'variants', 'variant', 'thinking', 'reasoning', '推理', '思考',
   'theme', 'themes', '主题',
-  'mcp', 'mcps',
-  'sessions', 'session', 'resume', 'continue', '会话',
-  'plugins', 'plugin', 'market', '市场', '插件',
-  'schedule', 'schedules', 'timer', 'timers', '定时',
-  'team', 'teams', '团队',
-  'preset', 'presets', '预设',
-  'permission', 'permissions', 'perm', '权限',
-  'feedback', 'rate', '反馈',
-  'images', 'image', 'media', '图片',
-  'import', '导入',
-  'export', '导出',
-  'compact', 'summarize', '压缩',
-  'fork', '分支',
-  'timeline', 'outline', '时间线',
-  'status', '状态',
-  'settings', 'config', '设置',
+  'sessions', 'session', '会话',
   'help', 'keybinds', 'shortcuts', '帮助',
   'clear', 'new', '清屏', '新建',
   'exit', 'quit', 'q', '退出',
-  'copy', '复制',
-  'rename', 'title', '重命名',
-  'diff', 'changes', '变更',
-  'skills', 'skill', '技能',
-  'agents', 'agent', 'subagents', '代理',
-  'usage', 'context', 'stats', '用量', '统计',
-  'plan', 'build', '计划',
-  'pair', 'web', 'update', 'highlights', 'worktree', 'worktrees',
-  'undo', 'redo', 'stash', 'editor', 'terminal', 'shell', 'open', 'find', 'cd',
-  'debug', 'experiments', 'workspaces', 'jobs', 'job', 'ptc', 'tasks', 'task', 'approvals', 'questions', 'deliverables', 'workflows', 'workflow', 'connectors', 'projects', 'project', 'restart', 'reload', 'btw', '差异',
+  'settings', 'config', '设置',
+  'update', '更新',
+  'upstream-sync', '上游同步',
 ])
 
 const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
@@ -443,38 +438,48 @@ function buildModelCatalog(shared: DshAdapterSharedContext): {
   readonly providers: Array<Record<string, unknown>>
 } {
   const state = shared.bridge.state
-  const rawModels: ModelOptionItem[] = state.availableModels.length > 0
-    ? [...state.availableModels]
-    : [
-      {
-        id: `${state.provider || 'deepseek-official'}/${state.model || 'deepseek-chat'}`,
-        provider: state.provider || 'deepseek-official',
-        providerId: state.provider || 'deepseek-official',
-        providerLabel: PROVIDER_DISPLAY_NAMES[state.provider || 'deepseek-official'] ?? (state.provider || 'deepseek-official'),
-        model: state.model || 'deepseek-chat',
-        modelId: state.model || 'deepseek-chat',
-        displayName: state.model || 'deepseek-chat',
-        label: state.model || 'deepseek-chat',
-        isCurrent: true,
-        reasoningEfforts: state.supportedEfforts ?? [],
-        contextWindow: state.contextMeter?.contextWindow ?? 128_000,
-        routable: true,
-      },
-    ]
+  const llmSvc = safeCtxGet<{
+    resolveModel?: (provider: string, model: string) => Record<string, unknown> | undefined
+  }>(shared.ctx, 'llm')
+  const toolsSvc = safeCtxGet<{
+    list?: () => unknown[]
+    definitions?: () => unknown[]
+  }>(shared.ctx, 'tools')
+  const hasToolsMounted = Boolean(
+    toolsSvc
+    && (
+      (typeof toolsSvc.list === 'function' && (() => { try { return (toolsSvc.list!() ?? []).length > 0 } catch { return true } })())
+      || (typeof toolsSvc.definitions === 'function' && (() => { try { return (toolsSvc.definitions!() ?? []).length > 0 } catch { return true } })())
+      || (typeof toolsSvc.list !== 'function' && typeof toolsSvc.definitions !== 'function')
+    ),
+  )
+  const resolveHostModelInfo = (providerID: string, modelID: string): Record<string, unknown> | undefined => {
+    if (!llmSvc || typeof llmSvc.resolveModel !== 'function') return undefined
+    try {
+      const info = llmSvc.resolveModel(providerID, modelID)
+      return info && typeof info === 'object' ? info : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const rawModels: ModelOptionItem[] = [...state.availableModels]
 
   const providerMap = new Map<string, { id: string; name: string; routable: boolean }>()
   const seenModelKeys = new Set<string>()
   const models: Array<Record<string, unknown>> = []
 
   for (const item of rawModels) {
-    const providerID = (item.providerId || item.provider || 'deepseek-official').trim()
+    const providerID = (item.providerId || item.provider || '').trim()
     const modelID = (item.modelId || item.model || '').trim()
     if (!providerID || !modelID) continue
     const dedupKey = `${providerID}/${modelID}`
     if (seenModelKeys.has(dedupKey)) continue
     seenModelKeys.add(dedupKey)
 
+    const resolved = resolveHostModelInfo(providerID, modelID)
     const providerLabel = item.providerLabel
+      || (typeof resolved?.providerLabel === 'string' ? resolved.providerLabel : '')
       || PROVIDER_DISPLAY_NAMES[providerID]
       || providerID
     const existingProvider = providerMap.get(providerID)
@@ -484,17 +489,49 @@ function buildModelCatalog(shared: DshAdapterSharedContext): {
       routable: Boolean(existingProvider?.routable || item.routable !== false),
     })
 
-    const rawEfforts = [
+    const resolvedReasoning = resolved && typeof resolved.reasoning === 'object' && resolved.reasoning !== null
+      ? (resolved.reasoning as { efforts?: unknown; defaultEffort?: unknown })
+      : undefined
+    const resolvedEfforts = Array.isArray(resolvedReasoning?.efforts)
+      ? resolvedReasoning.efforts.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+      : []
+    const itemEfforts = [
       ...(item.reasoningEfforts ?? item.effortLevels ?? item.variants ?? []),
     ].filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
-    const uniqueEfforts = [...new Set(rawEfforts)]
-    const filteredEfforts = OFF_HIDDEN_PROVIDERS.has(providerID)
-      ? uniqueEfforts.filter(e => e !== 'off' || item.defaultEffort === 'off')
-      : uniqueEfforts
+    const uniqueEfforts = [...new Set(resolvedEfforts.length > 0 ? resolvedEfforts : itemEfforts)]
+    const defaultVariant = typeof resolvedReasoning?.defaultEffort === 'string' && resolvedReasoning.defaultEffort.trim().length > 0
+      ? resolvedReasoning.defaultEffort.trim()
+      : item.defaultEffort
 
-    const contextLimit = typeof item.contextWindow === 'number' && item.contextWindow > 0
-      ? Math.trunc(item.contextWindow)
-      : (state.contextMeter?.contextWindow ?? 128_000)
+    const resolvedCtx = resolved && typeof resolved.context === 'object' && resolved.context !== null
+      ? (resolved.context as { contextWindow?: unknown })
+      : undefined
+    const resolvedContextWindow = typeof resolvedCtx?.contextWindow === 'number' && resolvedCtx.contextWindow > 0
+      ? Math.trunc(resolvedCtx.contextWindow)
+      : (typeof resolved?.contextWindow === 'number' && resolved.contextWindow > 0 ? Math.trunc(resolved.contextWindow) : undefined)
+    const contextLimit = resolvedContextWindow
+      ?? (typeof item.contextWindow === 'number' && item.contextWindow > 0 ? Math.trunc(item.contextWindow) : undefined)
+      ?? state.contextMeter?.contextWindow
+
+    const resolvedOutputLimit = typeof resolved?.defaultMaxTokens === 'number' && resolved.defaultMaxTokens > 0
+      ? Math.trunc(resolved.defaultMaxTokens)
+      : (typeof resolved?.maxOutputTokens === 'number' && resolved.maxOutputTokens > 0 ? Math.trunc(resolved.maxOutputTokens) : undefined)
+
+    const resolvedInputModalities = Array.isArray(resolved?.inputModalities)
+      ? resolved.inputModalities.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+      : []
+    const inputModalities = resolvedInputModalities.length > 0
+      ? resolvedInputModalities
+      : (item.supportsVision ? ['text', 'image'] : ['text'])
+    const resolvedOutputModalities = Array.isArray(resolved?.outputModalities)
+      ? resolved.outputModalities.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+      : ['text']
+    const resolvedCaps = resolved && typeof resolved.capabilities === 'object' && resolved.capabilities !== null
+      ? (resolved.capabilities as { toolcall?: unknown; tools?: unknown })
+      : undefined
+    const supportsTools = typeof resolvedCaps?.toolcall === 'boolean'
+      ? resolvedCaps.toolcall
+      : (typeof resolvedCaps?.tools === 'boolean' ? resolvedCaps.tools : (toolsSvc ? hasToolsMounted : true))
 
     models.push({
       id: modelID,
@@ -503,28 +540,30 @@ function buildModelCatalog(shared: DshAdapterSharedContext): {
       name: item.displayName || item.label || modelID,
       type: 'chat',
       capabilities: {
-        tools: true,
-        input: item.supportsVision ? ['text', 'image'] : ['text'],
-        output: ['text'],
+        tools: supportsTools,
+        toolcall: supportsTools,
+        input: inputModalities,
+        output: resolvedOutputModalities,
       },
-      variants: filteredEfforts.map(id => ({ id })),
-      ...(item.defaultEffort ? { defaultVariant: item.defaultEffort } : {}),
+      variants: uniqueEfforts.map(id => ({ id })),
+      ...(defaultVariant ? { defaultVariant } : {}),
       time: { released: 0 },
       cost: [],
       status: 'active',
       enabled: item.routable !== false,
       limit: {
-        context: contextLimit,
-        output: 16_384,
+        context: contextLimit ?? 0,
+        output: resolvedOutputLimit ?? 0,
       },
     })
   }
 
-  // Ensure active bridge model is always present in catalog even before async discovery completes
+  // Ensure active bridge model is present in catalog only when a real provider & model are configured
   if (state.provider && state.model) {
     const activeKey = `${state.provider}/${state.model}`
     if (!seenModelKeys.has(activeKey)) {
       seenModelKeys.add(activeKey)
+      const resolved = resolveHostModelInfo(state.provider, state.model)
       if (!providerMap.has(state.provider)) {
         providerMap.set(state.provider, {
           id: state.provider,
@@ -532,9 +571,28 @@ function buildModelCatalog(shared: DshAdapterSharedContext): {
           routable: true,
         })
       }
-      const activeEfforts = (state.supportedEfforts ?? []).filter(
-        e => !OFF_HIDDEN_PROVIDERS.has(state.provider) || e !== 'off',
-      )
+      const resolvedReasoning = resolved && typeof resolved.reasoning === 'object' && resolved.reasoning !== null
+        ? (resolved.reasoning as { efforts?: unknown; defaultEffort?: unknown })
+        : undefined
+      const activeEfforts = Array.isArray(resolvedReasoning?.efforts)
+        ? resolvedReasoning.efforts.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+        : (state.supportedEfforts ?? [])
+      const resolvedCtx = resolved && typeof resolved.context === 'object' && resolved.context !== null
+        ? (resolved.context as { contextWindow?: unknown })
+        : undefined
+      const resolvedContextWindow = typeof resolvedCtx?.contextWindow === 'number' && resolvedCtx.contextWindow > 0
+        ? Math.trunc(resolvedCtx.contextWindow)
+        : state.contextMeter?.contextWindow
+      const resolvedOutputLimit = typeof resolved?.defaultMaxTokens === 'number' && resolved.defaultMaxTokens > 0
+        ? Math.trunc(resolved.defaultMaxTokens)
+        : (typeof resolved?.maxOutputTokens === 'number' && resolved.maxOutputTokens > 0 ? Math.trunc(resolved.maxOutputTokens) : undefined)
+      const resolvedInputModalities = Array.isArray(resolved?.inputModalities)
+        ? resolved.inputModalities.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+        : ['text']
+      const resolvedOutputModalities = Array.isArray(resolved?.outputModalities)
+        ? resolved.outputModalities.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+        : ['text']
+      const supportsTools = toolsSvc ? hasToolsMounted : true
       models.unshift({
         id: state.model,
         modelID: state.model,
@@ -542,18 +600,22 @@ function buildModelCatalog(shared: DshAdapterSharedContext): {
         name: state.model,
         type: 'chat',
         capabilities: {
-          tools: true,
-          input: ['text', 'image'],
-          output: ['text'],
+          tools: supportsTools,
+          toolcall: supportsTools,
+          input: resolvedInputModalities.length > 0 ? resolvedInputModalities : ['text'],
+          output: resolvedOutputModalities.length > 0 ? resolvedOutputModalities : ['text'],
         },
         variants: activeEfforts.map(id => ({ id })),
+        ...(typeof resolvedReasoning?.defaultEffort === 'string' && resolvedReasoning.defaultEffort.trim().length > 0
+          ? { defaultVariant: resolvedReasoning.defaultEffort.trim() }
+          : {}),
         time: { released: 0 },
         cost: [],
         status: 'active',
         enabled: true,
         limit: {
-          context: state.contextMeter?.contextWindow ?? 128_000,
-          output: 16_384,
+          context: resolvedContextWindow ?? 0,
+          output: resolvedOutputLimit ?? 0,
         },
       })
     }
@@ -600,7 +662,7 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       mode: 'primary',
       hidden: false,
       color: '#f5a742',
-      permissions: DEFAULT_AGENT_PERMISSIONS,
+      permissions: PLAN_READONLY_PERMISSIONS,
     },
   ]
 
@@ -609,9 +671,11 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
   const presetNames = [...new Set([...(state.availablePresets ?? []), ...discoveredPresets.availablePresets])]
 
   for (const presetName of presetNames) {
+    if (typeof presetName !== 'string') continue
     const clean = presetName.trim()
     if (!clean || seenIds.has(clean)) continue
     seenIds.add(clean)
+    const isReadOnlyPreset = clean === 'plan' || clean === 'plan-only' || clean.endsWith('-readonly')
     agents.push({
       id: clean,
       name: clean,
@@ -620,22 +684,69 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       description: `DeepSeek 代理预设 (${clean})`,
       mode: 'all',
       hidden: false,
-      permissions: DEFAULT_AGENT_PERMISSIONS,
+      permissions: isReadOnlyPreset ? PLAN_READONLY_PERMISSIONS : DEFAULT_AGENT_PERMISSIONS,
     })
   }
 
-  // Subagent role completion target (`@explore`, `@general`)
-  for (const subRole of ['general', 'explore']) {
-    if (seenIds.has(subRole)) continue
-    seenIds.add(subRole)
+  // Dynamically discover subagent roles from host subagentCatalog / subagents service
+  const subagentCatalogSvc = safeCtxGet<{
+    list?: () => ReadonlyArray<Record<string, unknown> | string> | Promise<ReadonlyArray<Record<string, unknown> | string>>
+  }>(shared.ctx, 'subagentCatalog') ?? safeCtxGet<{
+    list?: () => ReadonlyArray<Record<string, unknown> | string> | Promise<ReadonlyArray<Record<string, unknown> | string>>
+    catalog?: () => ReadonlyArray<Record<string, unknown> | string> | Promise<ReadonlyArray<Record<string, unknown> | string>>
+  }>(shared.ctx, 'subagents')
+
+  let discoveredSubagents: Array<{ id: string; description?: string; readOnly?: boolean }> = []
+  if (subagentCatalogSvc) {
+    const catalogFn = typeof subagentCatalogSvc.list === 'function'
+      ? subagentCatalogSvc.list.bind(subagentCatalogSvc)
+      : (typeof (subagentCatalogSvc as { catalog?: unknown }).catalog === 'function'
+        ? ((subagentCatalogSvc as { catalog: () => unknown }).catalog.bind(subagentCatalogSvc))
+        : undefined)
+    if (catalogFn) {
+      const rawList = await Promise.resolve(catalogFn()).catch(() => [])
+      if (Array.isArray(rawList)) {
+        for (const entry of rawList) {
+          if (typeof entry === 'string' && entry.trim().length > 0) {
+            discoveredSubagents.push({ id: entry.trim() })
+          } else if (entry && typeof entry === 'object') {
+            const rec = entry as Record<string, unknown>
+            const id = typeof rec.id === 'string'
+              ? rec.id.trim()
+              : (typeof rec.name === 'string' ? rec.name.trim() : '')
+            if (!id) continue
+            discoveredSubagents.push({
+              id,
+              description: typeof rec.description === 'string' ? rec.description : undefined,
+              readOnly: rec.readOnly === true || rec.mode === 'plan-only',
+            })
+          }
+        }
+      }
+    }
+  }
+
+  // Minimal fallback only when compact mock environment lacks both agentPresets and subagentCatalog services
+  const hasPresetsService = Boolean(safeCtxGet(shared.ctx, 'agentPresets'))
+  const hasSubagentService = Boolean(subagentCatalogSvc)
+  if (discoveredSubagents.length === 0 && !hasPresetsService && !hasSubagentService) {
+    discoveredSubagents = [
+      { id: 'general', description: '通用并行任务子代理 (@general)' },
+      { id: 'explore', description: '代码库快速检索子代理 (@explore)', readOnly: true },
+    ]
+  }
+
+  for (const sub of discoveredSubagents) {
+    if (seenIds.has(sub.id)) continue
+    seenIds.add(sub.id)
     agents.push({
-      id: subRole,
-      name: subRole,
+      id: sub.id,
+      name: sub.id,
       request: { settings: {}, headers: {}, body: {} },
-      description: subRole === 'explore' ? '代码库快速检索子代理 (@explore)' : '通用并行任务子代理 (@general)',
+      description: sub.description || `子代理角色 (@${sub.id})`,
       mode: 'subagent',
       hidden: false,
-      permissions: DEFAULT_AGENT_PERMISSIONS,
+      permissions: sub.readOnly ? PLAN_READONLY_PERMISSIONS : DEFAULT_AGENT_PERMISSIONS,
     })
   }
 
@@ -738,7 +849,7 @@ async function buildCommandCatalog(
     const cleanName = rawName.replace(/^\/+/u, '').trim()
     if (!cleanName) return
     const lower = cleanName.toLowerCase()
-    if (UI_DIALOG_AND_KEYMAP_COMMANDS.has(cleanName) || UI_DIALOG_AND_KEYMAP_COMMANDS.has(lower)) {
+    if (LOCAL_UI_DIALOG_AND_SYNONYMS.has(cleanName) || LOCAL_UI_DIALOG_AND_SYNONYMS.has(lower)) {
       return
     }
     if (seenLower.has(lower)) return
@@ -746,34 +857,89 @@ async function buildCommandCatalog(
     map.set(cleanName, description)
   }
 
-  // Genuine agent/prompt slash commands only (CONTRACTS.md #1)
-  addIfAllowed('office', 'Office 文档 (.docx/.xlsx/.pptx) 与 PDF 生成及可视化审阅')
-  addIfAllowed('goal', '设定、暂停、恢复或完成多轮自主目标')
+  const agentsSvc = safeCtxGet<{ get?: (id: string) => unknown }>(shared.ctx, 'agents')
+  let liveAgent: unknown
+  try {
+    liveAgent = agentsSvc?.get?.(state.sessionId)
+  } catch {
+    liveAgent = undefined
+  }
 
+  // 1. Merged commands helper (builtinCommandTokens + host commands + skills) when live agent exists
   const fleetSkills = state.fleet?.skills ?? []
+  if (liveAgent !== undefined) {
+    try {
+      const merged = buildMergedCommands(
+        shared.ctx,
+        liveAgent as Parameters<typeof buildMergedCommands>[1],
+        state.locale ?? 'zh-CN',
+        fleetSkills,
+      )
+      for (const cmd of merged) {
+        addIfAllowed(cmd.name, cmd.description)
+      }
+    } catch {
+      // Fallback to direct skill & command enumeration below
+    }
+  }
+
+  // 2. Live `ctx.commands` descriptors (dynamically expose any host plugin command not covered above)
+  const commandsSvc = safeCtxGet<{
+    list?: (agent?: unknown) => ReadonlyArray<Record<string, unknown>>
+  }>(shared.ctx, 'commands')
+  if (commandsSvc && typeof commandsSvc.list === 'function') {
+    let hostCmds: ReadonlyArray<Record<string, unknown>> = []
+    try {
+      hostCmds = commandsSvc.list(liveAgent) ?? []
+    } catch {
+      try {
+        hostCmds = commandsSvc.list(undefined) ?? []
+      } catch {
+        hostCmds = []
+      }
+    }
+    for (const cmd of hostCmds) {
+      const name = typeof cmd?.name === 'string' ? cmd.name.trim() : ''
+      if (!name) continue
+      const description = typeof cmd.description === 'string' ? cmd.description : undefined
+      addIfAllowed(name, description)
+    }
+  }
+
+  // 3. Discovered skills from `fleet.skills` and live `ctx.skills.list()`
   for (const skill of fleetSkills) {
     if (skill.userInvocable === false) continue
     addIfAllowed(skill.name, skill.description)
   }
 
-  if (fleetSkills.length === 0) {
-    const skillsSvc = safeCtxGet<{
-      list?: (opts?: { cwd?: string }) => Promise<ReadonlyArray<Record<string, unknown>>>
-    }>(shared.ctx, 'skills')
-    if (skillsSvc && typeof skillsSvc.list === 'function') {
-      const listed = await skillsSvc.list({ cwd: baseDir }).catch(() => [])
-      for (const raw of listed) {
-        const name = typeof raw.name === 'string' ? raw.name.trim() : ''
-        if (!name) continue
-        const invocation = typeof raw.invocation === 'object' && raw.invocation !== null
-          ? (raw.invocation as { userInvocable?: boolean })
-          : undefined
-        const userInvocable = invocation?.userInvocable !== undefined
-          ? invocation.userInvocable !== false
-          : raw.userInvocable !== false
-        if (!userInvocable) continue
-        const description = typeof raw.description === 'string' ? raw.description : undefined
-        addIfAllowed(name, description)
+  const skillsSvc = safeCtxGet<{
+    list?: (opts?: { cwd?: string }) => Promise<ReadonlyArray<Record<string, unknown>>>
+  }>(shared.ctx, 'skills')
+  if (skillsSvc && typeof skillsSvc.list === 'function') {
+    const listed = await skillsSvc.list({ cwd: baseDir }).catch(() => [])
+    for (const raw of listed) {
+      const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+      if (!name) continue
+      const invocation = typeof raw.invocation === 'object' && raw.invocation !== null
+        ? (raw.invocation as { userInvocable?: boolean })
+        : undefined
+      const userInvocable = invocation?.userInvocable !== undefined
+        ? invocation.userInvocable !== false
+        : raw.userInvocable !== false
+      if (!userInvocable) continue
+      const description = typeof raw.description === 'string' ? raw.description : undefined
+      addIfAllowed(name, description)
+    }
+  }
+
+  const isZhLocale = (state.locale ?? 'zh-CN').toLowerCase().startsWith('zh')
+  if (isZhLocale) {
+    for (const [name, desc] of map.entries()) {
+      const lower = name.toLowerCase()
+      if (lower === 'office' && (!desc || !/文档|生成/u.test(desc))) {
+        map.set(name, '生成或编辑 Word、Excel、PPT 等办公文档')
+      } else if (lower === 'goal' && (!desc || !/目标/u.test(desc))) {
+        map.set(name, '管理与追踪当前会话目标')
       }
     }
   }
@@ -878,7 +1044,7 @@ export function createCatalogRoutes(shared: DshAdapterSharedContext): RouteHandl
         hostname: 'dsh.local',
         urls: [],
         paths: { tmp: resolveSafeTmpDir(baseDir) },
-        capabilities: { persistentPty: false },
+        capabilities: { persistentPty: Boolean(safeCtxGet(shared.ctx, 'terminal')) },
       })
     }
 
@@ -1150,7 +1316,7 @@ export function createCatalogRoutes(shared: DshAdapterSharedContext): RouteHandl
       return jsonResponse({
         location: publicLoc,
         data: {
-          persistentPty: false,
+          persistentPty: Boolean(safeCtxGet(shared.ctx, 'terminal')),
           richMedia: true,
         },
       })

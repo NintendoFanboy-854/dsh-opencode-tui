@@ -56,17 +56,17 @@ import {
 } from './adaptive-schema.ts'
 import {
   applyCollaborationModeToHost, archiveSessionAction, authorizeMcpServerAction, buildLiveDefaultAgentOptions,
-  buildMergedCommands, collectFleetSnapshot, collectModelCatalogResult, collectPermissionPresetOptions, invalidateFleetSnapshotCache,
+  buildMergedCommands, classifyToolSemantics, collectFleetSnapshot, collectModelCatalogResult, collectPermissionPresetOptions, invalidateFleetSnapshotCache,
   collectRecentSessions, computeContextMeterView, createEmptyFleetSnapshot, cycleModelReasoningEffort,
   discoverAgentPresets, filterAndRankModels, forkSessionAction, formatCanonicalSessionMention,
   importDeepseekChatArchiveAction, inspectModelCapabilities, installMarketPluginAction, installPluginBundleAction,
   interruptSubagentAction, killBackgroundJobAction, loadWorkspaceFileDiffAction, manageScheduleTaskAction,
-  normalizeSlashCommandName, OFF_HIDDEN_PROVIDERS, parsePresentedDeliverableFiles, pauseResumeGoalAction,
+  normalizeSlashCommandName, parsePresentedDeliverableFiles, pauseResumeGoalAction,
   pinSessionAction, queryWorkspaceFileMentions, removePluginBundleAction, renameSessionAction,
   resolveEffectiveCollaborationMode, restartMcpServerAction, savePluginConfigFieldOnHost, searchPluginMarketAction,
   searchSessionsAction, selectAgentPresetAction, setAgentTeamEnabledAction, setModelReasoningEffort,
   setPluginBundleEnabledAction, setPluginMarketIndexesAction, steerSubagentAction, submitMessageFeedbackAction,
-  triggerActionCardAction, type FleetActionOutcome, type ForkedSessionOutcome, type SubagentSettlementRecord,
+  THEME_REGISTRY, triggerActionCardAction, type FleetActionOutcome, type ForkedSessionOutcome, type SubagentSettlementRecord,
 } from './fleet-bridge.ts'
 import {
   createHostServicesController, createInitialAccountSnapshot, extractImageMentionTokens,
@@ -133,17 +133,9 @@ type MutableTuiStoreState = {
 
 const [DEFAULT_MAX_TRANSCRIPT_ITEMS, DEFAULT_TOAST_DURATION_MS, MAX_PROMPT_HISTORY, MAX_WORKFLOW_LOGS] = [400, 3000, 100, 50]
 const LIVE_PROJECTION_COALESCE_MS = 24
-const READ_INSPECTION_TOOLS = /^(?:read|fs_read|read_file|view|view_file|file_read)$/i
-const VALID_THEME_NAMES: ReadonlySet<ThemeName> = new Set<ThemeName>([
-  'opencode', 'tokyonight', 'catppuccin', 'dracula', 'gruvbox', 'nord',
-])
-
-const FILE_MUTATING_TOOLS: ReadonlySet<string> = new Set([
-  'write', 'edit', 'multi_edit', 'edit_file', 'write_file', 'write_to_file',
-  'create_file', 'delete_file', 'move_file', 'apply_patch', 'patch', 'notebook_edit',
-  'bash', 'shell', 'sh', 'exec_command', 'run_command', 'execute_command',
-  'document_create', 'document_edit', 'document_render', 'present',
-])
+const VALID_THEME_NAMES: ReadonlySet<string> = new Set<string>(
+  THEME_REGISTRY.map(entry => entry.id),
+)
 
 function splitStepUsage(rawUsage: unknown): BridgeStepUsage | undefined {
   if (!isPlainRecord(rawUsage)) return undefined
@@ -442,7 +434,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
   const scheduledAgentHandles = new Map<string, AgentHandle>()
   const activeStreams = new Map<string, LiveStreamAccumulator>()
   const stepTelemetryByKey = new Map<string, MutableStepTelemetry>()
-  const officeScannedSeqBySession = new Map<string, number>()
+  const skillScannedSeqBySession = new Map<string, number>()
+  const activatedSkillsBySession = new Map<string, Set<string>>()
   const submittedModes = new Map<string, 'followup' | 'steer'>()
   const approvalMap = new Map<string, PendingApprovalItem>()
   const questionMap = new Map<string, PendingUserQuestionItem>()
@@ -658,9 +651,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     const sel = safeCtxGet<AgentDefaultModelConfig>(ctx, 'agentDefaultModel')?.currentSelection()
     if (sel === undefined || sel.provider.length === 0 || sel.model.length === 0) return undefined
     const rawEffort = sel.reasoningEffort !== undefined ? String(sel.reasoningEffort) : undefined
-    const visibleEffort = rawEffort !== undefined && !(rawEffort === 'off' && OFF_HIDDEN_PROVIDERS.has(sel.provider))
-      ? rawEffort
-      : undefined
+    const visibleEffort = rawEffort !== undefined && rawEffort.length > 0 ? rawEffort : undefined
     return {
       provider: sel.provider,
       model: sel.model,
@@ -675,27 +666,79 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     bumpMutationSeq()
   }
 
-  const ensureOfficeToolsUnlockedIfReferenced = (
+  const getRegisteredSkillNames = (agent: Agent): ReadonlySet<string> => {
+    const names = new Set<string>()
+    for (const sk of state.fleet?.skills ?? []) {
+      if (typeof sk.name === 'string' && sk.name.trim().length > 0) {
+        names.add(sk.name.trim().toLowerCase())
+      }
+    }
+    for (const cmd of state.commands ?? []) {
+      if (cmd.isSkill === true && typeof cmd.name === 'string' && cmd.name.trim().length > 0) {
+        names.add(cmd.name.trim().toLowerCase())
+      }
+    }
+    const skillsSvc = safeCtxGet<{ list?: (a?: Agent) => unknown }>(ctx, 'skills')
+    if (skillsSvc !== undefined && typeof skillsSvc.list === 'function') {
+      const raw = safeTry(() => skillsSvc.list!(agent), [])
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          if (isPlainRecord(item) && typeof item.name === 'string' && item.name.trim().length > 0) {
+            names.add(item.name.trim().toLowerCase())
+          }
+        }
+      }
+    }
+    return names
+  }
+
+  const activateSkillsOnHost = (agent: Agent, skillNames: readonly string[]): void => {
+    if (skillNames.length === 0) return
+    const sid = String(agent.session.id)
+    let activated = activatedSkillsBySession.get(sid)
+    if (activated === undefined) {
+      activated = new Set<string>()
+      activatedSkillsBySession.set(sid, activated)
+    }
+    let emittedAny = false
+    for (const rawName of skillNames) {
+      const name = rawName.trim().toLowerCase()
+      if (name.length === 0 || activated.has(name)) continue
+      activated.add(name)
+      emittedAny = true
+      safeTry(
+        () => ctx.emit?.('tools/result' as never, { agent, name: 'skill', arguments: { name } } as never, { isError: false } as never),
+        undefined,
+      )
+    }
+    if (emittedAny) {
+      refreshRegisteredToolNames(agent)
+    }
+  }
+
+  const ensureReferencedSkillsUnlocked = (
     agent: Agent,
     promptText?: string,
     preReadEvents?: readonly SessionEvent[],
   ): void => {
-    if (
-      preReadEvents === undefined &&
-      state.sessionId === agent.session.id &&
-      state.registeredToolNames.includes('document_render')
-    ) {
-      return
+    const registeredSkills = getRegisteredSkillNames(agent)
+    if (registeredSkills.size === 0) return
+    const sid = String(agent.session.id)
+    const activated = activatedSkillsBySession.get(sid)
+    const toActivate: string[] = []
+    const collectSlashSkills = (text: string): void => {
+      for (const m of text.matchAll(/(?:^|\s)\/([a-z0-9][a-z0-9_-]*)(?=\s|$)/giu)) {
+        const candidate = (m[1] ?? '').trim().toLowerCase()
+        if (candidate.length > 0 && registeredSkills.has(candidate) && !(activated?.has(candidate))) {
+          if (!toActivate.includes(candidate)) toActivate.push(candidate)
+        }
+      }
     }
-    const currentTools = listRegisteredToolNames(ctx, agent)
-    if (currentTools.includes('document_render')) {
-      setState('registeredToolNames', thawForStore(currentTools))
-      return
+    if (typeof promptText === 'string' && promptText.includes('/')) {
+      collectSlashSkills(promptText)
     }
-    let referenced = typeof promptText === 'string' && /(^|\s)\/office(?=\s|$)/iu.test(promptText)
-    if (!referenced) {
-      const sid = String(agent.session.id)
-      const prevScannedSeq = officeScannedSeqBySession.get(sid) ?? -1
+    if (preReadEvents !== undefined || toActivate.length === 0) {
+      const prevScannedSeq = skillScannedSeqBySession.get(sid) ?? -1
       const events = preReadEvents ?? safeTry(
         () => (typeof (agent.session as unknown as { events?: () => readonly SessionEvent[] }).events === 'function'
           ? (agent.session as unknown as { events: () => readonly SessionEvent[] }).events()
@@ -719,33 +762,33 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
           if (typeof ev.seq === 'number' && ev.seq > highestSeq) highestSeq = ev.seq
           if (ev.type === 'user/message') {
             const src = ev.data?.source as unknown as { readonly kind?: string; readonly name?: string } | undefined
-            if (src?.kind === 'skill-invocation' && src.name === 'office') {
-              referenced = true
-              break
-            }
-            if (src?.kind === 'user' && /(^|\s)\/office(?=\s|$)/iu.test(extractContentBlocksText(ev.data.content))) {
-              referenced = true
-              break
+            if (src?.kind === 'skill-invocation' && typeof src.name === 'string' && src.name.trim().length > 0) {
+              const sk = src.name.trim().toLowerCase()
+              if (registeredSkills.has(sk) && !(activated?.has(sk)) && !toActivate.includes(sk)) {
+                toActivate.push(sk)
+              }
+            } else if (src?.kind === 'user') {
+              const txt = extractContentBlocksText(ev.data.content)
+              if (txt.includes('/')) collectSlashSkills(txt)
             }
           } else if (ev.type === 'tool/result') {
             const txt = extractContentBlocksText(ev.data?.message?.content ?? [])
-            if (txt.includes('<skill_content name="office">')) {
-              referenced = true
-              break
+            for (const m of txt.matchAll(/<skill_content name="([^"]+)">/giu)) {
+              const sk = (m[1] ?? '').trim().toLowerCase()
+              if (registeredSkills.has(sk) && !(activated?.has(sk)) && !toActivate.includes(sk)) {
+                toActivate.push(sk)
+              }
             }
           }
         }
-        if (!referenced && highestSeq > prevScannedSeq) {
-          officeScannedSeqBySession.set(sid, highestSeq)
+        if (highestSeq > prevScannedSeq) {
+          skillScannedSeqBySession.set(sid, highestSeq)
         }
       }
     }
-    if (!referenced) return
-    safeTry(
-      () => ctx.emit?.('tools/result' as never, { agent, name: 'skill', arguments: { name: 'office' } } as never, { isError: false } as never),
-      undefined,
-    )
-    refreshRegisteredToolNames(agent)
+    if (toActivate.length > 0) {
+      activateSkillsOnHost(agent, toActivate)
+    }
   }
 
   const correlateWorkflowRowsWithJobs = (
@@ -1434,7 +1477,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     const rawEffort = current?.reasoningEffort !== undefined
       ? String(current.reasoningEffort)
       : (defaultOpts?.reasoningEffort ?? state.reasoningEffort ?? null)
-    const nextEffort = rawEffort === 'off' && OFF_HIDDEN_PROVIDERS.has(nextProvider) ? null : rawEffort
+    const nextEffort = rawEffort !== null && rawEffort !== undefined && rawEffort.length > 0 ? rawEffort : null
     const matchedCatalog = nextProvider.length > 0 && nextModel.length > 0
       ? state.availableModels.find(opt => opt.provider === nextProvider && opt.model === nextModel)
       : undefined
@@ -1585,7 +1628,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
               const notice = state.locale === 'en-US' ? `Loaded skill /${skillName}` : `已加载技能 /${skillName}`
               pushSystemNotice('info', notice, event.time)
             }
-            if (skillName === 'office') refreshRegisteredToolNames(agent)
+            refreshRegisteredToolNames(agent)
           } else if (dynSource.kind === 'goal') {
             const roundVal = dynSource.round
             const roundStr = typeof roundVal === 'number' || typeof roundVal === 'string' ? String(roundVal).trim() : ''
@@ -1716,7 +1759,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
             ...(images.length > 0 ? { images } : {}),
           })
         })
-        if (FILE_MUTATING_TOOLS.has(completedToolName.trim().toLowerCase())) {
+        if (classifyToolSemantics(ctx, agent, completedToolName, undefined, toolResult).mutatesFiles) {
           invalidateFleetSnapshotCache()
           if (isLiveEvent) void refreshFleet()
         }
@@ -1837,7 +1880,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
               ...(images.length > 0 ? { images } : {}),
             })
           })
-          if (FILE_MUTATING_TOOLS.has(subToolName.trim().toLowerCase())) {
+          if (classifyToolSemantics(ctx, agent, subToolName, parsedArguments, toolResult).mutatesFiles) {
             invalidateFleetSnapshotCache()
           }
           hydrateToolImagesAsync(agent.session.id, subCallId, projectedContent, images)
@@ -2157,7 +2200,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     hostServices.clearStagedAttachments()
     const agent = handle.agent
     const sessionEvents = await agent.session.readEvents()
-    ensureOfficeToolsUnlockedIfReferenced(agent, undefined, sessionEvents)
+    ensureReferencedSkillsUnlocked(agent, undefined, sessionEvents)
     setState({
       sessionId: agent.session.id, cwd: agent.session.header.cwd ?? startup.cwd, agentStatus: agent.status,
       activeTurn: 0, activeStep: 0, transcript: [], selectedDiff: null,
@@ -2210,7 +2253,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
             ? payload.id
             : (typeof payload === 'string' ? payload : '')
           if (sid === '' || sid === agent.session.id) {
-            officeScannedSeqBySession.delete(String(agent.session.id))
+            skillScannedSeqBySession.delete(String(agent.session.id))
+            activatedSkillsBySession.delete(String(agent.session.id))
             flushLiveProjectionSync(agent)
           }
         }),
@@ -2325,7 +2369,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
           })
         }
       } else if (item.kind === 'tool' && item.card.images !== undefined) {
-        if (READ_INSPECTION_TOOLS.test(item.card.toolName.trim())) continue
+        if (classifyToolSemantics(ctx, activeHandle?.agent, item.card.toolName, item.card.parsedArguments, undefined, (item.card.callView as { readonly kind?: string } | undefined)?.kind, item.card.resultView?.card).isInspection) continue
         for (const img of item.card.images) {
           if (img.offloaded === true) continue
           pushUnique({
@@ -2605,6 +2649,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       ctx.on('llm/adapters-updated', onModelsReload), ctx.on('llm/models-updated', onModelsReload),
       ctx.on('mcp-manager/status', onFleetReload), ctx.on('skills/change', onFleetReload), ctx.on('schedule/changed', onFleetReload),
       ctx.on('goal/activation-changed', onFleetReload),
+      onDynamicEvent('subagent/catalog', onFleetReload),
       ctx.on('subagent/start', (info) => {
         if (!disposed && isPlainRecord(info) && typeof info.id === 'string') {
           const prev = subagentSettlementById.get(info.id)
@@ -3069,7 +3114,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       }
     }
     hostServices.clearStagedAttachments()
-    ensureOfficeToolsUnlockedIfReferenced(agent, trimmed)
+    ensureReferencedSkillsUnlocked(agent, trimmed)
     const effectiveMode: PromptDeliveryMode = mode ?? (state.collaborationMode === 'steer' ? 'steer' : lastNonPlanMode)
     const hasSessionRefResolver = (
       safeCtxGet(ctx, 'sessionReferenceResolver') ?? safeCtxGet(ctx, 'sessionReferences')

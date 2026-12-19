@@ -7,7 +7,7 @@
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, realpathSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
@@ -27,6 +27,12 @@ import type { AccountClientMetadata, DeepSeekAccount, SignInAttemptId } from '@d
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import type { ContentBlock, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { PermissionPresetService } from '@deepseek-ai/dsh-permission-presets'
+import type PluginManager from '@deepseek-ai/dsh-plugin-manager'
+import type {
+  BundleInfo, ChangeResult, PluginInstallCancellation, PluginInstallLogChunk,
+  PluginInstallRequestId, PluginUpdateProgress, PluginUpdateResult, PluginUpdateStep,
+  PluginVersion, PluginVersionList,
+} from '@deepseek-ai/dsh-plugin-manager'
 import type { SettingsForms } from '@deepseek-ai/dsh-settings'
 import type { TerminalSendOperation, TerminalSessionId, TerminalSessionService } from '@deepseek-ai/dsh-terminal'
 import type {
@@ -73,14 +79,39 @@ const LOOPBACK_CALLBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 const [OAUTH_CALLBACK_PATH, SHELL_EXIT_SENTINEL_CMD] = ['/oauth/callback', 'printf "\\n__DSH_TUI_EC:%d__\\n" "$?"']
 const SHELL_EXIT_MARKER_RE = /__DSH_TUI_EC:(-?\d+)__/g
 const [SHELL_STREAM_POLL_MS, ATTEMPT_WATCH_POLL_MS, CLIPBOARD_CMD_TIMEOUT_MS, RELAY_TIMEOUT_MS] = [40, 50, 1200, 5000]
-const IMAGE_EXTENSION_MEDIA_TYPES: Readonly<Record<string, ImageMediaType>> = {
+const DEFAULT_IMAGE_EXTENSION_MEDIA_TYPES: Readonly<Record<string, ImageMediaType>> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif',
 }
-const STANDARD_CREDENTIAL_REFS: ReadonlyArray<{ readonly ref: string; readonly label: string }> = [
-  { ref: 'DEEPSEEK_API_KEY', label: 'DeepSeek API Key' }, { ref: 'OPENAI_API_KEY', label: 'OpenAI API Key' },
-  { ref: 'ANTHROPIC_API_KEY', label: 'Anthropic API Key' }, { ref: 'GEMINI_API_KEY', label: 'Google Gemini API Key' },
-  { ref: 'OPENROUTER_API_KEY', label: 'OpenRouter API Key' },
-]
+const MEDIA_TYPE_TO_EXTENSIONS: Readonly<Record<string, readonly string[]>> = {
+  'image/png': ['.png'],
+  'image/jpeg': ['.jpg', '.jpeg'],
+  'image/webp': ['.webp'],
+  'image/gif': ['.gif'],
+  'image/bmp': ['.bmp'],
+  'image/avif': ['.avif'],
+}
+function resolveSupportedImageExtensionMediaTypes(ctx?: Context): Readonly<Record<string, ImageMediaType>> {
+  const attachments = ctx !== undefined ? safeCtxGet<AttachmentStore>(ctx, 'attachments') : undefined
+  const rawMediaTypes = attachments !== undefined
+    ? (attachments as unknown as { readonly imageLimits?: { readonly mediaTypes?: readonly string[] } }).imageLimits?.mediaTypes
+    : undefined
+  if (!Array.isArray(rawMediaTypes) || rawMediaTypes.length === 0) {
+    return DEFAULT_IMAGE_EXTENSION_MEDIA_TYPES
+  }
+  const map: Record<string, ImageMediaType> = {}
+  for (const mt of rawMediaTypes) {
+    if (typeof mt !== 'string') continue
+    const normalized = mt.trim().toLowerCase()
+    const exts = MEDIA_TYPE_TO_EXTENSIONS[normalized]
+    if (exts !== undefined) {
+      for (const ext of exts) map[ext] = normalized as ImageMediaType
+    } else if (normalized.startsWith('image/')) {
+      const sub = normalized.slice('image/'.length).replace(/\+.*/u, '')
+      if (sub.length > 0) map[`.${sub}`] = normalized as ImageMediaType
+    }
+  }
+  return Object.keys(map).length > 0 ? map : DEFAULT_IMAGE_EXTENSION_MEDIA_TYPES
+}
 
 function stripOuterMatchingQuotes(input: string): string {
   const trimmed = input.trim()
@@ -325,18 +356,23 @@ export function redactSensitiveText(text: string, trackedSecrets?: Iterable<stri
   }
   return out
 }
-export function extractImageMentionTokens(rawText: string): Array<{ readonly rawPath: string; readonly mediaType: ImageMediaType }> {
+export function extractImageMentionTokens(
+  rawText: string,
+  ctx?: Context,
+): Array<{ readonly rawPath: string; readonly mediaType: ImageMediaType }> {
+  const mediaMap = resolveSupportedImageExtensionMediaTypes(ctx)
   const found: Array<{ readonly rawPath: string; readonly mediaType: ImageMediaType }> = []
   const seen = new Set<string>()
   for (const match of rawText.matchAll(/(?:^|\s)@(?:"([^"]+)"|([^\s]+))/g)) {
     const candidate = (match[1] ?? match[2] ?? '').trim()
     if (candidate.length === 0 || seen.has(candidate)) continue
-    const mediaType = IMAGE_EXTENSION_MEDIA_TYPES[path.extname(candidate).toLowerCase()]
+    const mediaType = mediaMap[path.extname(candidate).toLowerCase()]
     if (mediaType !== undefined) { seen.add(candidate); found.push({ rawPath: candidate, mediaType }) }
   }
   return found
 }
-function extractFileMentionTokens(rawText: string): string[] {
+function extractFileMentionTokens(rawText: string, ctx?: Context): string[] {
+  const mediaMap = resolveSupportedImageExtensionMediaTypes(ctx)
   const found: string[] = []
   const seen = new Set<string>()
   for (const match of rawText.matchAll(/(?:^|\s)@(?:"([^"]+)"|([^\s]+))/g)) {
@@ -344,7 +380,7 @@ function extractFileMentionTokens(rawText: string): string[] {
     if (candidate.length === 0 || seen.has(candidate)) continue
     if (candidate.startsWith('[') || candidate.toLowerCase().startsWith('session:') || candidate.startsWith('dsh-session:')) continue
     const ext = path.extname(candidate).toLowerCase()
-    if (IMAGE_EXTENSION_MEDIA_TYPES[ext] !== undefined) continue
+    if (mediaMap[ext] !== undefined) continue
     seen.add(candidate)
     found.push(candidate)
   }
@@ -357,7 +393,7 @@ async function admitEncodedBatchOnStore(attachments: AttachmentStore, batch: rea
 export async function admitPromptImageMentions(
   ctx: Context, rawText: string, cwd: string, excludedAbsPaths?: ReadonlySet<string>,
 ): Promise<AdmittedImageBatch> {
-  const tokens = extractImageMentionTokens(rawText).filter(
+  const tokens = extractImageMentionTokens(rawText, ctx).filter(
     t => !(excludedAbsPaths?.has(path.resolve(cwd, t.rawPath))),
   )
   if (tokens.length === 0) return { mentions: [], imageBlocks: [], transcriptImages: [] }
@@ -740,18 +776,776 @@ export function sanitizeChildShellEnvironment(env: NodeJS.ProcessEnv = process.e
   }
 }
 
+export type PluginUpdateSource = 'registry' | 'git'
+
+export interface PluginUpdateSettings {
+  readonly autoCheckUpdates: boolean
+  readonly updateCheckIntervalHours: number
+  readonly updateSource: PluginUpdateSource
+  readonly upstreamRepo: string
+}
+
+export const PLUGIN_UPDATE_SETTINGS_NS = 'dsh-opencode-tui.update'
+
+export const DEFAULT_PLUGIN_UPDATE_SETTINGS: PluginUpdateSettings = {
+  autoCheckUpdates: true,
+  updateCheckIntervalHours: 24,
+  updateSource: 'registry',
+  upstreamRepo: 'anomalyco/opencode',
+}
+
+export interface UpstreamLockSnapshot {
+  readonly present: boolean
+  readonly schemaVersion: number
+  readonly upstreamRepo: string
+  readonly upstreamTag: string
+  readonly upstreamCommit: string
+  readonly syncedAt: string | null
+  readonly opentuiVersion: string | null
+  readonly opentuiPackages: readonly string[]
+  readonly protectedLocalFiles: readonly string[]
+  readonly hygieneGates: Readonly<Record<string, unknown>>
+  readonly remoteStatus: 'skipped' | 'offline' | 'up-to-date' | 'update-available'
+  readonly latestRemoteTag: string | null
+  readonly lastCheckedAt: string | null
+  readonly error: string | null
+}
+
+export interface PluginUpdateLogEntry {
+  readonly timestamp: number
+  readonly requestId?: string
+  readonly jobId: string
+  readonly stream: 'stdout' | 'stderr'
+  readonly text: string
+  readonly exitCode?: number | null
+}
+
+export interface PluginUpdateVersionEntry {
+  readonly version: string
+  readonly publishedAt?: string
+  readonly tags: readonly string[]
+  readonly prerelease: boolean
+  readonly deprecated?: string
+  readonly bundle: boolean
+  readonly compatible: boolean
+  readonly incompatibleReason?: string
+}
+
+export interface PluginUpdateSnapshot {
+  readonly available: boolean
+  readonly targetBundle: string | null
+  readonly installedVersion: string | null
+  readonly updateKind: PluginUpdateSource | null
+  readonly latestVersion: string | null
+  readonly hasUpdate: boolean
+  readonly versions: readonly PluginUpdateVersionEntry[]
+  readonly omittedVersions: number
+  readonly status: 'idle' | 'checking' | 'available' | 'up-to-date' | 'updating' | 'unavailable' | 'error'
+  readonly step: PluginUpdateStep | null
+  readonly activeRequestId: string | null
+  readonly lastCheckedAt: string | null
+  readonly lastResult: {
+    readonly from: string
+    readonly to: string
+    readonly step: 'check' | 'remove' | 'install'
+    readonly application: ChangeResult['application']
+    readonly restartReason?: string
+    readonly error?: string
+    readonly restored: boolean
+    readonly restoreResult?: ChangeResult
+  } | null
+  readonly logs: readonly PluginUpdateLogEntry[]
+  readonly error: string | null
+  readonly changeSeq: number
+}
+
+export interface PluginUpdateStatusEnvelope {
+  readonly pluginUpdate: PluginUpdateSnapshot
+  readonly upstreamSync: UpstreamLockSnapshot
+  readonly settings: PluginUpdateSettings
+}
+
+const MAX_UPDATE_LOG_LINES = 120
+const UPDATE_STARTUP_DELAY_MS = 1500
+const UPSTREAM_REMOTE_TIMEOUT_MS = 4000
+const UPDATE_AGENT_UA = 'Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)'
+
+function clampIntervalHours(raw: unknown): number {
+  const num = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(num)) return DEFAULT_PLUGIN_UPDATE_SETTINGS.updateCheckIntervalHours
+  return Math.max(1, Math.min(168, Math.round(num)))
+}
+
+function normalizeUpdateSource(raw: unknown): PluginUpdateSource {
+  return raw === 'git' ? 'git' : 'registry'
+}
+
+function resolveDefaultPackageRoot(): string {
+  const candidates = [
+    path.resolve(process.cwd()),
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..'),
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'),
+  ]
+  for (const dir of candidates) {
+    try {
+      const pkgRaw = readFileSync(path.join(dir, 'package.json'), 'utf8')
+      const parsed = JSON.parse(pkgRaw) as { name?: unknown }
+      if (parsed.name === '@local/dsh-opencode-tui') return dir
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return process.cwd()
+}
+
+export function readUpstreamLockSnapshot(
+  packageRoot?: string,
+  fallbackRepo: string = DEFAULT_PLUGIN_UPDATE_SETTINGS.upstreamRepo,
+): UpstreamLockSnapshot {
+  const baseDir = packageRoot ?? resolveDefaultPackageRoot()
+  const lockPath = path.join(baseDir, 'upstream-lock.json')
+  try {
+    const raw = readFileSync(lockPath, 'utf8')
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const opentuiPackages = Array.isArray(parsed.opentuiPackages)
+      ? parsed.opentuiPackages.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : isPlainRecord(parsed.opentuiPackages)
+        ? Object.entries(parsed.opentuiPackages)
+          .filter(([name]) => name.trim().length > 0)
+          .map(([name, version]) => (typeof version === 'string' && version.trim().length > 0 ? `${name.trim()}@${version.trim()}` : name.trim()))
+        : []
+    const protectedLocalFiles = Array.isArray(parsed.protectedLocalFiles)
+      ? parsed.protectedLocalFiles
+        .map((item) => {
+          if (typeof item === 'string') return item.trim()
+          if (isPlainRecord(item) && typeof item.path === 'string') return item.path.trim()
+          return ''
+        })
+        .filter((item): item is string => item.length > 0)
+      : []
+    const hygieneGates = isPlainRecord(parsed.hygieneGates) ? { ...parsed.hygieneGates } : {}
+    return {
+      present: true,
+      schemaVersion: typeof parsed.schemaVersion === 'number' && Number.isFinite(parsed.schemaVersion) ? parsed.schemaVersion : 1,
+      upstreamRepo: typeof parsed.upstreamRepo === 'string' && parsed.upstreamRepo.trim().length > 0
+        ? parsed.upstreamRepo.trim()
+        : fallbackRepo,
+      upstreamTag: typeof parsed.upstreamTag === 'string' ? parsed.upstreamTag.trim() : '',
+      upstreamCommit: typeof parsed.upstreamCommit === 'string' ? parsed.upstreamCommit.trim() : '',
+      syncedAt: typeof parsed.syncedAt === 'string' && parsed.syncedAt.trim().length > 0 ? parsed.syncedAt.trim() : null,
+      opentuiVersion: typeof parsed.opentuiVersion === 'string' && parsed.opentuiVersion.trim().length > 0 ? parsed.opentuiVersion.trim() : null,
+      opentuiPackages,
+      protectedLocalFiles,
+      hygieneGates,
+      remoteStatus: 'skipped',
+      latestRemoteTag: null,
+      lastCheckedAt: null,
+      error: null,
+    }
+  } catch {
+    return {
+      present: false,
+      schemaVersion: 1,
+      upstreamRepo: fallbackRepo,
+      upstreamTag: '',
+      upstreamCommit: '',
+      syncedAt: null,
+      opentuiVersion: null,
+      opentuiPackages: [],
+      protectedLocalFiles: [],
+      hygieneGates: {},
+      remoteStatus: 'skipped',
+      latestRemoteTag: null,
+      lastCheckedAt: null,
+      error: null,
+    }
+  }
+}
+
+export function buildPluginUpdateSettingsDescriptor(settings: PluginUpdateSettings, revision: number): Record<string, unknown> {
+  return {
+    ns: PLUGIN_UPDATE_SETTINGS_NS,
+    namespace: PLUGIN_UPDATE_SETTINGS_NS,
+    title: '插件自动更新与上游同步',
+    description: '控制自动检查插件更新、检查周期、更新源类型与上游源码跟踪仓库',
+    revision,
+    schema: {
+      type: 'object',
+      properties: {
+        autoCheckUpdates: {
+          type: 'boolean',
+          title: '自动检查更新',
+          description: '启动与定时自动检查插件及上游更新',
+          default: DEFAULT_PLUGIN_UPDATE_SETTINGS.autoCheckUpdates,
+        },
+        updateCheckIntervalHours: {
+          type: 'number',
+          title: '检查间隔（小时）',
+          description: '自动检查更新间隔（小时）',
+          minimum: 1,
+          maximum: 168,
+          default: DEFAULT_PLUGIN_UPDATE_SETTINGS.updateCheckIntervalHours,
+        },
+        updateSource: {
+          type: 'string',
+          title: '更新源类型',
+          description: '插件更新源类型',
+          enum: ['registry', 'git'],
+          default: DEFAULT_PLUGIN_UPDATE_SETTINGS.updateSource,
+        },
+        upstreamRepo: {
+          type: 'string',
+          title: '上游仓库',
+          description: '上游源码同步跟踪仓库',
+          default: DEFAULT_PLUGIN_UPDATE_SETTINGS.upstreamRepo,
+        },
+      },
+    },
+    value: {
+      autoCheckUpdates: settings.autoCheckUpdates,
+      updateCheckIntervalHours: settings.updateCheckIntervalHours,
+      updateSource: settings.updateSource,
+      upstreamRepo: settings.upstreamRepo,
+    },
+    secrets: [],
+  }
+}
+
+export interface CreatePluginUpdateControllerOptions {
+  readonly ctx: Context
+  readonly packageRoot?: string
+  readonly trackedSecrets?: Iterable<string>
+  readonly onChange?: () => void
+  readonly onNotifyNewVersion?: (version: string, bundleName: string) => void
+  readonly enableAutoCheck?: boolean
+  readonly startupDelayMs?: number
+  readonly fetchFn?: typeof globalThis.fetch
+}
+
+const UPDATE_CONTROLLER_BY_CTX = new WeakMap<object, PluginUpdateController>()
+
+export function getOrCreatePluginUpdateController(options: CreatePluginUpdateControllerOptions): PluginUpdateController {
+  const ctxKey = options.ctx as unknown as object
+  if (ctxKey !== null && typeof ctxKey === 'object') {
+    const existing = UPDATE_CONTROLLER_BY_CTX.get(ctxKey)
+    if (existing !== undefined) return existing
+    const created = createPluginUpdateController(options)
+    UPDATE_CONTROLLER_BY_CTX.set(ctxKey, created)
+    return created
+  }
+  return createPluginUpdateController(options)
+}
+
+export function createPluginUpdateController(options: CreatePluginUpdateControllerOptions) {
+  const { ctx } = options
+  let disposed = false
+  let settings: PluginUpdateSettings = { ...DEFAULT_PLUGIN_UPDATE_SETTINGS }
+  let settingsRevision = 1
+  let changeSeq = 0
+  let notifiedVersion: string | null = null
+  let startupTimer: ReturnType<typeof setTimeout> | undefined
+  let intervalTimer: ReturnType<typeof setInterval> | undefined
+  const disposers: Array<() => unknown> = []
+  const logs: PluginUpdateLogEntry[] = []
+
+  const getPluginManager = (): PluginManager | undefined => safeCtxGet<PluginManager>(ctx, 'pluginManager')
+
+  let upstreamSync: UpstreamLockSnapshot = readUpstreamLockSnapshot(options.packageRoot, settings.upstreamRepo)
+
+  let pluginUpdate: PluginUpdateSnapshot = {
+    available: getPluginManager() !== undefined,
+    targetBundle: null,
+    installedVersion: null,
+    updateKind: null,
+    latestVersion: null,
+    hasUpdate: false,
+    versions: [],
+    omittedVersions: 0,
+    status: getPluginManager() !== undefined ? 'idle' : 'unavailable',
+    step: null,
+    activeRequestId: null,
+    lastCheckedAt: null,
+    lastResult: null,
+    logs: [],
+    error: null,
+    changeSeq: 0,
+  }
+
+  const bump = (): void => {
+    changeSeq += 1
+    pluginUpdate = { ...pluginUpdate, changeSeq, logs: [...logs] }
+    safeTry(() => options.onChange?.(), undefined)
+  }
+
+  const appendLog = (chunk: PluginInstallLogChunk): void => {
+    const redacted = redactSensitiveText(chunk.text ?? '', options.trackedSecrets)
+    const entry: PluginUpdateLogEntry = {
+      timestamp: Date.now(),
+      ...(chunk.requestId !== undefined ? { requestId: String(chunk.requestId) } : {}),
+      jobId: chunk.jobId,
+      stream: chunk.stream,
+      text: redacted,
+      ...(chunk.exitCode !== undefined ? { exitCode: chunk.exitCode } : {}),
+    }
+    logs.push(entry)
+    if (logs.length > MAX_UPDATE_LOG_LINES) {
+      logs.splice(0, logs.length - MAX_UPDATE_LOG_LINES)
+    }
+    bump()
+  }
+
+  const clearTimers = (): void => {
+    if (startupTimer !== undefined) {
+      clearTimeout(startupTimer)
+      startupTimer = undefined
+    }
+    if (intervalTimer !== undefined) {
+      clearInterval(intervalTimer)
+      intervalTimer = undefined
+    }
+  }
+
+  const selectTargetBundle = (
+    bundles: readonly BundleInfo[],
+    preferredName?: string,
+    preferredSource?: PluginUpdateSource,
+  ): BundleInfo | undefined => {
+    if (preferredName && preferredName.trim().length > 0) {
+      const exact = bundles.find(b => b.name === preferredName.trim())
+      if (exact !== undefined) return exact
+    }
+    const selfPkg = bundles.find(b => b.name === '@local/dsh-opencode-tui')
+    if (selfPkg !== undefined) return selfPkg
+    const matchingSource = preferredSource
+      ? bundles.filter(b => b.installed && b.update === preferredSource)
+      : bundles.filter(b => b.installed)
+    const tuiBundle = matchingSource.find(b => b.name.toLowerCase().includes('tui'))
+    if (tuiBundle !== undefined) return tuiBundle
+    return bundles.find(b => b.installed && b.name.toLowerCase().includes('tui'))
+      ?? matchingSource[0]
+      ?? bundles.find(b => b.installed)
+  }
+
+  const mapVersionList = (list: PluginVersionList): {
+    readonly versions: PluginUpdateVersionEntry[]
+    readonly omitted: number
+    readonly installed: string | null
+    readonly error: string | null
+  } => {
+    if (list.status === 'refused') {
+      return {
+        versions: [],
+        omitted: 0,
+        installed: null,
+        error: list.reason || `无法读取可用版本（${list.problem}）`,
+      }
+    }
+    const versions: PluginUpdateVersionEntry[] = list.versions.map((v: PluginVersion) => ({
+      version: v.version,
+      ...(v.publishedAt !== undefined ? { publishedAt: v.publishedAt } : {}),
+      tags: [...v.tags],
+      prerelease: v.prerelease,
+      ...(v.deprecated !== undefined ? { deprecated: v.deprecated } : {}),
+      bundle: v.bundle,
+      compatible: v.incompatible === undefined,
+      ...(v.incompatible !== undefined
+        ? { incompatibleReason: `与当前宿主运行时 ${v.incompatible.runtimeVersion} 不兼容` }
+        : {}),
+    }))
+    return {
+      versions,
+      omitted: list.omitted,
+      installed: list.installed,
+      error: null,
+    }
+  }
+
+  const checkUpstreamRemoteTag = async (repo: string, currentTag: string): Promise<{
+    readonly remoteStatus: UpstreamLockSnapshot['remoteStatus']
+    readonly latestRemoteTag: string | null
+    readonly error: string | null
+  }> => {
+    const cleanRepo = repo.trim()
+    if (!cleanRepo || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(cleanRepo)) {
+      return { remoteStatus: 'skipped', latestRemoteTag: null, error: '上游仓库格式无效' }
+    }
+    const fetchImpl = options.fetchFn ?? globalThis.fetch
+    if (typeof fetchImpl !== 'function') {
+      return { remoteStatus: 'offline', latestRemoteTag: null, error: '当前运行环境不支持远端请求' }
+    }
+    try {
+      const response = await fetchImpl(`https://api.github.com/repos/${cleanRepo}/releases/latest`, {
+        method: 'GET',
+        headers: {
+          'User-Agent': UPDATE_AGENT_UA,
+          Accept: 'application/vnd.github+json',
+        },
+        signal: AbortSignal.timeout(UPSTREAM_REMOTE_TIMEOUT_MS),
+      })
+      if (!response.ok) {
+        return { remoteStatus: 'offline', latestRemoteTag: null, error: `HTTP ${String(response.status)}` }
+      }
+      const data = await response.json().catch(() => ({})) as { tag_name?: unknown }
+      const tag = typeof data.tag_name === 'string' ? data.tag_name.trim() : ''
+      if (!tag) {
+        return { remoteStatus: 'offline', latestRemoteTag: null, error: '远端返回缺少 tag_name' }
+      }
+      const isSame = currentTag.length > 0 && tag.toLowerCase() === currentTag.toLowerCase()
+      return {
+        remoteStatus: isSame ? 'up-to-date' : 'update-available',
+        latestRemoteTag: tag,
+        error: null,
+      }
+    } catch {
+      return { remoteStatus: 'offline', latestRemoteTag: null, error: '网络不可达或请求超时' }
+    }
+  }
+
+  const checkUpdates = async (params?: {
+    readonly source?: PluginUpdateSource
+    readonly checkUpstreamRemote?: boolean
+    readonly bundleName?: string
+  }): Promise<PluginUpdateStatusEnvelope> => {
+    if (disposed) {
+      return { pluginUpdate, upstreamSync, settings }
+    }
+    const nowIso = new Date().toISOString()
+    const source = params?.source !== undefined ? normalizeUpdateSource(params.source) : settings.updateSource
+    const lockSnap = readUpstreamLockSnapshot(options.packageRoot, settings.upstreamRepo)
+
+    let nextUpstream: UpstreamLockSnapshot = {
+      ...lockSnap,
+      upstreamRepo: lockSnap.upstreamRepo || settings.upstreamRepo,
+      lastCheckedAt: nowIso,
+    }
+
+    if (params?.checkUpstreamRemote === true) {
+      const remote = await checkUpstreamRemoteTag(nextUpstream.upstreamRepo, nextUpstream.upstreamTag)
+      nextUpstream = {
+        ...nextUpstream,
+        remoteStatus: remote.remoteStatus,
+        latestRemoteTag: remote.latestRemoteTag,
+        error: remote.error,
+      }
+    }
+    upstreamSync = nextUpstream
+
+    const pm = getPluginManager()
+    if (pm === undefined || typeof pm.listBundles !== 'function') {
+      pluginUpdate = {
+        ...pluginUpdate,
+        available: false,
+        status: 'unavailable',
+        step: null,
+        lastCheckedAt: nowIso,
+        error: '当前运行配置未挂载插件包管理器（ctx.pluginManager）。',
+      }
+      bump()
+      return { pluginUpdate, upstreamSync, settings }
+    }
+
+    pluginUpdate = {
+      ...pluginUpdate,
+      available: true,
+      status: 'checking',
+      step: 'checking',
+      error: null,
+    }
+    bump()
+
+    try {
+      const bundles = await pm.listBundles()
+      const target = selectTargetBundle(bundles, params?.bundleName, source)
+      if (target === undefined) {
+        pluginUpdate = {
+          ...pluginUpdate,
+          available: true,
+          targetBundle: null,
+          installedVersion: null,
+          updateKind: null,
+          latestVersion: null,
+          hasUpdate: false,
+          versions: [],
+          omittedVersions: 0,
+          status: 'up-to-date',
+          step: null,
+          lastCheckedAt: nowIso,
+          error: null,
+        }
+        bump()
+        return { pluginUpdate, upstreamSync, settings }
+      }
+
+      let versions: PluginUpdateVersionEntry[] = []
+      let omitted = 0
+      let installedVersion = target.version ?? null
+      let checkError: string | null = null
+
+      if (typeof pm.listVersions === 'function' && (target.update === 'registry' || target.update === undefined)) {
+        const list = await pm.listVersions(target.name)
+        const mapped = mapVersionList(list)
+        versions = mapped.versions
+        omitted = mapped.omitted
+        if (mapped.installed !== null) installedVersion = mapped.installed
+        checkError = mapped.error
+      }
+
+      const compatibleVersions = versions.filter(v => v.bundle && v.compatible && !v.deprecated)
+      const latestVersion = compatibleVersions[0]?.version ?? versions[0]?.version ?? null
+      const hasUpdate = latestVersion !== null && latestVersion !== installedVersion
+
+      pluginUpdate = {
+        ...pluginUpdate,
+        available: true,
+        targetBundle: target.name,
+        installedVersion,
+        updateKind: target.update ?? source,
+        latestVersion,
+        hasUpdate,
+        versions,
+        omittedVersions: omitted,
+        status: checkError !== null && versions.length === 0 ? 'error' : (hasUpdate ? 'available' : 'up-to-date'),
+        step: null,
+        lastCheckedAt: nowIso,
+        error: checkError,
+      }
+      bump()
+
+      if (hasUpdate && latestVersion !== null && notifiedVersion !== latestVersion) {
+        notifiedVersion = latestVersion
+        safeTry(() => options.onNotifyNewVersion?.(latestVersion, target.name), undefined)
+      }
+    } catch (error) {
+      pluginUpdate = {
+        ...pluginUpdate,
+        available: true,
+        status: 'error',
+        step: null,
+        lastCheckedAt: nowIso,
+        error: errorMessageText(error),
+      }
+      bump()
+    }
+
+    return { pluginUpdate, upstreamSync, settings }
+  }
+
+  const applyUpdate = async (params?: {
+    readonly bundleName?: string
+    readonly version?: string
+    readonly requestId?: string
+  }) => {
+    const pm = getPluginManager()
+    if (pm === undefined || typeof pm.updateBundle !== 'function') {
+      return {
+        ok: false,
+        from: pluginUpdate.installedVersion ?? '',
+        to: params?.version ?? pluginUpdate.latestVersion ?? '',
+        step: 'check' as const,
+        application: 'failed' as const,
+        error: '当前运行配置未挂载插件包管理器（ctx.pluginManager）。',
+        restored: false,
+      }
+    }
+    const bundleName = params?.bundleName?.trim() || pluginUpdate.targetBundle || '@local/dsh-opencode-tui'
+    const targetVersion = params?.version?.trim() || pluginUpdate.latestVersion || ''
+    if (!targetVersion) {
+      return {
+        ok: false,
+        from: pluginUpdate.installedVersion ?? '',
+        to: '',
+        step: 'check' as const,
+        application: 'failed' as const,
+        error: '缺少目标版本号，请先执行更新检查。',
+        restored: false,
+      }
+    }
+    const requestId = (params?.requestId?.trim() || `upd-${randomUUID()}`) as PluginInstallRequestId
+    pluginUpdate = {
+      ...pluginUpdate,
+      status: 'updating',
+      step: 'checking',
+      activeRequestId: String(requestId),
+      error: null,
+    }
+    bump()
+
+    try {
+      const updateRes: PluginUpdateResult = await pm.updateBundle(bundleName, targetVersion, { requestId })
+      const restored = updateRes.restore !== undefined
+      const errMsg = updateRes.result.error?.diagnostic ?? updateRes.result.error?.code
+      const mapped = {
+        from: updateRes.from,
+        to: updateRes.to,
+        step: updateRes.step,
+        application: updateRes.result.application,
+        ...(updateRes.result.restartReason !== undefined ? { restartReason: updateRes.result.restartReason } : {}),
+        ...(errMsg !== undefined ? { error: errMsg } : {}),
+        restored,
+        ...(updateRes.restore !== undefined ? { restoreResult: updateRes.restore } : {}),
+      }
+      pluginUpdate = {
+        ...pluginUpdate,
+        status: updateRes.result.application === 'applied' || updateRes.result.application === 'restart-required'
+          ? 'up-to-date'
+          : (updateRes.result.application === 'cancelled' ? 'available' : 'error'),
+        step: null,
+        activeRequestId: null,
+        installedVersion: updateRes.result.application === 'applied' ? updateRes.to : pluginUpdate.installedVersion,
+        hasUpdate: updateRes.result.application === 'applied' ? false : pluginUpdate.hasUpdate,
+        lastResult: mapped,
+        error: errMsg ?? null,
+      }
+      bump()
+      return { ok: updateRes.result.application !== 'failed', ...mapped }
+    } catch (error) {
+      const msg = errorMessageText(error)
+      const mapped = {
+        from: pluginUpdate.installedVersion ?? '',
+        to: targetVersion,
+        step: 'install' as const,
+        application: 'failed' as const,
+        error: msg,
+        restored: false,
+      }
+      pluginUpdate = {
+        ...pluginUpdate,
+        status: 'error',
+        step: null,
+        activeRequestId: null,
+        lastResult: mapped,
+        error: msg,
+      }
+      bump()
+      return { ok: false, ...mapped }
+    }
+  }
+
+  const cancelUpdate = async (requestId: string): Promise<{ readonly outcome: PluginInstallCancellation['status'] }> => {
+    const pm = getPluginManager()
+    const cleanId = requestId.trim()
+    if (pm === undefined || typeof pm.cancelInstall !== 'function' || !cleanId) {
+      return { outcome: 'not-running' }
+    }
+    const res = await pm.cancelInstall(cleanId as PluginInstallRequestId)
+    return { outcome: res.status }
+  }
+
+  const scheduleAutoChecks = (): void => {
+    clearTimers()
+    if (disposed || options.enableAutoCheck === false || !settings.autoCheckUpdates) return
+    const delayMs = options.startupDelayMs ?? UPDATE_STARTUP_DELAY_MS
+    startupTimer = setTimeout(() => {
+      startupTimer = undefined
+      if (!disposed && settings.autoCheckUpdates && getPluginManager() !== undefined) {
+        void checkUpdates()
+      }
+    }, delayMs)
+    startupTimer.unref?.()
+
+    const intervalMs = clampIntervalHours(settings.updateCheckIntervalHours) * 3600_000
+    intervalTimer = setInterval(() => {
+      if (!disposed && settings.autoCheckUpdates && getPluginManager() !== undefined) {
+        void checkUpdates()
+      }
+    }, intervalMs)
+    intervalTimer.unref?.()
+  }
+
+  const applySettingsOps = (ops: readonly unknown[]): PluginUpdateSettings => {
+    const next: {
+      autoCheckUpdates: boolean
+      updateCheckIntervalHours: number
+      updateSource: PluginUpdateSource
+      upstreamRepo: string
+    } = { ...settings }
+
+    for (const rawOp of ops) {
+      if (!isPlainRecord(rawOp) || rawOp.op !== 'set') continue
+      const key = Array.isArray(rawOp.path) ? String(rawOp.path[0] ?? '') : String(rawOp.path ?? '')
+      if (key === 'autoCheckUpdates' && typeof rawOp.value === 'boolean') {
+        next.autoCheckUpdates = rawOp.value
+      } else if (key === 'updateCheckIntervalHours') {
+        next.updateCheckIntervalHours = clampIntervalHours(rawOp.value)
+      } else if (key === 'updateSource') {
+        next.updateSource = normalizeUpdateSource(rawOp.value)
+      } else if (key === 'upstreamRepo' && typeof rawOp.value === 'string' && rawOp.value.trim().length > 0) {
+        next.upstreamRepo = rawOp.value.trim()
+      }
+    }
+    settings = next
+    settingsRevision += 1
+    upstreamSync = { ...upstreamSync, upstreamRepo: settings.upstreamRepo }
+    scheduleAutoChecks()
+    bump()
+    return settings
+  }
+
+  // Subscribe to Cordis plugin-manager lifecycle events when available.
+  if (typeof ctx?.on === 'function') {
+    const onDyn = ctx.on.bind(ctx) as unknown as (event: string, fn: (...args: unknown[]) => void) => () => void
+    disposers.push(
+      onDyn('plugin-manager/update-state', (raw: unknown) => {
+        if (!isPlainRecord(raw)) return
+        const progress = raw as unknown as PluginUpdateProgress
+        pluginUpdate = {
+          ...pluginUpdate,
+          status: 'updating',
+          step: progress.step,
+          activeRequestId: progress.requestId ? String(progress.requestId) : pluginUpdate.activeRequestId,
+        }
+        bump()
+      }),
+      onDyn('plugin-manager/install-log', (raw: unknown) => {
+        if (!isPlainRecord(raw)) return
+        appendLog(raw as unknown as PluginInstallLogChunk)
+      }),
+      onDyn('plugin-manager/changed', () => {
+        bump()
+      }),
+    )
+  }
+
+  if (options.enableAutoCheck !== false) {
+    scheduleAutoChecks()
+  }
+
+  return {
+    getStatus: (): PluginUpdateStatusEnvelope => ({
+      pluginUpdate: { ...pluginUpdate, logs: [...logs] },
+      upstreamSync: readUpstreamLockSnapshot(options.packageRoot, settings.upstreamRepo).present
+        ? { ...readUpstreamLockSnapshot(options.packageRoot, settings.upstreamRepo), remoteStatus: upstreamSync.remoteStatus, latestRemoteTag: upstreamSync.latestRemoteTag, lastCheckedAt: upstreamSync.lastCheckedAt, error: upstreamSync.error }
+        : upstreamSync,
+      settings: { ...settings },
+    }),
+    getSettingsDescriptor: () => buildPluginUpdateSettingsDescriptor(settings, settingsRevision),
+    getSettingsRevision: () => settingsRevision,
+    applySettingsOps,
+    checkUpdates,
+    applyUpdate,
+    cancelUpdate,
+    dispose(): void {
+      if (disposed) return
+      disposed = true
+      clearTimers()
+      while (disposers.length > 0) {
+        safeTry(() => disposers.pop()?.(), undefined)
+      }
+      if (ctx !== null && typeof ctx === 'object') {
+        UPDATE_CONTROLLER_BY_CTX.delete(ctx as unknown as object)
+      }
+    },
+  }
+}
+
+export type PluginUpdateController = ReturnType<typeof createPluginUpdateController>
+
 export function createHostServicesController(hooks: HostServicesHostHooks) {
   sanitizeChildShellEnvironment()
   const { ctx } = hooks
   const lifetime = new AbortController()
   const disposers: Array<() => unknown> = []
   const [customCredentialRefs, trackedSecrets, excludedStagedAbsPaths] = [new Set<string>(), new Set<string>(), new Set<string>()]
-  for (const { ref } of STANDARD_CREDENTIAL_REFS) {
-    const envVal = process.env[ref]
-    if (typeof envVal === 'string' && envVal.trim().length >= 8) {
-      trackedSecrets.add(envVal.trim())
-    }
-  }
   const initLlm = safeCtxGet<LlmRuntime>(ctx, 'llm')
   if (initLlm !== undefined && typeof initLlm.listConfigurableProviders === 'function') {
     for (const provider of safeTry(() => initLlm.listConfigurableProviders(), [])) {
@@ -762,8 +1556,24 @@ export function createHostServicesController(hooks: HostServicesHostHooks) {
       }
     }
   }
+  const SECRET_ENV_KEY_RE = /(?:API_KEY|SECRET|TOKEN|PASSWORD|ACCESS_KEY|AUTH_KEY|PRIVATE_KEY)$/i
+  for (const [envKey, envVal] of Object.entries(process.env)) {
+    if (SECRET_ENV_KEY_RE.test(envKey) && typeof envVal === 'string' && envVal.trim().length >= 6) {
+      trackedSecrets.add(envVal.trim())
+    }
+  }
   const openPtyByAgent = new Map<Agent, TerminalSessionId>()
   const activeAuthControllers = new Map<string, AbortController>()
+  const updateController = getOrCreatePluginUpdateController({
+    ctx,
+    trackedSecrets,
+    onNotifyNewVersion: (version) => {
+      if (!disposed) {
+        hooks.pushToast(`检测到新版本 v${version}，输入 /update 查看并升级`)
+      }
+    },
+  })
+  disposers.push(() => updateController.dispose())
 
   const initialWsOrigin = resolveWebServerOrigin(ctx)
   let initialCustomOrigin: string | null = null
@@ -809,9 +1619,9 @@ export function createHostServicesController(hooks: HostServicesHostHooks) {
     return { version: runtimeClientVersion, locale: hooks.getLocale(), timezoneOffsetSeconds: rawOffset === 0 ? 0 : rawOffset }
   }
   const collectCredentialRefRows = async (): Promise<ApiKeyCredentialRow[]> => {
-    const credentials = safeCtxGet<CredentialProvider>(ctx, 'credentials')
+    const credentials = safeCtxGet<CredentialProvider & { listRecords?: () => unknown }>(ctx, 'credentials')
     if (credentials === undefined || typeof credentials.describe !== 'function') return []
-    const refs = new Map<string, string>(STANDARD_CREDENTIAL_REFS.map(item => [item.ref, item.label]))
+    const refs = new Map<string, string>()
     const referencedByProviders = new Set<string>()
     const [llm, settings] = [safeCtxGet<LlmRuntime>(ctx, 'llm'), safeCtxGet<SettingsForms>(ctx, 'settings')]
     if (llm !== undefined && typeof llm.listConfigurableProviders === 'function') {
@@ -829,6 +1639,66 @@ export function createHostServicesController(hooks: HostServicesHostHooks) {
         }
       }
     }
+    if (settings !== undefined && typeof settings.describe === 'function') {
+      const namespaces = safeTry(() => settings.describe({ redactSecrets: true }), [])
+      for (const ns of namespaces) {
+        if (!isPlainRecord(ns)) continue
+        const nsLabel = typeof ns.ns === 'string' && ns.ns.length > 0
+          ? ns.ns
+          : (typeof ns.namespace === 'string' ? ns.namespace : 'settings')
+        const secrets = Array.isArray(ns.secrets) ? ns.secrets : []
+        for (const sec of secrets) {
+          if (!isPlainRecord(sec)) continue
+          const refName = typeof sec.ref === 'string'
+            ? sec.ref.trim()
+            : (typeof sec.credentialRef === 'string'
+              ? sec.credentialRef.trim()
+              : (typeof sec.apiKeyEnv === 'string'
+                ? sec.apiKeyEnv.trim()
+                : (typeof sec.name === 'string' ? sec.name.trim() : '')))
+          if (refName.length > 0 && isCredentialRefName(refName)) {
+            referencedByProviders.add(refName)
+            if (!refs.has(refName)) refs.set(refName, `${nsLabel} (${refName})`)
+          }
+        }
+        if (isPlainRecord(ns.value)) {
+          for (const key of ['apiKeyEnv', 'credentialRef']) {
+            const val = ns.value[key]
+            if (typeof val === 'string') {
+              const refName = val.trim()
+              if (refName.length > 0 && isCredentialRefName(refName)) {
+                referencedByProviders.add(refName)
+                if (!refs.has(refName)) refs.set(refName, `${nsLabel} (${refName})`)
+              }
+            }
+          }
+        }
+      }
+    }
+    if (typeof credentials?.listRecords === 'function') {
+      const records = await Promise.resolve().then(() => credentials.listRecords!()).catch(() => undefined)
+      if (Array.isArray(records)) {
+        for (const rec of records) {
+          const refName = typeof rec === 'string'
+            ? rec.trim()
+            : (isPlainRecord(rec) && typeof rec.ref === 'string'
+              ? rec.ref.trim()
+              : (isPlainRecord(rec) && typeof rec.credentialRef === 'string'
+                ? rec.credentialRef.trim()
+                : (isPlainRecord(rec) && typeof rec.name === 'string' ? rec.name.trim() : '')))
+          if (refName.length > 0 && isCredentialRefName(refName) && !refs.has(refName)) {
+            refs.set(refName, refName)
+          }
+        }
+      } else if (isPlainRecord(records)) {
+        for (const key of Object.keys(records)) {
+          const refName = key.trim()
+          if (refName.length > 0 && isCredentialRefName(refName) && !refs.has(refName)) {
+            refs.set(refName, refName)
+          }
+        }
+      }
+    }
     for (const custom of customCredentialRefs) {
       if (!refs.has(custom)) refs.set(custom, custom)
     }
@@ -837,8 +1707,7 @@ export function createHostServicesController(hooks: HostServicesHostHooks) {
       if (!isCredentialRefName(refName)) continue
       const info = await credentials.describe(credentialRef(refName)).catch(() => undefined)
       if (info === undefined) continue
-      const shouldInclude = refName === 'DEEPSEEK_API_KEY'
-        || info.configured === true
+      const shouldInclude = info.configured === true
         || customCredentialRefs.has(refName)
         || referencedByProviders.has(refName)
       if (shouldInclude) {
@@ -1670,6 +2539,7 @@ export function createHostServicesController(hooks: HostServicesHostHooks) {
       return false
     },
     redactText: (text: string): string => redactSensitiveText(text, trackedSecrets),
+    updateController,
     async dispose(): Promise<void> {
       if (disposed) return
       disposed = true; clearAttemptWatcher(); lifetime.abort()

@@ -13,6 +13,8 @@ import {
   isDshLocalUrl,
   isExternalHttpUrl,
   shouldResolveToBytes,
+  sniffImageDimensions,
+  type ImageDimensions,
 } from "../../util/media"
 import { locationPath, MEDIA_EXTENSIONS, mediaMime, pathFlavor, type MediaItem } from "./model"
 
@@ -124,6 +126,7 @@ export type MediaSources = Readonly<{
   media?: Readonly<{ peek?: (uri: string) => Uint8Array | undefined; read: (uri: string) => Promise<Uint8Array> }>
   readFile?: (input: { path: string; location: LocationRef }) => Promise<Uint8Array>
   listFiles?: (input: { path: string; location: LocationRef }) => Promise<readonly { path: string; type: string }[]>
+  onDimensions?: (item: MediaItem, dims: ImageDimensions) => void
 }>
 
 /** A local path `<video>` can open: the item's own file, or its bytes copied into the media files. */
@@ -143,10 +146,16 @@ export async function resolveVideoFile(item: MediaItem, sources: MediaSources) {
  * Decodes `media:<sha256>`, `http(s)://dsh.local/...`, external `http(s)://...`, `file:///...` / `~/` / local paths,
  * and `data:image/...;base64,...` directly to `Uint8Array` (falling back to remote server file read if not local) for `<image>`.
  */
+function recordDecodedBytes(item: MediaItem, bytes: Uint8Array, sources: MediaSources): Uint8Array {
+  const dims = sniffImageDimensions(bytes)
+  if (dims) sources.onDimensions?.(item, dims)
+  return bytes
+}
+
 export async function resolveImageSource(item: MediaItem, sources: MediaSources): Promise<string | Uint8Array> {
   if (item.path) {
     const directBytes = await readLocalBytes(item.path)
-    if (directBytes) return directBytes
+    if (directBytes) return recordDecodedBytes(item, directBytes, sources)
   }
   if (isExternalHttpUrl(item.uri)) {
     const url = item.uri.trim()
@@ -154,10 +163,10 @@ export async function resolveImageSource(item: MediaItem, sources: MediaSources)
     const cachedPath = await sources.files.ensure([url], ext, () => fetchExternalImageBytes(url)).catch(() => undefined)
     if (cachedPath) {
       const cachedBytes = await readLocalBytes(cachedPath)
-      if (cachedBytes && cachedBytes.byteLength > 0) return cachedBytes
+      if (cachedBytes && cachedBytes.byteLength > 0) return recordDecodedBytes(item, cachedBytes, sources)
       return cachedPath
     }
-    return fetchExternalImageBytes(url)
+    return recordDecodedBytes(item, await fetchExternalImageBytes(url), sources)
   }
   if (shouldResolveToBytes(item.uri)) {
     const decoded = await decodeUniversalImageUri(item.uri, {
@@ -166,15 +175,15 @@ export async function resolveImageSource(item: MediaItem, sources: MediaSources)
       sourceUriHint: sources.localServer ? item.source : undefined,
       baseDirHint: sources.localServer ? item.location?.directory : undefined,
     }).catch(() => undefined)
-    if (decoded && decoded.byteLength > 0) return decoded
+    if (decoded && decoded.byteLength > 0) return recordDecodedBytes(item, decoded, sources)
   }
   const local = await localFile(item, sources.localServer)
   if (local) {
     const localBytes = await readLocalBytes(local)
-    if (localBytes) return localBytes
+    if (localBytes) return recordDecodedBytes(item, localBytes, sources)
     return local
   }
-  return readServerFile(item, sources)
+  return recordDecodedBytes(item, await readServerFile(item, sources), sources)
 }
 
 async function readLocalBytes(filePath: string): Promise<Uint8Array | undefined> {

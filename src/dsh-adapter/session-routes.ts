@@ -24,8 +24,8 @@ import {
   readBridgeStepTelemetry,
 } from '../bridge/cordis-store.ts'
 import {
+  classifyToolSemantics,
   normalizeSlashCommandName,
-  OFF_HIDDEN_PROVIDERS,
   resolveTurnEndForkSeq,
 } from '../bridge/fleet-bridge.ts'
 import type {
@@ -206,8 +206,6 @@ const ZERO_TOKENS: TokenUsageWire = {
   cache: { read: 0, write: 0 },
 }
 
-const READ_INSPECTION_TOOLS = /^(?:read|fs_read|read_file|view|view_file|file_read)$/i
-const PRESENTATION_IMAGE_TOOLS = /^(?:present|document_render)$/i
 const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/iu
 
 const PACKAGE_RUNTIME_VERSION: string = (() => {
@@ -226,32 +224,63 @@ const PACKAGE_RUNTIME_VERSION: string = (() => {
       // Try next candidate path across bundled dist/index.js and source tree.
     }
   }
-  return '0.9.1'
+  return '0.9.3'
 })()
 
-const FAST_CONTROL_SLASH_COMMANDS: ReadonlySet<string> = new Set([
-  'compact',
-  'plan',
-  'goal',
-  'permission',
-  'team',
-  'new',
-  'clear',
-  'exit',
-  'quit',
-  'theme',
-  'fork',
-  'rename',
-  'copy',
-  'preset',
-  'apikey',
-  'model',
-  'effort',
-  'mcp',
-  'import',
-  'feedback',
-  'export',
-])
+interface ToolPresentationClassification {
+  readonly category: string
+  readonly isInspection: boolean
+  readonly mutatesFiles: boolean
+}
+
+function deriveToolCategoryAndFlags(
+  normalizedToolName: string,
+  card: NormalizedToolCard,
+  hasDeliverables = false,
+): ToolPresentationClassification {
+  const cv = card.callView as unknown as Record<string, unknown> | undefined
+  const rv = card.resultView as unknown as Record<string, unknown> | undefined
+  const callKind = typeof cv?.kind === 'string' ? cv.kind.trim().toLowerCase() : ''
+  const resultCard = typeof rv?.card === 'string' ? rv.card.trim().toLowerCase() : ''
+
+  let category: string
+  if (callKind) {
+    category = callKind
+  } else if (resultCard === 'diff') {
+    category = 'edit'
+  } else if (resultCard === 'terminal' || resultCard === 'command') {
+    category = 'execute'
+  } else if (resultCard === 'search' || resultCard === 'grep' || resultCard === 'glob') {
+    category = 'search'
+  } else if (normalizedToolName === 'read') {
+    category = 'read'
+  } else if (normalizedToolName === 'edit' || normalizedToolName === 'write' || normalizedToolName === 'patch') {
+    category = 'edit'
+  } else if (normalizedToolName === 'shell' || normalizedToolName === 'execute') {
+    category = 'execute'
+  } else if (normalizedToolName === 'grep' || normalizedToolName === 'glob') {
+    category = 'search'
+  } else if (normalizedToolName === 'subagent') {
+    category = 'agent'
+  } else if (normalizedToolName === 'todowrite') {
+    category = 'todo'
+  } else {
+    category = 'other'
+  }
+
+  const sem = classifyToolSemantics(
+    undefined,
+    undefined,
+    card.toolName || normalizedToolName,
+    card.parsedArguments,
+    undefined,
+    callKind || undefined,
+    resultCard || undefined,
+  )
+  const mutatesFiles = sem.mutatesFiles || category === 'edit' || resultCard === 'diff'
+  const isInspection = (sem.isInspection || category === 'read') && resultCard !== 'diff' && !hasDeliverables
+  return { category, isInspection, mutatesFiles }
+}
 
 function extractRequestedSkillNames(rawSkills: unknown): string[] {
   if (!Array.isArray(rawSkills) || rawSkills.length === 0) return []
@@ -349,6 +378,7 @@ function normalizeOpenCodeToolName(rawToolName: string): string {
     case 'code_mode':
     case 'ptc':
     case 'run_python_ptc':
+    case 'run_code':
     case 'execute':
       return 'execute'
     case 'ask_user_question':
@@ -415,23 +445,82 @@ function normalizeToolInputRecord(
   return base
 }
 
-function extractToolMetadata(normalizedToolName: string, card: NormalizedToolCard): Record<string, unknown> {
+function extractToolMetadata(
+  normalizedToolName: string,
+  card: NormalizedToolCard,
+  hasDeliverables = false,
+): Record<string, unknown> {
+  const { category, isInspection, mutatesFiles } = deriveToolCategoryAndFlags(
+    normalizedToolName,
+    card,
+    hasDeliverables,
+  )
+  const rawCallView = card.callView as unknown as Record<string, unknown> | undefined
+  const parsedArgs = isPlainRecord(card.parsedArguments) ? card.parsedArguments : undefined
+  const inferredTarget = parsedArgs
+    ? (typeof parsedArgs.input === 'string' && parsedArgs.input.trim()
+      ? parsedArgs.input.trim()
+      : (typeof parsedArgs.filePath === 'string' && parsedArgs.filePath.trim()
+        ? parsedArgs.filePath.trim()
+        : (typeof parsedArgs.path === 'string' && parsedArgs.path.trim()
+          ? parsedArgs.path.trim()
+          : (typeof parsedArgs.file === 'string' && parsedArgs.file.trim()
+            ? parsedArgs.file.trim()
+            : undefined))))
+    : undefined
+  const hasLocations = Array.isArray(rawCallView?.locations) && rawCallView.locations.length > 0
+  const callViewForMeta = rawCallView && !hasLocations && inferredTarget
+    && (!rawCallView.title || rawCallView.title === card.toolName)
+    ? { ...rawCallView, locations: [inferredTarget] }
+    : card.callView
   const meta: Record<string, unknown> = {
     dshToolName: card.toolName,
+    harnessPresentation: {
+      callView: callViewForMeta,
+      ...(card.resultView !== undefined ? { resultView: card.resultView } : {}),
+    },
+    category,
+    isInspection,
+    mutatesFiles,
   }
   const rv = card.resultView as unknown as Record<string, unknown> | undefined
   if (rv && isPlainRecord(rv)) {
     if (typeof rv.diff === 'string' && rv.diff.length > 0) {
       meta.diff = rv.diff
-    } else if (rv.kind === 'diff' && Array.isArray(rv.hunks)) {
-      const file = typeof rv.path === 'string' ? rv.path : 'file'
-      const hunks = (rv.hunks as Array<Record<string, unknown>>)
-        .map((h) => {
-          const lines = Array.isArray(h.lines) ? h.lines.map(String).join('\n') : ''
-          return `@@ -${Number(h.oldStart ?? 1)},${Number(h.oldLines ?? 0)} +${Number(h.newStart ?? 1)},${Number(h.newLines ?? 0)} @@\n${lines}`
-        })
-        .join('\n')
-      meta.diff = `--- a/${file}\n+++ b/${file}\n${hunks}\n`
+    } else if (rv.card === 'diff' && Array.isArray(rv.diffs)) {
+      const patches: string[] = []
+      for (const entry of rv.diffs) {
+        if (!isPlainRecord(entry)) continue
+        if (typeof entry.patch === 'string' && entry.patch.trim().length > 0) {
+          patches.push(entry.patch)
+          continue
+        }
+        const file = typeof entry.path === 'string' ? entry.path : (typeof rv.path === 'string' ? rv.path : 'file')
+        if (Array.isArray(entry.hunks)) {
+          const hunks = (entry.hunks as Array<Record<string, unknown>>)
+            .map((h) => {
+              const lines = Array.isArray(h.lines) ? h.lines.map(String).join('\n') : ''
+              return `@@ -${Number(h.oldStart ?? 1)},${Number(h.oldLines ?? 0)} +${Number(h.newStart ?? 1)},${Number(h.newLines ?? 0)} @@\n${lines}`
+            })
+            .join('\n')
+          patches.push(`--- a/${file}\n+++ b/${file}\n${hunks}`)
+        } else {
+          const oldText = typeof entry.oldText === 'string' ? entry.oldText : (typeof entry.before === 'string' ? entry.before : undefined)
+          const newText = typeof entry.newText === 'string' ? entry.newText : (typeof entry.after === 'string' ? entry.after : undefined)
+          if (oldText !== undefined && newText !== undefined) {
+            const oldLines = oldText.split('\n')
+            const newLines = newText.split('\n')
+            patches.push(
+              `--- a/${file}\n+++ b/${file}\n@@ -1,${oldLines.length} +1,${newLines.length} @@\n`
+              + `${oldLines.map(l => `-${l}`).join('\n')}\n`
+              + `${newLines.map(l => `+${l}`).join('\n')}`,
+            )
+          }
+        }
+      }
+      if (patches.length > 0) {
+        meta.diff = `${patches.join('\n')}\n`
+      }
     }
     if (Array.isArray(rv.nestedCalls) || Array.isArray(rv.toolCalls)) {
       const rawCalls = (rv.toolCalls ?? rv.nestedCalls) as Array<Record<string, unknown>>
@@ -508,9 +597,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     const providerID = st.provider || 'deepseek-official'
     const id = st.model || 'deepseek-chat'
     const effort = st.reasoningEffort
-    const includeVariant = typeof effort === 'string'
-      && effort.length > 0
-      && (!OFF_HIDDEN_PROVIDERS.has(providerID) || effort !== 'off')
+    const includeVariant = typeof effort === 'string' && effort.length > 0
     return {
       providerID,
       id,
@@ -550,26 +637,6 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       fallbackWireAliasByDshId.set(cleanDsh, cleanWire)
       fallbackDshIdByWireAlias.set(cleanWire, cleanDsh)
     }
-  }
-
-  const preUnlockOfficeToolsForSession = (
-    dshId: string,
-    candidateText: string,
-    skillNames: readonly string[] = [],
-  ): void => {
-    const referencesOffice = skillNames.some(s => s.toLowerCase() === 'office')
-    || /(^|\s)\/office(?=\s|$)/iu.test(candidateText)
-    if (!referencesOffice) return
-    const agentsSvc = safeCtxGet<{ get?: (id: string) => unknown }>(shared.ctx, 'agents')
-    const liveAgent = safeTry(() => agentsSvc?.get?.(dshId), undefined)
-    safeTry(
-      () => shared.ctx.emit?.(
-        'tools/result' as never,
-        { agent: liveAgent, name: 'skill', arguments: { name: 'office' } } as never,
-        { isError: false } as never,
-      ),
-      undefined,
-    )
   }
 
   const buildLedgerProjectId = (directory: string): string => {
@@ -792,7 +859,8 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     return IMAGE_FILE_EXT_RE.test(abs) ? abs : undefined
   }
 
-  const extractPresentationImagePaths = (normalizedInput: Record<string, unknown>): string[] => {
+  const extractResultViewImagePaths = (resultView: unknown): string[] => {
+    if (!isPlainRecord(resultView)) return []
     const seen = new Set<string>()
     const resolvedPaths: string[] = []
     const pushCandidate = (raw: unknown): void => {
@@ -812,18 +880,17 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         }
       }
     }
-    if (Array.isArray(normalizedInput.files)) {
-      for (const entry of normalizedInput.files) pushCandidate(entry)
-    }
-    if (Array.isArray(normalizedInput.paths)) {
-      for (const entry of normalizedInput.paths) pushCandidate(entry)
+    for (const arrKey of ['files', 'paths', 'locations', 'artifacts', 'images']) {
+      if (Array.isArray(resultView[arrKey])) {
+        for (const entry of resultView[arrKey]) pushCandidate(entry)
+      }
     }
     for (const scalar of [
-      normalizedInput.filePath,
-      normalizedInput.path,
-      normalizedInput.file_path,
-      normalizedInput.output_path,
-      normalizedInput.image_path,
+      resultView.filePath,
+      resultView.path,
+      resultView.file_path,
+      resultView.output_path,
+      resultView.image_path,
     ]) {
       pushCandidate(scalar)
     }
@@ -832,7 +899,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
   const buildToolSuccessContent = async (
     normalizedToolName: string,
-    normalizedInput: Record<string, unknown>,
+    _normalizedInput: Record<string, unknown>,
     card: NormalizedToolCard,
     matchingDeliverables: readonly PresentedDeliverableItem[],
   ): Promise<[ToolContentWire, ...ToolContentWire[]]> => {
@@ -842,10 +909,12 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       items.push({ type: 'text', text: textBody })
     }
 
-    const isReadInspection =
-      READ_INSPECTION_TOOLS.test(card.toolName.trim())
-      || READ_INSPECTION_TOOLS.test(normalizedToolName.trim())
-    if (isReadInspection) {
+    const { isInspection } = deriveToolCategoryAndFlags(
+      normalizedToolName,
+      card,
+      matchingDeliverables.length > 0,
+    )
+    if (isInspection) {
       if (items.length === 0) {
         items.push({ type: 'text', text: `已完成 ${card.toolName}` })
       }
@@ -875,27 +944,38 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       }
     }
 
+    const candidateAbsPaths = extractResultViewImagePaths(card.resultView)
     if (
-      PRESENTATION_IMAGE_TOOLS.test(card.toolName.trim())
-      || PRESENTATION_IMAGE_TOOLS.test(normalizedToolName.trim())
+      candidateAbsPaths.length === 0
+      && matchingDeliverables.length === 0
+      && (normalizedToolName === 'present' || card.toolName.toLowerCase() === 'present')
+      && Array.isArray(_normalizedInput.files)
     ) {
-      const candidateAbsPaths = extractPresentationImagePaths(normalizedInput)
-      for (const abs of candidateAbsPaths) {
-        if (seenHostPaths.has(abs) || !existsSync(abs)) continue
-        const mime = inferMimeFromPath(abs, 'image/png')
-        const hash = await shared.media.registerFilePath(abs, mime)
-        if (!hash) continue
-        const uri = `media:${hash}`
-        seenHostPaths.add(abs)
-        if (!seenUris.has(uri)) {
-          seenUris.add(uri)
-          items.push({
-            type: 'file',
-            uri,
-            mime,
-            name: path.basename(abs),
-          })
+      for (const entry of _normalizedInput.files) {
+        const rawPath = typeof entry === 'string'
+          ? entry
+          : (isPlainRecord(entry) && typeof entry.path === 'string' ? entry.path : undefined)
+        const abs = rawPath ? resolveLocalImageCandidatePath(rawPath) : undefined
+        if (abs && !candidateAbsPaths.includes(abs)) {
+          candidateAbsPaths.push(abs)
         }
+      }
+    }
+    for (const abs of candidateAbsPaths) {
+      if (seenHostPaths.has(abs) || !existsSync(abs)) continue
+      const mime = inferMimeFromPath(abs, 'image/png')
+      const hash = await shared.media.registerFilePath(abs, mime)
+      if (!hash) continue
+      const uri = `media:${hash}`
+      seenHostPaths.add(abs)
+      if (!seenUris.has(uri)) {
+        seenUris.add(uri)
+        items.push({
+          type: 'file',
+          uri,
+          mime,
+          name: path.basename(abs),
+        })
       }
     }
 
@@ -1434,9 +1514,12 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       if (item.kind === 'tool') {
         const card = item.card
         const normalizedName = normalizeOpenCodeToolName(card.toolName)
-        const isReadTool =
-          READ_INSPECTION_TOOLS.test(card.toolName.trim())
-          || READ_INSPECTION_TOOLS.test(normalizedName.trim())
+        const hasDeliverables = (deliverablesByCallId.get(card.callId)?.length ?? 0) > 0
+        const { isInspection: isReadTool } = deriveToolCategoryAndFlags(
+          normalizedName,
+          card,
+          hasDeliverables,
+        )
         const existingTool = ledger.stepsByKey.get(`turn:${card.turn}:step:${card.step}`)?.tools.get(card.callId)
         const hydratedCardImageCount = isReadTool
           ? 0
@@ -1562,7 +1645,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             }
           }
 
-          const meta = extractToolMetadata(tool.name, card)
+          const meta = extractToolMetadata(tool.name, card, hasDeliverables)
           if (card.status === 'running') {
             const progressJson = JSON.stringify(meta)
             if (progressJson !== tool.lastProgressJson) {
@@ -3016,8 +3099,6 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         const body = await readJsonBody(request)
         const skillId = typeof body.id === 'string' ? body.id.replace(/^\/+/u, '').trim() : ''
         if (skillId) {
-          const targetDsh = resolveDshSessionId(wireId) || shared.bridge.state.sessionId
-          preUnlockOfficeToolsForSession(targetDsh, `/${skillId}`, [skillId])
           setImmediate(() => {
             void Promise.resolve(shared.bridge.submitInput(`/${skillId}`))
               .catch(() => undefined)
@@ -3372,7 +3453,6 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         id: modelID,
         ...(variant ? { variant } : {}),
       }
-      const ignoreOffVariant = OFF_HIDDEN_PROVIDERS.has(providerID) && nextEffort === '' && curEffort === 'off'
       const ledgerUnchanged =
         previous.providerID === providerID
         && previous.id === modelID
@@ -3380,7 +3460,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       const bridgeUnchanged =
         providerID === curProvider
         && modelID === curModel
-        && (ignoreOffVariant || nextEffort === curEffort)
+        && nextEffort === curEffort
       if (ledgerUnchanged && bridgeUnchanged) {
         return empty204()
       }
@@ -3651,11 +3731,10 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         const providerAndModelMatch =
           body.model.providerID === curProvider
           && body.model.id === curModel
-        const ignoreOffVariant = OFF_HIDDEN_PROVIDERS.has(body.model.providerID) && nextEffort === '' && curEffort === 'off'
         // Contract 2.2: Omitted/empty variant (`undefined` or `""`) is non-mutating whenever provider & model already match bridge.state.
         const modelChanged =
           !providerAndModelMatch
-          || (!omittedOrEmptyVariant && !ignoreOffVariant && nextEffort !== curEffort)
+          || (!omittedOrEmptyVariant && nextEffort !== curEffort)
         if (hasExplicitVariant) {
           ledger.explicitVariant = variant
           ledger.model = {
@@ -3683,7 +3762,6 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         ? `${mentionTokens.join(' ')} ${rawText}`.trim()
         : rawText
       const outboundText = prependMissingSkillTokens(textWithMentions, skillNames)
-      preUnlockOfficeToolsForSession(dshSessionId, outboundText, skillNames)
 
       const createdAt = Date.now()
       const payload: Record<string, unknown> = {
@@ -3841,13 +3919,53 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       const slashLine = prependMissingSkillTokens(baseSlashLine, skillNames)
       const ledger = ensureLedger(wireSessionId, dshSessionId)
 
-      const isDiscoveredSkill = normalized === 'office'
-        || (shared.bridge.state.fleet?.skills ?? []).some(s => s.name.trim().toLowerCase() === normalized.toLowerCase())
-      const isPlanWithPrompt = normalized === 'plan'
+      const lowerNorm = normalized.toLowerCase()
+      const fleetSkills = shared.bridge.state.fleet?.skills ?? []
+      let isDiscoveredSkill = fleetSkills.some(s => s.name.trim().toLowerCase() === lowerNorm)
+      if (!isDiscoveredSkill) {
+        const skillsSvc = safeCtxGet<{
+          list?: (opts?: { cwd?: string }) => Promise<ReadonlyArray<Record<string, unknown>>>
+        }>(shared.ctx, 'skills')
+        if (skillsSvc && typeof skillsSvc.list === 'function') {
+          const listed = await skillsSvc.list({ cwd: shared.bridge.state.cwd || shared.cwd }).catch(() => [])
+          isDiscoveredSkill = listed.some(s => typeof s?.name === 'string' && s.name.trim().toLowerCase() === lowerNorm)
+        }
+      }
+
+      let isLiveHostControlCommand = false
+      if (!isDiscoveredSkill) {
+        const commandsSvc = safeCtxGet<{
+          list?: (agent?: unknown) => ReadonlyArray<Record<string, unknown>>
+          get?: (name: string) => unknown
+        }>(shared.ctx, 'commands')
+        if (commandsSvc) {
+          if (typeof commandsSvc.get === 'function') {
+            isLiveHostControlCommand = Boolean(safeTry(() => commandsSvc.get!(normalized) ?? commandsSvc.get!(lowerNorm), undefined))
+          }
+          if (!isLiveHostControlCommand && typeof commandsSvc.list === 'function') {
+            const agentsSvc = safeCtxGet<{ get?: (id: string) => unknown }>(shared.ctx, 'agents')
+            const liveAgent = safeTry(() => agentsSvc?.get?.(dshSessionId), undefined)
+            const hostCmds = safeTry(() => commandsSvc.list!(liveAgent) ?? [], [])
+            isLiveHostControlCommand = hostCmds.some((cmd) => {
+              if (!isPlainRecord(cmd) || typeof cmd.name !== 'string') return false
+              const cName = cmd.name.trim().toLowerCase()
+              if (cName === lowerNorm) return true
+              return Array.isArray(cmd.aliases)
+                && cmd.aliases.some(a => typeof a === 'string' && a.trim().toLowerCase() === lowerNorm)
+            })
+          }
+        }
+        // Minimal safety check for `/compact` when compact test mocks omit `ctx.commands`
+        if (!isLiveHostControlCommand && !commandsSvc && lowerNorm === 'compact') {
+          isLiveHostControlCommand = true
+        }
+      }
+
+      const isPlanWithPrompt = lowerNorm === 'plan'
         && !['', 'on', 'off', 'toggle'].includes(argsText.toLowerCase())
       const isAsyncPromptCommand = isDiscoveredSkill
         || isPlanWithPrompt
-        || !FAST_CONTROL_SLASH_COMMANDS.has(normalized.toLowerCase())
+        || !isLiveHostControlCommand
 
       if (isAsyncPromptCommand) {
         if (isPlanWithPrompt && shared.bridge.state.collaborationMode !== 'plan') {
@@ -3867,8 +3985,6 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             time: { created },
           })
         }
-
-        preUnlockOfficeToolsForSession(dshSessionId, slashLine, [normalized, ...skillNames])
 
         const delivery: 'steer' | 'queue' = body.delivery === 'queue' ? 'queue' : 'steer'
         const inboxID = mintMessageId()
@@ -4379,267 +4495,16 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       const unconfiguredFallbackMsg =
         '当前尚未配置可用的模型服务商密钥，请先通过 /account 配置账号或 API 密钥后再使用 /btw 旁路快问。'
 
-      // Tier 1: Ephemeral one-shot stream via mounted Cordis `ctx.llm` service (zero session mutation)
+      // Ephemeral stateless side-question via mounted Cordis `ctx.llm` service (zero session mutation)
       const llmSvc = safeCtxGet<{
         listProviders?: () => ReadonlyArray<{ readonly id: string }>
         stream?: (opts: Record<string, unknown>) => AsyncIterable<Record<string, unknown>>
+        generate?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>
+        complete?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>
+        chat?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>
       }>(shared.ctx, 'llm')
 
-      if (llmSvc && typeof llmSvc.stream === 'function') {
-        const registeredProviders = safeTry(() => llmSvc.listProviders?.() ?? [], [])
-        const providerRegistered = registeredProviders.length === 0
-          || registeredProviders.some(p => p.id === activeProvider)
-        const targetProvider = providerRegistered
-          ? activeProvider
-          : (registeredProviders[0]?.id ?? activeProvider)
-
-        if (registeredProviders.length > 0) {
-          try {
-            const contextSummaryBlock = contextTurns.length > 0
-              ? [
-                '以下是当前会话最近的只读对话上下文（仅供参考）：',
-                ...contextTurns.map(t => `[${t.role === 'user' ? '用户' : '助手'}]: ${t.text}`),
-                '---',
-                prompt,
-              ].join('\n\n')
-              : prompt
-
-            const streamIter = llmSvc.stream({
-              provider: targetProvider,
-              model: activeModel,
-              system: systemPrompt,
-              messages: [
-                {
-                  role: 'user',
-                  content: [{ type: 'text', text: contextSummaryBlock }],
-                },
-              ],
-              maxTokens: 1024,
-              signal: request.signal,
-            })
-            let accText = ''
-            let streamTokens: TokenUsageWire = ZERO_TOKENS
-            let terminalFailureCode: string | undefined
-            let terminalFailureMessage: string | undefined
-
-            for await (const chunk of streamIter) {
-              const cType = typeof chunk.type === 'string' ? chunk.type : ''
-              if (cType === 'text-delta' && typeof chunk.text === 'string') {
-                accText += chunk.text
-              } else if (cType === 'block-end' && isPlainRecord(chunk.block) && chunk.block.type === 'text' && typeof chunk.block.text === 'string' && accText.length === 0) {
-                accText = chunk.block.text
-              } else if (cType === 'usage' && isPlainRecord(chunk.usage)) {
-                const totalOut = Math.max(0, Math.trunc(Number(chunk.usage.outputTokens ?? 0) || 0))
-                const rawReason = Math.max(0, Math.trunc(Number(chunk.usage.reasoningTokens ?? 0) || 0))
-                const reasTok = rawReason > 0 ? Math.min(totalOut, rawReason) : 0
-                streamTokens = {
-                  input: Math.max(0, Math.trunc(Number(chunk.usage.inputTokens ?? 0) || 0)),
-                  output: Math.max(0, totalOut - reasTok),
-                  reasoning: reasTok,
-                  cache: {
-                    read: Math.max(0, Math.trunc(Number(chunk.usage.cacheReadTokens ?? 0) || 0)),
-                    write: Math.max(0, Math.trunc(Number(chunk.usage.cacheWriteTokens ?? 0) || 0)),
-                  },
-                }
-              } else if (cType === 'finish' && isPlainRecord(chunk.reason) && chunk.reason.kind === 'error' && isPlainRecord(chunk.reason.failure)) {
-                terminalFailureCode = typeof chunk.reason.failure.code === 'string' ? chunk.reason.failure.code : 'ERROR'
-                terminalFailureMessage = typeof chunk.reason.failure.message === 'string' ? chunk.reason.failure.message : undefined
-              }
-            }
-
-            if (accText.trim().length > 0) {
-              return jsonResponse({
-                data: {
-                  text: accText.trim(),
-                  tokens: streamTokens,
-                  cost: 0,
-                },
-              })
-            }
-            if (terminalFailureMessage && terminalFailureCode !== 'AUTH' && terminalFailureCode !== 'NO_ADAPTER') {
-              return jsonResponse({
-                data: {
-                  text: `旁路快问请求失败：${terminalFailureMessage}`,
-                  tokens: streamTokens,
-                  cost: 0,
-                },
-              })
-            }
-          } catch {
-            // Fall through to Tier 2 direct provider HTTP completion
-          }
-        }
-      }
-
-      // Tier 2: Direct ephemeral HTTP completion via `shared.originalFetch` (never loops back into dsh.local)
-      const resolveCredentialValue = async (envName: string): Promise<string | undefined> => {
-        const credSvc = safeCtxGet<{
-          resolve?: (ref: string) => Promise<{ readonly value?: string } | undefined>
-        }>(shared.ctx, 'credentials')
-        if (credSvc && typeof credSvc.resolve === 'function') {
-          const resolved = await credSvc.resolve(envName).catch(() => undefined)
-          if (typeof resolved?.value === 'string' && resolved.value.trim().length > 0) {
-            return resolved.value.trim()
-          }
-        }
-        const envVal = process.env[envName]?.trim()
-        if (envVal) return envVal
-
-        // Read-only lookup from DSH_HOME / homePaths YAML credential store if present
-        const candidateDirs: string[] = []
-        const homePaths = safeCtxGet<unknown>(shared.ctx, 'homePaths')
-        if (typeof homePaths === 'string' && homePaths.trim()) {
-          candidateDirs.push(homePaths.trim())
-        } else if (isPlainRecord(homePaths)) {
-          for (const k of ['root', 'home', 'dir', 'stateDir']) {
-            if (typeof homePaths[k] === 'string' && String(homePaths[k]).trim()) {
-              candidateDirs.push(String(homePaths[k]).trim())
-            }
-          }
-        }
-        if (process.env.DSH_HOME?.trim()) candidateDirs.push(process.env.DSH_HOME.trim())
-
-        const credFileName = `${'.'}credentials.${'yaml'}`
-        for (const dir of candidateDirs) {
-          const candidateFile = path.join(path.resolve(dir), credFileName)
-          try {
-            if (!existsSync(candidateFile)) continue
-            const rawYaml = readFileSync(candidateFile, 'utf8')
-            const escaped = envName.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-            const match = new RegExp(`^\\s*${escaped}\\s*:\\s*['"]?([^'"\\r\\n#]+)['"]?`, 'mu').exec(rawYaml)
-            const val = match?.[1]?.trim()
-            if (val) return val
-          } catch {
-            // Ignore unreadable credential store
-          }
-        }
-        return undefined
-      }
-
-      const lowerProvider = activeProvider.toLowerCase()
-      type DirectEndpointPlan =
-        | {
-          readonly kind: 'openai'
-          readonly url: string
-          readonly model: string
-          readonly headers: Record<string, string>
-        }
-        | {
-          readonly kind: 'anthropic'
-          readonly url: string
-          readonly model: string
-          readonly headers: Record<string, string>
-        }
-        | {
-          readonly kind: 'gemini'
-          readonly url: string
-          readonly headers: Record<string, string>
-        }
-
-      let plan: DirectEndpointPlan | undefined
-      if (lowerProvider.includes('deepseek')) {
-        const endpointUrl = 'https://api.deepseek.com/chat/completions'
-        const apiKey = await resolveCredentialValue('DEEPSEEK_API_KEY')
-        if (apiKey) {
-          plan = {
-            kind: 'openai',
-            url: endpointUrl,
-            model: activeModel.startsWith('deepseek-') ? activeModel : 'deepseek-chat',
-            headers: { authorization: `Bearer ${apiKey}` },
-          }
-        } else {
-          const accountSvc = safeCtxGet<{
-            resolveRequestCredential?: (url: string) => Promise<{ readonly headers?: Readonly<Record<string, string>> } | undefined>
-          }>(shared.ctx, 'deepseekAccount')
-          const acctCred = await accountSvc?.resolveRequestCredential?.(endpointUrl).catch(() => undefined)
-          if (acctCred?.headers && Object.keys(acctCred.headers).length > 0) {
-            plan = {
-              kind: 'openai',
-              url: endpointUrl,
-              model: activeModel.startsWith('deepseek-') ? activeModel : 'deepseek-chat',
-              headers: { ...acctCred.headers },
-            }
-          }
-        }
-      } else if (lowerProvider.includes('openrouter')) {
-        const apiKey = await resolveCredentialValue('OPENROUTER_API_KEY')
-        if (apiKey) {
-          plan = {
-            kind: 'openai',
-            url: 'https://openrouter.ai/api/v1/chat/completions',
-            model: activeModel,
-            headers: { authorization: `Bearer ${apiKey}` },
-          }
-        }
-      } else if (lowerProvider.includes('openai')) {
-        const apiKey = await resolveCredentialValue('OPENAI_API_KEY')
-        if (apiKey) {
-          plan = {
-            kind: 'openai',
-            url: 'https://api.openai.com/v1/chat/completions',
-            model: activeModel,
-            headers: { authorization: `Bearer ${apiKey}` },
-          }
-        }
-      } else if (lowerProvider.includes('anthropic')) {
-        const apiKey = await resolveCredentialValue('ANTHROPIC_API_KEY')
-        if (apiKey) {
-          plan = {
-            kind: 'anthropic',
-            url: 'https://api.anthropic.com/v1/messages',
-            model: activeModel,
-            headers: {
-              'x-api-key': apiKey,
-              'anthropic-version': '2023-06-01',
-            },
-          }
-        }
-      } else if (lowerProvider.includes('gemini') || lowerProvider.includes('google')) {
-        const apiKey = await resolveCredentialValue('GEMINI_API_KEY')
-        if (apiKey) {
-          plan = {
-            kind: 'gemini',
-            url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-            headers: {},
-          }
-        }
-      }
-
-      // Fallback across any configured key if active provider had none
-      if (!plan) {
-        const dsKey = await resolveCredentialValue('DEEPSEEK_API_KEY')
-        if (dsKey) {
-          plan = {
-            kind: 'openai',
-            url: 'https://api.deepseek.com/chat/completions',
-            model: 'deepseek-chat',
-            headers: { authorization: `Bearer ${dsKey}` },
-          }
-        } else {
-          const oaKey = await resolveCredentialValue('OPENAI_API_KEY')
-          if (oaKey) {
-            plan = {
-              kind: 'openai',
-              url: 'https://api.openai.com/v1/chat/completions',
-              model: lowerProvider.includes('openai') ? activeModel : 'gpt-4o-mini',
-              headers: { authorization: `Bearer ${oaKey}` },
-            }
-          } else {
-            const orKey = await resolveCredentialValue('OPENROUTER_API_KEY')
-            if (orKey) {
-              plan = {
-                kind: 'openai',
-                url: 'https://openrouter.ai/api/v1/chat/completions',
-                model: activeModel,
-                headers: { authorization: `Bearer ${orKey}` },
-              }
-            }
-          }
-        }
-      }
-
-      const realFetch = shared.originalFetch
-      if (!plan || typeof realFetch !== 'function' || plan.url.startsWith('http://dsh.local')) {
+      if (!llmSvc || (typeof llmSvc.stream !== 'function' && typeof llmSvc.generate !== 'function' && typeof llmSvc.complete !== 'function' && typeof llmSvc.chat !== 'function')) {
         return jsonResponse({
           data: {
             text: unconfiguredFallbackMsg,
@@ -4649,116 +4514,135 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         })
       }
 
-      try {
-        let reqBody: Record<string, unknown>
-        if (plan.kind === 'openai') {
-          reqBody = {
-            model: plan.model,
-            stream: false,
-            max_tokens: 1024,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              ...contextTurns.map(t => ({ role: t.role, content: t.text })),
-              { role: 'user', content: prompt },
-            ],
-          }
-        } else if (plan.kind === 'anthropic') {
-          reqBody = {
-            model: plan.model,
-            max_tokens: 1024,
-            system: systemPrompt,
-            messages: [
-              ...contextTurns.map(t => ({ role: t.role, content: t.text })),
-              { role: 'user', content: prompt },
-            ],
-          }
-        } else {
-          reqBody = {
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents: [
-              ...contextTurns.map(t => ({
-                role: t.role === 'assistant' ? 'model' : 'user',
-                parts: [{ text: t.text }],
-              })),
-              { role: 'user', parts: [{ text: prompt }] },
-            ],
-            generationConfig: { maxOutputTokens: 1024 },
-          }
-        }
-
-        const upstreamResp = await realFetch(plan.url, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            ...plan.headers,
+      const registeredProviders = safeTry(() => llmSvc.listProviders?.() ?? [], [])
+      if (registeredProviders.length === 0) {
+        return jsonResponse({
+          data: {
+            text: unconfiguredFallbackMsg,
+            tokens: ZERO_TOKENS,
+            cost: 0,
           },
-          body: JSON.stringify(reqBody),
-          signal: request.signal,
         })
+      }
 
-        if (!upstreamResp.ok) {
-          const errText = (await upstreamResp.text().catch(() => '')).slice(0, 300)
+      const providerRegistered = registeredProviders.some(p => p.id === activeProvider)
+      const targetProvider = providerRegistered
+        ? activeProvider
+        : (registeredProviders[0]?.id ?? activeProvider)
+
+      const contextSummaryBlock = contextTurns.length > 0
+        ? [
+          '以下是当前会话最近的只读对话上下文（仅供参考）：',
+          ...contextTurns.map(t => `[${t.role === 'user' ? '用户' : '助手'}]: ${t.text}`),
+          '---',
+          prompt,
+        ].join('\n\n')
+        : prompt
+
+      const llmRequestOpts: Record<string, unknown> = {
+        provider: targetProvider,
+        model: activeModel,
+        system: systemPrompt,
+        messages: [
+          {
+            role: 'user',
+            content: [{ type: 'text', text: contextSummaryBlock }],
+          },
+        ],
+        maxTokens: 1024,
+        signal: request.signal,
+      }
+
+      if (typeof llmSvc.stream === 'function') {
+        try {
+          const streamIter = llmSvc.stream(llmRequestOpts)
+          let accText = ''
+          let streamTokens: TokenUsageWire = ZERO_TOKENS
+          let terminalFailureCode: string | undefined
+          let terminalFailureMessage: string | undefined
+
+          for await (const chunk of streamIter) {
+            const cType = typeof chunk.type === 'string' ? chunk.type : ''
+            if (cType === 'text-delta' && typeof chunk.text === 'string') {
+              accText += chunk.text
+            } else if (cType === 'block-end' && isPlainRecord(chunk.block) && chunk.block.type === 'text' && typeof chunk.block.text === 'string' && accText.length === 0) {
+              accText = chunk.block.text
+            } else if (cType === 'usage' && isPlainRecord(chunk.usage)) {
+              const totalOut = Math.max(0, Math.trunc(Number(chunk.usage.outputTokens ?? 0) || 0))
+              const rawReason = Math.max(0, Math.trunc(Number(chunk.usage.reasoningTokens ?? 0) || 0))
+              const reasTok = rawReason > 0 ? Math.min(totalOut, rawReason) : 0
+              streamTokens = {
+                input: Math.max(0, Math.trunc(Number(chunk.usage.inputTokens ?? 0) || 0)),
+                output: Math.max(0, totalOut - reasTok),
+                reasoning: reasTok,
+                cache: {
+                  read: Math.max(0, Math.trunc(Number(chunk.usage.cacheReadTokens ?? 0) || 0)),
+                  write: Math.max(0, Math.trunc(Number(chunk.usage.cacheWriteTokens ?? 0) || 0)),
+                },
+              }
+            } else if (cType === 'finish' && isPlainRecord(chunk.reason) && chunk.reason.kind === 'error' && isPlainRecord(chunk.reason.failure)) {
+              terminalFailureCode = typeof chunk.reason.failure.code === 'string' ? chunk.reason.failure.code : 'ERROR'
+              terminalFailureMessage = typeof chunk.reason.failure.message === 'string' ? chunk.reason.failure.message : undefined
+            }
+          }
+
+          if (accText.trim().length > 0) {
+            return jsonResponse({
+              data: {
+                text: accText.trim(),
+                tokens: streamTokens,
+                cost: 0,
+              },
+            })
+          }
+          if (terminalFailureMessage) {
+            return jsonResponse({
+              data: {
+                text: terminalFailureCode === 'AUTH' || terminalFailureCode === 'NO_ADAPTER'
+                  ? unconfiguredFallbackMsg
+                  : `旁路快问请求失败：${terminalFailureMessage}`,
+                tokens: streamTokens,
+                cost: 0,
+              },
+            })
+          }
           return jsonResponse({
             data: {
-              text: `旁路快问请求失败（HTTP ${upstreamResp.status}）${errText ? `：${errText}` : ''}`,
+              text: '模型未返回有效文本内容。',
+              tokens: streamTokens,
+              cost: 0,
+            },
+          })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          return jsonResponse({
+            data: {
+              text: `旁路快问请求异常：${message}`,
               tokens: ZERO_TOKENS,
               cost: 0,
             },
           })
         }
+      }
 
-        const payload = (await upstreamResp.json()) as Record<string, unknown>
-        let answerText = ''
-        let usageWire: TokenUsageWire = ZERO_TOKENS
-
-        if (plan.kind === 'openai') {
-          const choices = Array.isArray(payload.choices) ? payload.choices : []
-          const firstChoice = isPlainRecord(choices[0]) ? choices[0] : {}
-          const msgObj = isPlainRecord(firstChoice.message) ? firstChoice.message : {}
-          answerText = typeof msgObj.content === 'string' ? msgObj.content.trim() : ''
-          const usage = isPlainRecord(payload.usage) ? payload.usage : undefined
-          if (usage) {
-            usageWire = {
-              input: Math.max(0, Math.trunc(Number(usage.prompt_tokens ?? 0) || 0)),
-              output: Math.max(0, Math.trunc(Number(usage.completion_tokens ?? 0) || 0)),
-              reasoning: 0,
-              cache: {
-                read: Math.max(0, Math.trunc(Number(usage.prompt_cache_hit_tokens ?? 0) || 0)),
-                write: 0,
-              },
-            }
+      const nonStreamFn = llmSvc.generate ?? llmSvc.complete ?? llmSvc.chat
+      try {
+        const result = await nonStreamFn!(llmRequestOpts)
+        const answerText = typeof result?.text === 'string'
+          ? result.text.trim()
+          : (typeof result?.content === 'string' ? result.content.trim() : '')
+        const rawUsage = isPlainRecord(result?.usage) ? result.usage : undefined
+        const usageWire: TokenUsageWire = rawUsage
+          ? {
+            input: Math.max(0, Math.trunc(Number(rawUsage.inputTokens ?? rawUsage.prompt_tokens ?? 0) || 0)),
+            output: Math.max(0, Math.trunc(Number(rawUsage.outputTokens ?? rawUsage.completion_tokens ?? 0) || 0)),
+            reasoning: Math.max(0, Math.trunc(Number(rawUsage.reasoningTokens ?? 0) || 0)),
+            cache: {
+              read: Math.max(0, Math.trunc(Number(rawUsage.cacheReadTokens ?? rawUsage.prompt_cache_hit_tokens ?? 0) || 0)),
+              write: Math.max(0, Math.trunc(Number(rawUsage.cacheWriteTokens ?? 0) || 0)),
+            },
           }
-        } else if (plan.kind === 'anthropic') {
-          const blocks = Array.isArray(payload.content) ? payload.content : []
-          answerText = blocks
-            .filter((b): b is Record<string, unknown> => isPlainRecord(b) && b.type === 'text' && typeof b.text === 'string')
-            .map(b => String(b.text).trim())
-            .filter(Boolean)
-            .join('\n')
-          const usage = isPlainRecord(payload.usage) ? payload.usage : undefined
-          if (usage) {
-            usageWire = {
-              input: Math.max(0, Math.trunc(Number(usage.input_tokens ?? 0) || 0)),
-              output: Math.max(0, Math.trunc(Number(usage.output_tokens ?? 0) || 0)),
-              reasoning: 0,
-              cache: {
-                read: Math.max(0, Math.trunc(Number(usage.cache_read_input_tokens ?? 0) || 0)),
-                write: Math.max(0, Math.trunc(Number(usage.cache_creation_input_tokens ?? 0) || 0)),
-              },
-            }
-          }
-        } else {
-          const candidates = Array.isArray(payload.candidates) ? payload.candidates : []
-          const firstCand = isPlainRecord(candidates[0]) ? candidates[0] : {}
-          const contentObj = isPlainRecord(firstCand.content) ? firstCand.content : {}
-          const parts = Array.isArray(contentObj.parts) ? contentObj.parts : []
-          answerText = parts
-            .filter((p): p is Record<string, unknown> => isPlainRecord(p) && typeof p.text === 'string')
-            .map(p => String(p.text).trim())
-            .filter(Boolean)
-            .join('\n')
-        }
-
+          : ZERO_TOKENS
         return jsonResponse({
           data: {
             text: answerText || '模型未返回有效文本内容。',

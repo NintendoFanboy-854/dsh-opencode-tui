@@ -52,6 +52,7 @@ import {
 } from "@opencode/client"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
+import { multiImageRowHeight } from "../../util/media"
 import { FilePath } from "../../ui/file-path"
 import {
   canonicalToolName,
@@ -61,6 +62,7 @@ import {
   primitiveInputSummary,
   toolDisplayContent,
   toolDisplayMetadata,
+  toolHarnessPresentationFromMetadata,
   type ExecuteCall,
 } from "../../util/tool-display"
 import { DialogExecute } from "./dialog-execute"
@@ -475,6 +477,25 @@ export function Session(props: {
     const node = scroll.getChildren().find((node) => node.height > 0 && node.y + node.height > scroll.viewport.y)
     if (node) afterLayout(scroll.anchor(node))
   }
+  const sessionMediaCtx = useMedia()
+  onCleanup(
+    sessionMediaCtx.registerLayoutGuard({
+      beforeResize: () => {
+        if (!scroll || scroll.isDestroyed) return
+        if (isAwayFromBottom()) pinAbove()
+      },
+      afterResize: () => {
+        if (!scroll || scroll.isDestroyed) return
+        if (!isAwayFromBottom()) {
+          afterLayout(() => {
+            if (!scroll || scroll.isDestroyed || isAwayFromBottom()) return
+            scroll.stickyScroll = true
+            scroll.scrollTo(scroll.scrollHeight)
+          })
+        }
+      },
+    }),
+  )
 
   // Tail-first transcript mounting: only the newest rows mount when the session opens. Older rows
   // mount on demand near the top, keeping inactive tabs cheap to tear down. While the reader stays
@@ -1158,11 +1179,11 @@ export function Session(props: {
     sessionTabs.setScrollAnchor(route.sessionID, undefined)
     setHiddenRows(undefined)
     setVisibleRowsEnd(undefined)
-    setTimeout(() => {
-      if (!scroll || scroll.isDestroyed) return
+    afterLayout(() => {
+      if (!scroll || scroll.isDestroyed || isAwayFromBottom()) return
       scroll.stickyScroll = true
       scroll.scrollTo(scroll.scrollHeight)
-    }, 50)
+    })
   }
 
   function moveTranscript(delta: number) {
@@ -3079,8 +3100,9 @@ function SessionImages(props: { images: readonly { uri: string }[]; paddingLeft?
   const ctx = use()
   const dialog = useDialog()
   const images = createMemo(() => (ctx.config.session?.image_preview ? props.images : []))
-  const height = createMemo(() => Math.max(4, Math.min(8, Math.floor(ctx.terminal.height / 4))))
+  const height = createMemo(() => multiImageRowHeight(ctx.terminal.height))
   const visible = createMemo(() => images().slice(0, 3))
+  const moreLabel = createMemo(() => `+${images().length - visible().length} 更多`)
 
   return (
     <Show when={visible().length > 0}>
@@ -3101,7 +3123,7 @@ function SessionImages(props: { images: readonly { uri: string }[]; paddingLeft?
                 width={height() * 2}
                 height={height()}
                 flexBasis={height() * 2}
-                flexShrink={1}
+                flexShrink={0}
                 alignItems="center"
                 justifyContent="center"
                 onMouseUp={(event: MouseEvent) => {
@@ -3113,7 +3135,7 @@ function SessionImages(props: { images: readonly { uri: string }[]; paddingLeft?
                 <Show when={!media.failed()} fallback={<text>无预览</text>}>
                   <image
                     source={media.source()}
-                    fit="cover"
+                    fit="fit"
                     protocol="auto"
                     width="100%"
                     height="100%"
@@ -3125,10 +3147,14 @@ function SessionImages(props: { images: readonly { uri: string }[]; paddingLeft?
           }}
         </For>
         <Show when={images().length > visible().length}>
-          <box width={8} height={height()} flexShrink={1} alignItems="center" justifyContent="center">
-            <text wrapMode="none" truncate>
-              +{images().length - visible().length} 更多
-            </text>
+          <box
+            width={stringWidth(moreLabel()) + 2}
+            height={height()}
+            flexShrink={0}
+            alignItems="center"
+            justifyContent="center"
+          >
+            <text wrapMode="none">{moreLabel()}</text>
           </box>
         </Show>
       </box>
@@ -3158,8 +3184,26 @@ function GenericTool(props: ToolProps) {
   const theme = useTheme()
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const input = createMemo(() => Object.entries(props.input))
+  const presentation = createMemo(() => toolHarnessPresentationFromMetadata(props.metadata))
+  const locations = createMemo(() => presentation()?.callView?.locations ?? [])
+  const diffs = createMemo(() => {
+    const resultDiffs = presentation()?.resultView?.diffs
+    if (resultDiffs && resultDiffs.length > 0) return resultDiffs
+    return presentation()?.callView?.diffs ?? []
+  })
+  const exitCode = createMemo(() => presentation()?.resultView?.exitCode)
+  const title = createMemo(() => {
+    const pres = presentation()
+    const base = pres?.resultView?.title ?? pres?.callView?.title
+    if (!base) return genericToolSummary(props.tool, props.input)
+    const locSuffix = locations().length > 0 ? ` ${locations().join(", ")}` : ""
+    const exitSuffix = exitCode() !== undefined ? ` (退出码 ${exitCode()})` : ""
+    return `${base}${locSuffix}${exitSuffix}`
+  })
   const [expanded, setExpanded] = createSignal(false)
-  const expandable = createMemo(() => input().length > 0 || output().length > 0)
+  const expandable = createMemo(
+    () => input().length > 0 || output().length > 0 || diffs().length > 0 || locations().length > 0,
+  )
   const loading = createMemo(() => props.part.state.status === "streaming" || props.part.state.status === "running")
 
   return (
@@ -3167,15 +3211,49 @@ function GenericTool(props: ToolProps) {
       <InlineTool
         icon={props.part.state.status === "error" ? "✗" : "✓"}
         complete={props.part.state.status === "completed"}
-        pending={props.tool}
+        pending={presentation()?.callView?.title ?? props.tool}
         spinner={loading()}
         part={props.part}
         onClick={expandable() ? () => setExpanded((value) => !value) : undefined}
       >
-        {genericToolSummary(props.tool, props.input)}
+        {title()}
       </InlineTool>
       <Show when={expanded()}>
         <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
+          <Show when={locations().length > 0}>
+            <box flexDirection="row">
+              <text flexShrink={0} fg={theme.text.muted}>
+                路径：
+              </text>
+              <text flexGrow={1} wrapMode="word" fg={theme.text.base}>
+                {locations().join(", ")}
+              </text>
+            </box>
+          </Show>
+          <Show when={exitCode() !== undefined}>
+            <box flexDirection="row">
+              <text flexShrink={0} fg={theme.text.muted}>
+                退出码：
+              </text>
+              <text flexGrow={1} fg={exitCode() === 0 ? theme.text.feedback.success.base : theme.text.feedback.error.base}>
+                {String(exitCode())}
+              </text>
+            </box>
+          </Show>
+          <For each={diffs()}>
+            {(diff) => (
+              <box flexDirection="column">
+                <Show when={diff.path}>
+                  <text fg={theme.text.muted}>变更：{diff.path}</text>
+                </Show>
+                <Show when={diff.patch}>
+                  <text fg={theme.text.base} wrapMode="word">
+                    {diff.patch}
+                  </text>
+                </Show>
+              </box>
+            )}
+          </For>
           <For each={input()}>
             {([key, value]) => (
               <box flexDirection="row">
@@ -3837,7 +3915,17 @@ function Execute(props: ToolProps) {
   const files = createMemo(() => parseScriptChanges(props.metadata.files))
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const hasRuntimeError = createMemo(() => props.metadata.error === true || props.part.state.status === "error")
-  const outputPreview = createMemo(() => collapseToolOutput(output(), 4, 4 * Math.max(20, ctx.width - 6)).output)
+  const outputPreview = createMemo(() => {
+    const raw = output()
+    const lines = raw.split("\n")
+    if (lines.length > 4) {
+      const head = lines[0] ?? ""
+      const tail = lines.slice(-3)
+      const omitted = lines.length - 4
+      return [head, `… (省略 ${omitted} 行)`, ...tail].join("\n")
+    }
+    return collapseToolOutput(raw, 4, 4 * Math.max(20, ctx.width - 6)).output
+  })
   const showOutput = createMemo(() => output() && hasRuntimeError())
   const openDetails = () => {
     // The dialog outlives this row, whose props go stale when a resync drops the message.
@@ -4088,13 +4176,12 @@ function Skill(props: ToolProps) {
 function Diagnostics(props: { diagnostics: unknown; filePath: string }) {
   const theme = useTheme()
   const terminalEnvironment = useTuiTerminalEnvironment()
-  const errors = createMemo(() => {
-    const normalized = normalizePath(
-      typeof props.filePath === "string" ? props.filePath : "",
-      terminalEnvironment.platform,
-    )
-    return parseDiagnostics(props.diagnostics, normalized)
-  })
+  const normalizedPath = createMemo(() =>
+    normalizePath(typeof props.filePath === "string" ? props.filePath : "", terminalEnvironment.platform),
+  )
+  const errors = createMemo(() => parseDiagnostics(props.diagnostics, normalizedPath()))
+  const totalCount = createMemo(() => countDiagnostics(props.diagnostics, normalizedPath()))
+  const omittedCount = createMemo(() => Math.max(0, totalCount() - errors().length))
 
   return (
     <Show when={errors().length}>
@@ -4106,6 +4193,9 @@ function Diagnostics(props: { diagnostics: unknown; filePath: string }) {
             </text>
           )}
         </For>
+        <Show when={omittedCount() > 0}>
+          <text fg={theme.text.muted}>… 还有 {omittedCount()} 条诊断未显示</text>
+        </Show>
       </box>
     </Show>
   )
@@ -4308,18 +4398,24 @@ export function parseQuestionAnswers(value: unknown) {
   )
 }
 
-export function parseDiagnostics(value: unknown, filePath: string) {
+function validDiagnostics(value: unknown, filePath: string) {
   const diagnostics = recordValue(value)?.[filePath]
   if (!Array.isArray(diagnostics)) return []
-  return diagnostics
-    .flatMap((item) => {
-      const diagnostic = recordValue(item)
-      const start = recordValue(recordValue(diagnostic?.range)?.start)
-      const line = finiteNumber(start?.line)
-      const character = finiteNumber(start?.character)
-      const message = stringValue(diagnostic?.message)
-      if (diagnostic?.severity !== 1 || line === undefined || character === undefined || !message) return []
-      return [{ range: { start: { line, character } }, message }]
-    })
-    .slice(0, 3)
+  return diagnostics.flatMap((item) => {
+    const diagnostic = recordValue(item)
+    const start = recordValue(recordValue(diagnostic?.range)?.start)
+    const line = finiteNumber(start?.line)
+    const character = finiteNumber(start?.character)
+    const message = stringValue(diagnostic?.message)
+    if (diagnostic?.severity !== 1 || line === undefined || character === undefined || !message) return []
+    return [{ range: { start: { line, character } }, message }]
+  })
+}
+
+export function countDiagnostics(value: unknown, filePath: string) {
+  return validDiagnostics(value, filePath).length
+}
+
+export function parseDiagnostics(value: unknown, filePath: string) {
+  return validDiagnostics(value, filePath).slice(0, 3)
 }

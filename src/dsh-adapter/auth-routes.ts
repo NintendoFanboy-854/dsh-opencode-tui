@@ -60,44 +60,6 @@ interface TrackedCommandAttempt {
   message?: string
 }
 
-const KNOWN_KEY_PROVIDERS: ReadonlyArray<{
-  readonly integrationID: string
-  readonly name: string
-  readonly credentialRef: string
-  readonly keyLabel: string
-}> = [
-  {
-    integrationID: 'deepseek-official',
-    name: 'DeepSeek 官方 API',
-    credentialRef: 'DEEPSEEK_API_KEY',
-    keyLabel: 'DeepSeek 官方 API 密钥',
-  },
-  {
-    integrationID: 'openai',
-    name: 'OpenAI',
-    credentialRef: 'OPENAI_API_KEY',
-    keyLabel: 'OpenAI API 密钥',
-  },
-  {
-    integrationID: 'anthropic',
-    name: 'Anthropic',
-    credentialRef: 'ANTHROPIC_API_KEY',
-    keyLabel: 'Anthropic API 密钥',
-  },
-  {
-    integrationID: 'google',
-    name: 'Google Gemini',
-    credentialRef: 'GEMINI_API_KEY',
-    keyLabel: 'Google Gemini API 密钥',
-  },
-  {
-    integrationID: 'openrouter',
-    name: 'OpenRouter',
-    credentialRef: 'OPENROUTER_API_KEY',
-    keyLabel: 'OpenRouter API 密钥',
-  },
-]
-
 const DEFAULT_ATTEMPT_TTL_MS = 10 * 60 * 1000
 
 function errorResponse(status: number, tag: string, message: string): Response {
@@ -118,16 +80,138 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
   return isPlainRecord(parsed) ? parsed : {}
 }
 
-function resolveCredentialRefForIntegration(integrationID: string): string {
+interface DynamicKeyProviderEntry {
+  readonly integrationID: string
+  readonly name: string
+  readonly credentialRef: string
+  readonly keyLabel: string
+}
+
+function resolveCredentialRefForIntegration(
+  integrationID: string,
+  dynamicProviders: readonly DynamicKeyProviderEntry[] = [],
+): string {
   const clean = integrationID.trim().toLowerCase()
+  const matched = dynamicProviders.find(p => p.integrationID.toLowerCase() === clean)
+  if (matched !== undefined) return matched.credentialRef
   if (clean === 'deepseek' || clean === 'deepseek-official' || clean === 'deepseek-api') {
     return 'DEEPSEEK_API_KEY'
   }
-  const known = KNOWN_KEY_PROVIDERS.find(p => p.integrationID === clean)
-  if (known !== undefined) return known.credentialRef
   if (clean === 'gemini') return 'GEMINI_API_KEY'
   const upper = integrationID.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_')
   return upper.endsWith('_API_KEY') ? upper : `${upper}_API_KEY`
+}
+
+function discoverConfigurableKeyProviders(shared: DshAdapterSharedContext): DynamicKeyProviderEntry[] {
+  const ctxAny = shared.ctx as unknown as Record<string, unknown> | undefined
+  const llmSvc = (safeTry(() => (ctxAny?.get as ((k: string) => unknown) | undefined)?.('llm'), undefined) ?? ctxAny?.llm) as
+    | { listConfigurableProviders?: () => ReadonlyArray<Record<string, unknown>> }
+    | undefined
+  const credSvc = (safeTry(() => (ctxAny?.get as ((k: string) => unknown) | undefined)?.('credentials'), undefined) ?? ctxAny?.credentials) as
+    | { listRecords?: () => ReadonlyArray<Record<string, unknown>> }
+    | undefined
+
+  const entries: DynamicKeyProviderEntry[] = []
+  const seenRefs = new Set<string>()
+  const pushEntry = (id: string, name: string, ref: string, keyLabel?: string): void => {
+    const cleanId = id.trim()
+    const upperRef = ref.trim().toUpperCase()
+    if (!cleanId || !upperRef || seenRefs.has(upperRef)) return
+    seenRefs.add(upperRef)
+    entries.push({
+      integrationID: cleanId,
+      name: name.trim() || cleanId,
+      credentialRef: upperRef,
+      keyLabel: keyLabel?.trim() || `${name.trim() || cleanId} API 密钥`,
+    })
+  }
+
+  // 1. Live `ctx.llm.listConfigurableProviders()`
+  if (llmSvc && typeof llmSvc.listConfigurableProviders === 'function') {
+    const list = safeTry(() => llmSvc.listConfigurableProviders!(), [])
+    if (Array.isArray(list)) {
+      for (const raw of list) {
+        if (!isPlainRecord(raw)) continue
+        const id = typeof raw.id === 'string'
+          ? raw.id
+          : (typeof raw.providerId === 'string' ? raw.providerId : '')
+        if (!id) continue
+        const ref = typeof raw.credentialRef === 'string'
+          ? raw.credentialRef
+          : (typeof raw.envVar === 'string'
+            ? raw.envVar
+            : (typeof raw.env === 'string' ? raw.env : resolveCredentialRefForIntegration(id)))
+        const name = typeof raw.label === 'string'
+          ? raw.label
+          : (typeof raw.name === 'string' ? raw.name : id)
+        const keyLabel = typeof raw.keyLabel === 'string' ? raw.keyLabel : undefined
+        pushEntry(id, name, ref, keyLabel)
+      }
+    }
+  }
+
+  // 2. Live `ctx.credentials.listRecords()`
+  if (credSvc && typeof credSvc.listRecords === 'function') {
+    const records = safeTry(() => credSvc.listRecords!(), [])
+    if (Array.isArray(records)) {
+      for (const raw of records) {
+        if (!isPlainRecord(raw)) continue
+        const ref = typeof raw.ref === 'string'
+          ? raw.ref
+          : (typeof raw.key === 'string' ? raw.key : (typeof raw.id === 'string' ? raw.id : ''))
+        if (!ref) continue
+        const slug = ref.toLowerCase().replace(/_api_key$/i, '').replace(/_/g, '-')
+        const name = typeof raw.label === 'string'
+          ? raw.label
+          : (typeof raw.name === 'string' ? raw.name : slug)
+        pushEntry(slug, name, ref)
+      }
+    }
+  }
+
+  // 3. Fallback: dynamic providers from `ctx.llm.listProviders()` when `listConfigurableProviders()` is absent
+  const llmProvidersSvc = llmSvc as { listProviders?: () => ReadonlyArray<unknown> } | undefined
+  if (entries.length === 0 && llmProvidersSvc && typeof llmProvidersSvc.listProviders === 'function') {
+    const listed = safeTry(() => llmProvidersSvc.listProviders!(), [])
+    if (Array.isArray(listed)) {
+      for (const raw of listed) {
+        const id = typeof raw === 'string'
+          ? raw.trim()
+          : (isPlainRecord(raw) && typeof raw.id === 'string'
+            ? raw.id.trim()
+            : (isPlainRecord(raw) && typeof raw.providerId === 'string' ? raw.providerId.trim() : ''))
+        if (!id) continue
+        const rawName = isPlainRecord(raw) && typeof raw.label === 'string'
+          ? raw.label
+          : (isPlainRecord(raw) && typeof raw.name === 'string' ? raw.name : id)
+        const name = (id === 'deepseek' || id === 'deepseek-official') && (rawName === id || rawName === 'DeepSeek')
+          ? 'DeepSeek 官方 API'
+          : rawName
+        const ref = isPlainRecord(raw) && typeof raw.credentialRef === 'string'
+          ? raw.credentialRef
+          : (isPlainRecord(raw) && typeof raw.apiKeyEnv === 'string'
+            ? raw.apiKeyEnv
+            : `${id.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`)
+        pushEntry(id, name, ref)
+      }
+    }
+  }
+
+  // 4. Fallback: derive from bridge.state.availableModels when ctx.llm services are absent
+  if (entries.length === 0) {
+    for (const m of shared.bridge.state.availableModels ?? []) {
+      const id = (m.provider || m.providerId || '').trim()
+      if (!id) continue
+      const rawName = (m.providerLabel || id).trim()
+      const name = (id === 'deepseek' || id === 'deepseek-official') && (rawName === id || rawName === 'DeepSeek' || rawName === 'DeepSeek Official')
+        ? 'DeepSeek 官方 API'
+        : rawName
+      const ref = `${id.replace(/-official$/i, '').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`
+      pushEntry(id, name, ref)
+    }
+  }
+
+  return entries
 }
 
 function detectSshOrHeadless(shared: DshAdapterSharedContext): boolean {
@@ -206,46 +290,62 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
   const findApiKeyRow = (ref: string, account: AccountStateSnapshot | undefined): ApiKeyCredentialRow | undefined =>
     (account?.apiKeys ?? []).find(row => row.ref.toUpperCase() === ref.toUpperCase())
 
+  const hasAccountAuthService = (): boolean => {
+    const ctxAny = shared.ctx as unknown as Record<string, unknown> | undefined
+    const getFn = ctxAny?.get as ((k: string) => unknown) | undefined
+    const svc = safeTry(() => getFn?.('accountAuth') ?? getFn?.('deepseekAccount'), undefined)
+      ?? ctxAny?.accountAuth
+      ?? ctxAny?.deepseekAccount
+    return Boolean(svc)
+  }
+
   const buildIntegrationsList = (): IntegrationInfo[] => {
     const account = readAccountState()
     const integrations: IntegrationInfo[] = []
     const handledRefs = new Set<string>()
+    const dynamicProviders = discoverConfigurableKeyProviders(shared)
 
-    // 1. DeepSeek Account (OAuth PKCE + Remote SSH Callback Paste)
-    const accountConnections: ConnectionInfo[] = []
-    if (account?.status === 'credential-stored') {
-      const label = formatAccountIdentityLabel(account, customCredentialLabels)
-      accountConnections.push({
-        type: 'credential',
-        id: 'cred_oauth_deepseek_account',
-        label,
-        method: 'oauth',
-        ...(account.sessionExpired || account.signInRequired
-          ? {
-              status: {
-                status: 'needs_auth',
-                message: 'DeepSeek 官方账号登录态已过期，请重新登录。',
-              },
-            }
-          : {}),
-        experimental: { identity: label },
+    // 1. DeepSeek Account (OAuth PKCE + Remote SSH Callback Paste) — only exposed when `ctx.accountAuth` is mounted or active account state exists
+    const shouldExposeAccountOAuth =
+      hasAccountAuthService()
+      || account?.status === 'credential-stored'
+      || Boolean(account?.attempt)
+    if (shouldExposeAccountOAuth) {
+      const accountConnections: ConnectionInfo[] = []
+      if (account?.status === 'credential-stored') {
+        const label = formatAccountIdentityLabel(account, customCredentialLabels)
+        accountConnections.push({
+          type: 'credential',
+          id: 'cred_oauth_deepseek_account',
+          label,
+          method: 'oauth',
+          ...(account.sessionExpired || account.signInRequired
+            ? {
+                status: {
+                  status: 'needs_auth',
+                  message: 'DeepSeek 官方账号登录态已过期，请重新登录。',
+                },
+              }
+            : {}),
+          experimental: { identity: label },
+        })
+      }
+      integrations.push({
+        id: 'deepseek-account',
+        name: 'DeepSeek 官方账号',
+        methods: [
+          {
+            id: 'deepseek-oauth',
+            type: 'oauth',
+            label: 'DeepSeek 官方账号（浏览器授权 / SSH 回调粘贴）',
+          },
+        ],
+        connections: accountConnections,
       })
     }
-    integrations.push({
-      id: 'deepseek-account',
-      name: 'DeepSeek 官方账号',
-      methods: [
-        {
-          id: 'deepseek-oauth',
-          type: 'oauth',
-          label: 'DeepSeek 官方账号（浏览器授权 / SSH 回调粘贴）',
-        },
-      ],
-      connections: accountConnections,
-    })
 
-    // 2. DeepSeek API (`KeyMethod` + `EnvMethod`) and standard multi-provider API keys
-    for (const provider of KNOWN_KEY_PROVIDERS) {
+    // 2. Dynamic providers from `ctx.llm.listConfigurableProviders()` & `ctx.credentials.listRecords()`
+    for (const provider of dynamicProviders) {
       handledRefs.add(provider.credentialRef)
       const row = findApiKeyRow(provider.credentialRef, account)
       const isConfigured = row?.configured === true || locallyConfiguredKeyRefs.has(provider.credentialRef)
@@ -286,15 +386,17 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
       })
     }
 
-    // 3. Additional dynamic `apiKeys` rows from `ctx.credentials`
+    // 3. Additional dynamic `apiKeys` rows from bridge account state
     for (const extraRow of account?.apiKeys ?? []) {
       const upperRef = extraRow.ref.toUpperCase()
       if (handledRefs.has(upperRef)) continue
       handledRefs.add(upperRef)
       const slug = extraRow.ref.toLowerCase().replace(/_api_key$/i, '').replace(/_/g, '-')
+      const integrationID = slug === 'deepseek' ? 'deepseek-official' : slug
       const credId = `cred_key_${upperRef}`
-      const connections: ConnectionInfo[] = extraRow.configured
-        ? extraRow.source === 'env' && !extraRow.writable
+      const isConfigured = extraRow.configured === true || locallyConfiguredKeyRefs.has(upperRef)
+      const connections: ConnectionInfo[] = isConfigured
+        ? extraRow.source === 'env' && extraRow.writable === false
           ? [{ type: 'env', name: upperRef }]
           : [
               {
@@ -308,7 +410,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
             ]
         : []
       integrations.push({
-        id: slug,
+        id: integrationID,
         name: extraRow.label ?? extraRow.ref,
         methods: [
           { type: 'key', label: extraRow.label ?? `${extraRow.ref}` },
@@ -318,7 +420,33 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
       })
     }
 
-    // 4. Connector Accounts (`ctx.connectorAccounts` / `ctx.cliAccounts`)
+    // 4. Locally configured key refs not yet reflected in `account.apiKeys` or `dynamicProviders`
+    for (const ref of locallyConfiguredKeyRefs) {
+      const upperRef = ref.toUpperCase()
+      if (handledRefs.has(upperRef)) continue
+      handledRefs.add(upperRef)
+      const slug = upperRef.toLowerCase().replace(/_api_key$/i, '').replace(/_/g, '-')
+      const integrationID = slug === 'deepseek' ? 'deepseek-official' : slug
+      const credId = `cred_key_${upperRef}`
+      integrations.push({
+        id: integrationID,
+        name: integrationID,
+        methods: [
+          { type: 'key', label: `${integrationID} API 密钥` },
+          { type: 'env', names: [upperRef] },
+        ],
+        connections: [
+          {
+            type: 'credential',
+            id: credId,
+            label: customCredentialLabels.get(credId) ?? `${integrationID} API 密钥`,
+            method: 'key',
+          },
+        ],
+      })
+    }
+
+    // 5. Connector Accounts (`ctx.connectorAccounts` / `ctx.cliAccounts`)
     for (const connector of (account?.connectorAccounts ?? []) as readonly ConnectorAccountRow[]) {
       const integrationID = `connector:${connector.key}`
       const credId = `cred_connector_${connector.key}`
@@ -359,7 +487,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
       })
     }
 
-    // 5. Auth-gated MCP servers (`metadata: { source: "mcp" }` for `DialogMcp` -> `DialogIntegration`)
+    // 6. Auth-gated MCP servers (`metadata: { source: "mcp" }` for `DialogMcp` -> `DialogIntegration`)
     for (const srv of collectMcpRows(shared)) {
       const hasOauth =
         (typeof srv.authorizationUrl === 'string' && srv.authorizationUrl.trim().length > 0)
@@ -403,6 +531,15 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
     }> = []
 
     for (const integration of integrations) {
+      const oauthMethod = integration.methods.find(m => m.type === 'oauth')
+      const resolvedOauthMethodID =
+        oauthMethod && 'id' in oauthMethod && typeof oauthMethod.id === 'string' && oauthMethod.id.trim().length > 0
+          ? oauthMethod.id
+          : integration.id.startsWith('mcp:')
+            ? 'mcp-oauth'
+            : integration.id.startsWith('connector:')
+              ? 'connector-oauth'
+              : 'deepseek-oauth'
       let first = true
       for (const conn of integration.connections) {
         if (conn.type !== 'credential') continue
@@ -417,7 +554,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
               : conn.method === 'oauth'
                 ? {
                     type: 'oauth',
-                    methodID: 'deepseek-oauth',
+                    methodID: resolvedOauthMethodID,
                     refresh: '[REDACTED]',
                     access: '[REDACTED]',
                     expires: Date.now() + DEFAULT_ATTEMPT_TTL_MS,
@@ -435,7 +572,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
     if (trimmedKey.length === 0) {
       return errorResponse(400, 'InvalidApiKey', 'API 密钥不能为空。')
     }
-    const ref = resolveCredentialRefForIntegration(integrationID)
+    const ref = resolveCredentialRefForIntegration(integrationID, discoverConfigurableKeyProviders(shared))
     const credId = `cred_key_${ref}`
 
     shared.bridge.clearInlineError?.('apikey')
@@ -478,10 +615,16 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
       await shared.bridge.refreshFleet?.()
       const srv = collectMcpRows(shared).find(r => r.name === serverName)
       const promptErr = shared.bridge.state.inlineErrors?.prompt
-      if (!srv?.authorizationUrl && typeof promptErr === 'string' && promptErr.length > 0) {
-        return errorResponse(400, 'McpOAuthStartFailed', promptErr)
+      if (!srv?.authorizationUrl || srv.authorizationUrl.trim().length === 0) {
+        return errorResponse(
+          400,
+          'McpOAuthStartFailed',
+          (typeof promptErr === 'string' && promptErr.length > 0)
+            ? promptErr
+            : `宿主未返回 MCP 服务 "${serverName}" 的授权链接。`,
+        )
       }
-      const url = srv?.authorizationUrl ?? `http://127.0.0.1/mcp/oauth/${encodeURIComponent(serverName)}`
+      const url = srv.authorizationUrl
       const attemptID = Integration.AttemptID.create()
       const expires = now + DEFAULT_ATTEMPT_TTL_MS
       const redirectOrigin = extractRedirectOriginFromAuthorizeUrl(url)
@@ -516,7 +659,10 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
       await shared.bridge.runConnectorAccountOperation?.(connectorKey, 'connect')
       const account = readAccountState()
       const connector = (account?.connectorAccounts ?? []).find(c => c.key === connectorKey)
-      const url = connector?.authorizationUrl ?? `http://127.0.0.1/connector/oauth/${encodeURIComponent(connectorKey)}`
+      if (!connector?.authorizationUrl || connector.authorizationUrl.trim().length === 0) {
+        return errorResponse(400, 'ConnectorOAuthStartFailed', `宿主未返回连接器 "${connectorKey}" 的授权链接。`)
+      }
+      const url = connector.authorizationUrl
       const attemptID = Integration.AttemptID.create()
       const expires = now + DEFAULT_ATTEMPT_TTL_MS
       const redirectOrigin = extractRedirectOriginFromAuthorizeUrl(url)
@@ -553,12 +699,18 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
     const account = readAccountState()
     const rawAttempt = account?.attempt
     const oauthErr = shared.bridge.state.inlineErrors?.oauth ?? shared.bridge.state.inlineErrors?.account
-    if ((rawAttempt === null || rawAttempt === undefined || !rawAttempt.authorizeUrl) && typeof oauthErr === 'string' && oauthErr.length > 0) {
-      return errorResponse(400, 'OAuthStartFailed', oauthErr)
+    if (rawAttempt === null || rawAttempt === undefined || !rawAttempt.authorizeUrl || rawAttempt.authorizeUrl.trim().length === 0) {
+      return errorResponse(
+        400,
+        'OAuthStartFailed',
+        (typeof oauthErr === 'string' && oauthErr.length > 0)
+          ? oauthErr
+          : '宿主未返回 DeepSeek 官方账号授权链接，请检查 accountAuth 服务配置。',
+      )
     }
 
     const themeMode = shared.bridge.state.themeMode ?? 'dark'
-    const rawUrl = rawAttempt?.authorizeUrl ?? 'https://chat.deepseek.com/oauth/authorize'
+    const rawUrl = rawAttempt.authorizeUrl
     const url = authorizeUrlWithTheme(rawUrl, themeMode)
     const redirectOriginFromUrl = extractRedirectOriginFromAuthorizeUrl(url)
     const trustedOrigin = account?.webServerOrigin ?? account?.callbackOrigin ?? redirectOriginFromUrl
@@ -764,10 +916,14 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
       } else if (typeof bridgeExt.clearApiKey === 'function') {
         await bridgeExt.clearApiKey(ref)
       }
-      const provider = KNOWN_KEY_PROVIDERS.find(p => p.credentialRef === ref)
+      const provider = discoverConfigurableKeyProviders(shared).find(p => p.credentialRef === ref)
       await shared.bridge.refreshAvailableModels?.()
       lastAuthSignature = JSON.stringify(buildIntegrationsList())
-      emitAuthAndCatalogRefresh(provider?.integrationID ?? 'deepseek-official', credentialID)
+      const fallbackSlug = ref.toLowerCase().replace(/_api_key$/i, '').replace(/_/g, '-')
+      emitAuthAndCatalogRefresh(
+        provider?.integrationID ?? (fallbackSlug === 'deepseek' ? 'deepseek-official' : fallbackSlug),
+        credentialID,
+      )
       return empty204()
     }
 
@@ -954,7 +1110,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
         if (val.type === 'key' && typeof val.key === 'string') {
           const saveRes = await saveIntegrationKey(integrationID, val.key, label)
           if (saveRes.status >= 400) return saveRes
-          const ref = resolveCredentialRefForIntegration(integrationID)
+          const ref = resolveCredentialRefForIntegration(integrationID, discoverConfigurableKeyProviders(shared))
           const credId = `cred_key_${ref}`
           return jsonResponse({
             data: {

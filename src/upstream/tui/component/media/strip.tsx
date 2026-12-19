@@ -1,8 +1,18 @@
 import { createMemo, For, Show } from "solid-js"
+import { useMedia } from "../../context/media"
 import { useTheme } from "../../context/theme"
+import { computeFittedMediaCells } from "../../util/media"
 import { stringWidth } from "../../util/string-width"
 import type { MediaItem } from "./model"
 import { createMediaClick, MediaTile } from "./tile"
+
+export type StripTileSize = Readonly<{ width: number; height: number }>
+
+export type StripLayoutOptions = Readonly<{
+  cellAspect?: number
+  getDimensions?: (item: MediaItem) => { width: number; height: number } | undefined
+  singleImage?: boolean
+}>
 
 export function keepMediaItems(previous: readonly MediaItem[], next: readonly MediaItem[]) {
   const ids = new Map(previous.map((item) => [item.id, item]))
@@ -11,48 +21,139 @@ export function keepMediaItems(previous: readonly MediaItem[], next: readonly Me
     return old &&
       (old.path ? old.path === item.path : old.uri === item.uri) &&
       old.location?.directory === item.location?.directory &&
-      old.location?.workspaceID === item.location?.workspaceID
+      old.location?.workspaceID === item.location?.workspaceID &&
+      old.width === item.width &&
+      old.height === item.height &&
+      old.orientation === item.orientation
       ? old
       : item
   })
   return items.length === previous.length && items.every((item, index) => item === previous[index]) ? previous : items
 }
 
-export function stripTiles(items: readonly MediaItem[], width: number, height: number) {
-  const safeHeight = Math.max(2, height)
-  const safeWidth = Math.max(6, width)
-  const widths = items.map((item) => Math.max(4, Math.round(safeHeight * (item.kind === "video" ? 32 / 9 : 2))))
-  let used = -1
-  const ends = widths.map((tile) => (used += tile + 1))
-  if (used <= safeWidth) return widths
-  const reserve = stringWidth(`+${items.length} 张`) + 3
-  const hidden = ends.findIndex((end) => end + reserve > safeWidth)
-  const count = Math.max(1, hidden === -1 ? items.length : hidden)
-  const room = Math.max(4, safeWidth - (count < items.length ? reserve : 0))
-  return widths.slice(0, count).map((tile) => Math.min(room, tile))
+function scaleProportional(tiles: readonly StripTileSize[], scale: number, maxCols?: number): StripTileSize[] {
+  return tiles.map((tile) => {
+    const nextCols = Math.max(2, Math.floor(tile.width * scale))
+    const width = maxCols !== undefined ? Math.min(maxCols, nextCols) : nextCols
+    const height = Math.max(2, Math.round(tile.height * (width / Math.max(1, tile.width))))
+    return { width, height }
+  })
+}
+
+export function stripLayout(
+  items: readonly MediaItem[],
+  width: number,
+  height: number,
+  options?: StripLayoutOptions,
+): StripTileSize[] {
+  if (items.length === 0) return []
+  const safeHeight = Math.max(2, Math.floor(height))
+  const safeWidth = Math.max(6, Math.floor(width))
+  const aspect = options?.cellAspect && Number.isFinite(options.cellAspect) && options.cellAspect > 0 ? options.cellAspect : 2
+  const single = options?.singleImage === true && items.length === 1
+
+  const fitted: StripTileSize[] = items.map((item) => {
+    const dims =
+      options?.getDimensions?.(item) ??
+      (item.width && item.height && item.width > 0 && item.height > 0
+        ? { width: item.width, height: item.height }
+        : undefined)
+    if (dims) {
+      const cells = computeFittedMediaCells(dims, safeWidth, safeHeight, aspect)
+      return { width: cells.cols, height: cells.rows }
+    }
+    if (item.kind === "video") {
+      const cells = computeFittedMediaCells({ width: 16, height: 9 }, safeWidth, safeHeight, aspect)
+      return { width: cells.cols, height: cells.rows }
+    }
+    const fallbackWidth = Math.max(2, Math.min(safeWidth, Math.round(safeHeight * aspect)))
+    return { width: single ? fallbackWidth : Math.max(2, fallbackWidth), height: safeHeight }
+  })
+
+  const totalWidth = (list: readonly StripTileSize[]) =>
+    list.reduce((sum, tile) => sum + tile.width, 0) + Math.max(0, list.length - 1)
+
+  if (totalWidth(fitted) <= safeWidth) return fitted
+
+  if (fitted.length === 1) {
+    const first = fitted[0]!
+    const scale = safeWidth / Math.max(1, first.width)
+    return scaleProportional([first], scale, safeWidth)
+  }
+
+  // Try proportional dual-axis scaling for 2–3 images if height remains readable (>= 4).
+  if (fitted.length <= 3) {
+    const availForTiles = Math.max(2, safeWidth - (fitted.length - 1))
+    const sumCols = fitted.reduce((sum, tile) => sum + tile.width, 0)
+    const scale = availForTiles / Math.max(1, sumCols)
+    const minScaledHeight = Math.min(...fitted.map((tile) => Math.round(tile.height * scale)))
+    const minScaledWidth = Math.min(...fitted.map((tile) => Math.floor(tile.width * scale)))
+    if (minScaledHeight >= 4 && minScaledWidth >= 2) {
+      return scaleProportional(fitted, scale)
+    }
+  }
+
+  // Fold overflow items into an exact-width `+N 张` badge.
+  let bestCount = 1
+  for (let count = fitted.length - 1; count >= 1; count--) {
+    const badgeWidth = stringWidth(`+${items.length - count} 张`) + 2
+    const used = totalWidth(fitted.slice(0, count)) + 1 + badgeWidth
+    if (used <= safeWidth) {
+      bestCount = count
+      break
+    }
+  }
+
+  const badgeWidth = stringWidth(`+${items.length - bestCount} 张`) + 2
+  const room = Math.max(2, safeWidth - 1 - badgeWidth)
+  const visible = fitted.slice(0, bestCount)
+  if (totalWidth(visible) <= room) return visible
+
+  const sumVisible = visible.reduce((sum, tile) => sum + tile.width, 0)
+  const availVisible = Math.max(2, room - (visible.length - 1))
+  const scale = availVisible / Math.max(1, sumVisible)
+  return scaleProportional(visible, scale, availVisible)
+}
+
+export function stripTiles(
+  items: readonly MediaItem[],
+  width: number,
+  height: number,
+  options?: StripLayoutOptions,
+): number[] {
+  return stripLayout(items, width, height, options).map((tile) => tile.width)
 }
 
 export function MediaStrip(props: {
   items: readonly MediaItem[]
   width: number
   height: number
+  singleImage?: boolean
   onOpen: (index: number) => void
 }) {
+  const media = useMedia()
   const theme = useTheme()
   const safeHeight = () => Math.max(2, props.height || 6)
-  const tiles = createMemo(() => stripTiles(props.items, props.width, safeHeight()))
-  const count = () => tiles().length
+  const layout = createMemo(() =>
+    stripLayout(props.items, props.width, safeHeight(), {
+      cellAspect: media.cellAspect(),
+      getDimensions: (item) => media.imageDimensions(item),
+      singleImage: props.singleImage,
+    }),
+  )
+  const count = () => layout().length
   const moreClick = createMediaClick(() => props.onOpen(count()))
   const more = () => `+${props.items.length - count()} 张`
+  const badgeHeight = () => Math.max(2, Math.min(safeHeight(), ...layout().map((tile) => tile.height)))
 
   return (
-    <box flexDirection="row" flexShrink={0} gap={1}>
+    <box flexDirection="row" flexShrink={0} gap={1} alignItems="center">
       <For each={props.items.slice(0, count())}>
         {(item, index) => (
           <MediaTile
             item={item}
-            width={tiles()[index()]!}
-            height={safeHeight()}
+            width={layout()[index()]!.width}
+            height={layout()[index()]!.height}
             onOpen={() => props.onOpen(index())}
           />
         )}
@@ -60,7 +161,8 @@ export function MediaStrip(props: {
       <Show when={count() < props.items.length}>
         <box
           width={stringWidth(more()) + 2}
-          height={safeHeight()}
+          height={badgeHeight()}
+          flexShrink={0}
           alignItems="center"
           justifyContent="center"
           backgroundColor={theme.background.raised.base}

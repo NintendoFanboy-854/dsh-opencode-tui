@@ -19,6 +19,7 @@ import { Locale } from "../../util/locale"
 import { inPart } from "./gallery"
 import { use } from "./render-context"
 import { generateThinkingSyntax } from "./thinking-syntax"
+import { multiImageRowHeight, singleImageBudget } from "../../util/media"
 import { canonicalToolName } from "../../util/tool-display"
 import { useSessionLinks } from "../../ui/session-link"
 import { useInlineMath } from "../../ui/inline-math"
@@ -369,14 +370,21 @@ export function SessionMedia(props: {
     return props.match ? gallery().filter(props.match) : []
   })
   const paddingLeft = () => props.paddingLeft ?? 3
+  const safeWidth = () => Math.max(6, ctx.width - paddingLeft() - 2)
+  const isSingle = () => items().length === 1
+  const budget = () =>
+    isSingle()
+      ? singleImageBudget(safeWidth(), ctx.terminal.height)
+      : { maxWidth: safeWidth(), maxHeight: multiImageRowHeight(ctx.terminal.height) }
 
   return (
     <Show when={items().length > 0}>
       <box flexShrink={0} paddingTop={1} paddingLeft={paddingLeft()} paddingRight={2} paddingBottom={1}>
         <MediaStrip
           items={items()}
-          width={ctx.width - paddingLeft() - 3}
-          height={Math.max(4, Math.min(8, Math.floor(ctx.terminal.height / 4)))}
+          width={budget().maxWidth}
+          height={budget().maxHeight}
+          singleImage={isSingle()}
           onOpen={(index) => {
             const view = viewerMedia(gallery(), items()[index])
             media.openViewer(view.items, view.index)

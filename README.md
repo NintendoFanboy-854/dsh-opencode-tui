@@ -1,28 +1,32 @@
-# DeepSeek Harness 交互式终端界面 (`@local/dsh-opencode-tui`, v0.9.1)
+# DeepSeek Harness 交互式终端界面 (`@local/dsh-opencode-tui`, v0.9.3)
 
-`@local/dsh-opencode-tui` 基于 Node.js 26（`@opentui/core@0.9.13` 与 `@opentui/solid@0.9.13`）将完整终端交互路由树挂载于 135 插件规模的 DeepSeek Harness（`@deepseek-ai/dsh` `v0.3.0-rc.2`）Cordis 运行时之上。
+`@local/dsh-opencode-tui` 基于 Node.js 26（`@opentui/core@0.9.18`、`@opentui/solid@0.9.18` 与 `@opentui/keymap@0.9.18`）将完整终端交互路由树挂载于 135 插件规模的 DeepSeek Harness（`@deepseek-ai/dsh` `v0.3.0-rc.2`）Cordis 运行时之上。
 
-`v0.9.0` 完成全界面原生中文化（默认 `zh-CN`）、完整 DeepSeek 品牌重塑（`DEEPSEEK` 半块像素徽标、默认 `deepseek` 配色主题、窗口标题统一为 `DeepSeek`、用户可见界面 `0` 处旧品牌残留）、全局斜杠命令与 `Ctrl+P` 命令面板零重复治理（`49` 项唯一面板命令、`25` 项核心斜杠命令与别名 `100.0%` 可用）、低延迟提示词准入与 16 毫秒帧合并流式渲染，以及四种统一资源标识符协议的 24 位真彩色半块终端图片直出渲染。
+`v0.9.0` 完成全界面原生中文化（默认 `zh-CN`）、完整 DeepSeek 品牌重塑（`DEEPSEEK` 半块像素徽标、默认 `deepseek` 配色主题、窗口标题统一为 `DeepSeek`、用户可见界面 `0` 处旧品牌残留）、全局斜杠命令与 `Ctrl+P` 命令面板零重复治理（`49` 项唯一面板命令、`25` 项核心斜杠命令与别名）、低延迟提示词准入与 16 毫秒帧合并流式渲染，以及四种统一资源标识符协议的 24 位真彩色半块终端图片直出渲染。
 
-`v0.9.1` 在完整继承上述中文界面、品牌一致性与命令治理能力的基础上，新增以下四项核心机制并通过 `14` 个自动化测试套件（共 `236` 项测试用例）与真实伪终端端到端验证：
+`v0.9.1` 在此基础上引入 Markdown 多图原位内联渲染与 `read` / `view_file` 内部检视工具静默过滤、`64 MB` 有界媒体缓存与退出自动清理、250,000+ 词元长历史与主目录级工作区下的 `16 ms` 宏任务回车准入，以及单步上下文窗口占用与单轮解码吞吐率精确分离模型。
 
-1. **Markdown 多图原位内联渲染与内部检视工具静默过滤**：支持在单条助手回复中按段落位置原位渲染 `3` 张及以上图片（覆盖相对路径、工作区绝对路径、`~/` 主目录路径、`file://`、`media:<sha256>`、`http://dsh.local`、`data:image/` 以及通过魔数校验的外部 `http(s)://` 图片链接），支持多文件 `present` 工具输出与异步补齐升级，同轮工具与正文重复引用自动去重，并对 `read`、`view_file` 等内部检视工具返回的候选图像执行全链路静默过滤（正文流与 `/images` 画廊均为 `0` 缩略图泄漏）。
-2. **64 MB 有界媒体缓存与退出自动清理**：外部与本地媒体缓存目录实施 `64 MB`（`67,108,864` 字节）最近最少使用配额裁剪，同时在会话适配器与终端挂载实例销毁时自动清除暂存内联附件（`dsh-inline-attachments`）及实例运行态目录（`dsh-opencode-tui-state/inst-*`）。
-3. **250,000+ 词元长历史与主目录级工作区下的 16 毫秒宏任务回车准入**：将底层代理提交让出至 `setImmediate` 宏任务，跳过隐式缺省推理强度下的冗余模型重选，将办公文档工具解锁升级为按会话水位线的 $O(1)$ 增量扫描，在 `2,050` 文件规模主目录（含 `.local`、`.cargo`、`.cache`、`.npm` 隐藏目录）与 `500` 条历史事件（`287,500` 累计词元）负载下连续 `25` 次回车提交的主线程同步阻塞 P95 实测为 `5.08 ms`（精确值 `5.076 ms`，满足 `<= 16.0 ms` 单帧预算），端到端发送完成 P95 实测为 `11.37 ms`（精确值 `11.366 ms`，满足 `<= 60.0 ms` 上界）。
-4. **单步上下文窗口占用与单轮真实解码吞吐率精确分离**：严格区分单步上下文窗口占用词元 $T_{\text{step}}$ 与会话五项总累计账单词元 $T_{\text{cum}}$，并基于纯流式解码区间计算单轮吞吐率 $R_{\text{tok/s}}$；在 `27 + 6 = 33` 步（累计输入与缓存 `1,726,865` 词元、累计生成 `19,554` 词元、五项总累计账单 `1,746,419` 词元）多轮基准下精确输出次轮 `80.0 tok/s` 与最新单步窗口占用 `68,400` 词元（`7%` 窗口占用），彻底消除将累计词元误作单步统计所导致的吞吐率虚高与百分比越界。
+`v0.9.2` 完成 DeepSeek Harness 动态运行时内省收口与原比例无裁切多图排版管线升级：多格式文件头与 EXIF 方向（`5`/`6`/`7`/`8`）归一化尺寸嗅探、全链路 `fit="fit"` 原比例多图条（`36x10`、`20x10`、`11x10`）与独立单图放大预算（`88x17`）、动态模型模态与推理档位透传、动态供应商发现与 `/dsh-settings` 敏感字段 `••••••••` 掩码及 HTTP `409` 乐观锁冲突保护。
+
+`v0.9.3` 进一步升级融合上游终端基线 `v2.6.4` 与 `@opentui/*@0.9.18`，并建立受保护三路同步引擎与宿主插件管理服务自动更新机制：
+
+1. **上游终端基线 `v2.6.4` 与 `@opentui` `0.9.18` 融合升级**：统一升级 `5` 个 `@opentui` 相关包（`@opentui/core`、`@opentui/solid`、`@opentui/keymap`、`@opentui/core-linux-x64` 与 `@opentui/core-linux-x64-musl`）至 `0.9.18`，保留全部 `16` 个受保护本地定制文件零漂移；融合命令面板快捷键 `ctrl+shift+p` 与 `super+k`、用户消息步进跳转 `super+alt+[` 与 `super+alt+]`、半角感叹号前缀键空输入守卫、Mermaid 布局异常（`DiagramLayoutError`）源码回退、WCAG 对比度计算与高可读前景色选择、`99%` 至 `100%` 区间保留一位小数的缓存命中率格式化，以及命令执行摘要长链接主机名保留截断。
+2. **受保护三路同步与四项静态门禁**：通过 `upstream-lock.json` 锁定上游标签 `v2.6.4`、提交短哈希 `a448ad5`、`5` 个 `@opentui` 包与 `16` 个受保护定制文件校验摘要。开发者可执行 `npm run sync:upstream -- --check`、`scripts/sync-upstream-opencode.mjs --verify-only --json`、`--dry-run --json` 与 `--check --offline --json`；同步写入后依次执行未垫片运行时引用、用户可见旧品牌词、裁切填充模式与旧版按键属性四项静态门禁（上限均为 `0`），任意门禁失败立即触发逐字节自动回滚。
+3. **宿主插件管理服务自动更新生命周期**：接入宿主 `pluginManager` 服务，支持启动延迟检查与周期定时检查（默认 `24` 小时），检测到新版本后于右上角弹出一次性中文提示；实时订阅四阶段更新状态与安装日志流，对日志中的敏感密钥自动执行掩码脱敏并维持 `120` 行有界缓冲；通过 `GET /api/dsh/update/status`、`POST /api/dsh/update/check`、`POST /api/dsh/update/apply` 与 `POST /api/dsh/update/cancel` 四个 REST 端点支持热更新生效、需重启提示（`no-hmr`）、失败自动回滚与进行中任务取消；未挂载插件管理服务时平稳降级为只读不可用状态。
+4. **新增交互命令与动态配置命名空间**：新增 `/update`（别名 `/更新`）插件自动更新弹窗与 `/upstream-sync`（别名 `/上游同步`）上游基线同步状态弹窗，并在 `/dsh-settings` 中注册 `dsh-opencode-tui.update` 动态配置命名空间（含自动检查开关、检查周期、更新源类型与跟踪仓库四项字段）。所有界面文案均对旧品牌名称与门禁键名执行中文化脱敏显示。
 
 ## 架构概览
 
 本软件包通过四层职责分离实现终端视图组件与 DeepSeek Harness 宿主服务的进程内直连：
 
-1. **命令行引导与生命周期管理 (`src/index.tsx`)**：解析命令行参数，对 `--permission-mode` 执行大小写无关的沙盒权限预设归一化（将 `yolo`、`full-access`、`bypassPermissions`、`bypass`、`bypass-permissions`、`allow-all`、`unrestricted` 统一映射为底层 `danger-full-access`，将 `plan-only`、`readonly` 映射为 `read-only`，将 `default`、`ask` 映射为 `workspace-write`），以无头宿主模式启动 `@deepseek-ai/dsh-app-boot`（`['@deepseek-ai/dsh-base', '@local/dsh-opencode-tui']`），绑定 `.volatile()` 实时偏好同步，并在 `SIGINT`、`SIGHUP` 与 `/exit` 退出路径上强制执行有界终端清理。
+1. **命令行引导与生命周期管理 (`src/index.tsx`)**：解析命令行参数，对 `--permission-mode` 执行大小写无关的沙盒权限预设归一化（将 `yolo`、`full-access`、`bypassPermissions`、`bypass`、`bypass-permissions`、`allow-all`、`unrestricted` 统一映射为底层 `danger-full-access`，将 `plan-only`、`readonly` 映射为 `read-only`，将 `default`、`ask` 映射为 `workspace-write`），主题白名单直接引用 `src/bridge/fleet-bridge.ts` 中的统一主题注册表，以无头宿主模式启动 `@deepseek-ai/dsh-app-boot`（`['@deepseek-ai/dsh-base', '@local/dsh-opencode-tui']`），绑定 `.volatile()` 实时偏好同步，并在 `SIGINT`、`SIGHUP` 与 `/exit` 退出路径上强制执行有界终端清理。
 2. **进程内协议适配与扩展功能插件 (`src/dsh-adapter/`)**：
-   - `index.ts`、`router.ts`、`session-routes.ts`、`fleet-routes.ts`、`interaction-routes.ts`、`catalog-routes.ts`、`auth-routes.ts`、`media-store.ts` 与 `event-bus.ts` 在内存进程内实现 REST 接口与服务端事件流（`http://dsh.local`），同时兼容源码目录与打包产物 `dist/index.js` 的双路径运行时版本解析（`0.9.1`）以及真实用户主目录 `~/` 缩写映射。
-   - `session-routes.ts` 实现 `setImmediate` 宏任务提示词准入、隐式缺省 `variant` 零冗余切换、按会话序列水位线的增量办公技能预解锁、多文件 `present` 媒体投影以及 `read` / `view_file` 内部检视工具图像块静默剥离。
-   - `catalog-routes.ts` 严格分离服务端技能命令目录（`GET /api/command`，暴露 `goal`、`office`、`ts-audit` 等技能命令）与前端交互弹窗命令，并在 `walkWorkspaceEntries` 文件检索中快速跳过主目录大型隐藏配置与缓存目录。
-   - `fleet-routes.ts` 与 `plugins/dsh-features.tsx` 支持 `GET /api/dsh/state?excludeImages=1` 侧边栏零磁盘扫描刷新，仅在用户显式打开 `/images` 画廊或默认全量快照查询时才解析会话已渲染图像。
+   - `index.ts`、`router.ts`、`session-routes.ts`、`fleet-routes.ts`、`interaction-routes.ts`、`catalog-routes.ts`、`auth-routes.ts`、`media-store.ts` 与 `event-bus.ts` 在内存进程内实现 REST 接口与服务端事件流（`http://dsh.local`），同时兼容源码目录与打包产物 `dist/index.js` 的双路径运行时版本解析（`0.9.3`）以及真实用户主目录 `~/` 缩写映射。
+   - `session-routes.ts` 实现 `setImmediate` 宏任务提示词准入、隐式缺省 `variant` 零冗余切换、统一工具语义判定、多文件 `present` 媒体投影以及内部检视工具图像块静默剥离。
+   - `catalog-routes.ts` 严格分离服务端技能命令目录（`GET /api/command`）与前端交互弹窗命令，动态读取宿主模型的输出模态与推理强度档位，并在工作区文件检索中快速跳过主目录大型隐藏配置与缓存目录。
+   - `fleet-routes.ts` 与 `plugins/dsh-features.tsx` 支持 `GET /api/dsh/state?excludeImages=1` 侧边栏零磁盘扫描刷新，按实时服务状态计算能力开关，并在 `GET/POST /api/dsh/settings` 中提供 Schema 表单读写、敏感字段脱敏与 `409 SETTINGS_CONFLICT` 乐观锁保护。
 3. **Cordis 状态存储与服务桥接 (`src/bridge/`)**：
-   - `cordis-store.ts` 将实时会话转录流、每步首词元与流尾时间戳及单步词元遥测（`readBridgeStepTelemetry`）、推理思考块、工具调用卡片、权限审批、规划模式审批表单、子代理层级、团队任务写范围冲突、标准输入输出模型上下文协议（MCP）服务器状态与 Git 变更投影为 SolidJS 响应式状态，并以 `24 ms` 尾批合并流式期间的 `sessionProjections` 与 `tokenMeter` 派生视图刷新。
+   - `cordis-store.ts` 将实时会话转录流、每步首词元与流尾时间戳及单步词元遥测、推理思考块、工具调用卡片、权限审批、规划模式审批表单、子代理层级、团队任务写范围冲突、标准输入输出模型上下文协议（MCP）服务器状态与 Git 变更投影为 SolidJS 响应式状态，并以 `24 ms` 尾批合并流式期间的 `sessionProjections` 与 `tokenMeter` 派生视图刷新。
    - `fleet-bridge.ts` 与 `host-services.ts` 对接 `agentHost`、`agentPresets`、`permission`、`mcpManager`、`schedule`、`pluginMarket`、`deepseekChatImport`、`messageFeedback`、`workingDirectory`、`attachments` 与脱敏会话导出服务。
 4. **终端界面路由、多图媒体管线与 Node.js 26 兼容垫片 (`src/upstream/`)**：
    - 包含首页（`Home`）、会话页（`Session`）、响应式侧边栏（`Sidebar`）、多模态输入框（`Prompt`）、命令面板（`DialogCommand`）、账号与密钥中心（`DialogIntegration`）、系统状态诊断（`DialogStatus`）、旁路非历史提问（`DialogBtw`）、图片查看器（`MediaViewer` 与 `DialogImagePreview`）及 `34` 套真彩色主题定义。
@@ -98,14 +102,29 @@ $$t_{\text{teardown}} = t_{\text{exit}} - t_0 \le d_{\text{async}} + \delta_{\te
 
 在全部真实伪终端在线接口压测场景中，实测退出耗时均显著低于宿主 `2000 ms` 强制退出上限（`v0.9.0` 十组场景为 `194.76 ms` 至 `833.88 ms`，`v0.9.1` 在线多图与多轮实测为 `1153.31 ms`）。
 
+### 原比例无裁切媒体单元几何模型
+
+设图像经 EXIF 方向（`5`/`6`/`7`/`8` 宽高互换）归一化后的显示像素宽高为 $W_{\text{img}} > 0$ 与 $H_{\text{img}} > 0$。当终端上报像素分辨率 $(W_{\text{px}}, H_{\text{px}})$ 与行列数 $(C_{\text{term}}, R_{\text{term}})$ 时，单字符单元像素高宽比定义为 $\alpha = \frac{H_{\text{px}} / R_{\text{term}}}{W_{\text{px}} / C_{\text{term}}}$；终端未上报像素分辨率时回退为 $\alpha = 2$。记当前容器允许的最大列宽与最大行高分别为 $C_{\max} \ge 2$ 与 $R_{\max} \ge 2$。在 `fit="fit"` 约束下，以终端字符单元计的显示宽高比 $d$、受限于容器上限的等比目标行高 $r$，以及最终拟合列宽 $C_{\text{fit}}$ 与行高 $R_{\text{fit}}$ 定义为：
+
+$$d = \frac{W_{\text{img}}}{H_{\text{img}}} \cdot \alpha, \qquad r = \min\left(R_{\max},\, \frac{C_{\max}}{d}\right)$$
+
+$$C_{\text{fit}} = \max\left(2,\, \min\left(C_{\max},\, \operatorname{round}(r \cdot d)\right)\right), \qquad R_{\text{fit}} = \max\left(2,\, \min\left(R_{\max},\, \operatorname{round}(r)\right)\right)$$
+
+在 $C_{\text{term}} \times R_{\text{term}} = 120 \times 38$ 终端（正文可用列宽 $W_{\text{safe}} = 100$，$\alpha = 2$）下：
+
+- **多图并排条预算**：行高上限 $R_{\max,\text{strip}} = \min(10, \max(5, \lfloor R_{\text{term}} / 3.5 \rfloor)) = 10$，单图块列宽上限 $C_{\max,\text{tile}} = 60$。代入 `1600x900`（$d = 32/9, r = 10$）、`800x800`（$d = 2, r = 10$）与 `900x1600` EXIF-6（$d = 1.125, r = 10$）分别精确得到 `36x10`、`20x10`、`11x10`。
+- **单张独立图像预算**：行高上限 $R_{\max,\text{single}} = \min(20, \max(8, \lfloor 0.45\, R_{\text{term}} \rfloor)) = 17$，列宽上限 $C_{\max,\text{single}} = \min(W_{\text{safe}}, \max(16, \lfloor 0.88\, W_{\text{safe}} \rfloor)) = 88$。代入 `1600x600`（$d = 16/3 \approx 5.3333$）得 $r = \min(17, 88 / (16/3)) = 16.5$，四舍五入精确得到 $C_{\text{fit}} = \operatorname{round}(88) = 88$、$R_{\text{fit}} = \operatorname{round}(16.5) = 17$（即 `88x17`）。
+
+上述 `4` 组典型比例图像共产生 `4` 种互不相同的单元尺寸且四边哨兵像素完整保留。
+
 ## 核心界面与命令参考
 
 ### 多图 Markdown 原位内联、全协议解码与 64 MB 有界缓存
 
 默认配置开启 `rich_media: true` 与 `session.image_preview: true`。终端媒体管线在输入框上方草稿预览条、助手正文段落原位贴片、交付工具卡片以及 `/images` 全屏查看器中使用 `▀` 与 `▄` 上下半块字符配合 24 位真彩色前景色与背景色直接光栅化渲染：
 
-- **Markdown 正文多图原位拆分与同轮去重**：当助手消息文本采用感叹号加方括号替代文本与圆括号目标路径的 Markdown 图片语法（或指向图片扩展名的链接语法）嵌入多张图像时，`parseMarkdownMediaBlocks` 按源码行序将正文拆分为交替的文本块与原位图像条（每处嵌入赋予精确匹配 `inPart(messageID, 'text:0')` 的 `:md:<index>` 标识），使每张植物、图表或页面缩略图紧贴对应编号段落下方渲染；围栏代码块（三个反引号或波浪线）、行内反引号以及流式输出中途尚未闭合右圆括号的半截片段均被安全跳过。若同一回合的 `present` 或 `document_render` 工具已产出相同图片路径或相同内容摘要，`deduplicateTurnMedia` 自动合并重复项，确保正文与 `/images` 画廊精确展示唯一图像集合。
-- **内部检视工具静默过滤**：代理在核验文件时调用的 `read`、`fs_read`、`read_file`、`view`、`view_file` 与 `file_read` 工具即使在底层结果中携带二进制图像附件，也会在 `buildToolSuccessContent`、`collectSessionMedia`、`/api/dsh/state` 与 `DshImagesDialog` 四层被一致过滤，仅保留折叠活动组计数（如 `2 次读取`），绝不在正文中泄漏候选缩略图或污染 `/images` 画廊。
+- **Markdown 正文多图原位拆分与同轮去重**：当助手消息文本采用感叹号加方括号替代文本与圆括号目标路径的 Markdown 图片语法（或指向图片扩展名的链接语法）嵌入多张图像时，前端媒体解析器按源码行序将正文拆分为交替的文本块与原位图像条（每处嵌入赋予唯一的消息分片子标识），使每张图表或页面缩略图紧贴对应编号段落下方渲染；围栏代码块（三个反引号或波浪线）、行内反引号以及流式输出中途尚未闭合右圆括号的半截片段均被安全跳过。若同一回合的 `present` 或 `document_render` 工具已产出相同图片路径或相同内容摘要，同轮去重逻辑自动合并重复项，确保正文与 `/images` 画廊精确展示唯一图像集合。
+- **内部检视工具静默过滤**：代理在核验文件时调用的 `read`、`fs_read`、`read_file`、`view`、`view_file` 与 `file_read` 工具即使在底层结果中携带二进制图像附件，也会在工具结果转换、会话媒体收集、`/api/dsh/state` 与 `图片与文档画廊` 弹窗四层被一致过滤，仅保留折叠活动组计数（如 `2 次读取`），绝不在正文中泄漏候选缩略图或污染 `/images` 画廊。
 - **全协议统一资源标识符与魔数安全校验**：
   - **内容寻址内存缓存 (`media:<sha256>`)**：由 `DshMediaStore` 按字节流计算 SHA-256 摘要注册，零磁盘重读。
   - **进程内媒体端点 (`http://dsh.local/api/dsh/media/<sha256>` 与 `/api/experimental/media/<sha256>`)**：通过进程内路由直接返回 `Uint8Array` 二进制响应与精确 MIME 响应头。
@@ -122,8 +141,9 @@ $$t_{\text{teardown}} = t_{\text{exit}} - t_0 \le d_{\text{async}} + \delta_{\te
 | **会话与目录** | `/new`（`/clear`、`/reset`）、`/cd <dir>`（`/open`） | 新建或清空当前对话；动态切换当前会话工作目录并同步更新底层 `workingDirectory` 服务与状态栏 `~/` 缩写显示。 |
 | **旁路与历史** | `/btw <问题>`、`/sessions`、`/timeline`、`/undo`、`/redo` | `/btw` 基于当前上下文发起实时旁路问答弹窗且不写入主会话历史；`/sessions` 支持中文全文检索；`/timeline` 支持按回合跳转与分支派生；`/undo` 与 `/redo` 撤销或重做最近回合。 |
 | **压缩与导出** | `/compact`、`/export [path.md\|path.zip]`、`/import` | 压缩长上下文并生成持久化检查点；导出自动脱敏的 Markdown 对话记录（自动擦除授权令牌与各类 API 密钥）或 `.zip` 归档；导入历史对话归档并提供中文校验提示。 |
-| **诊断与统计** | `/status`（`/debug`）、`/usage`（`/stats`）、`/reload`（`/restart`） | 查看系统服务连接诊断与运行时版本（`0.9.1`）、会话累计词元与缓存命中账单统计，以及热重载配置与插件状态。 |
-| **权限与协作** | `/permission`（`/权限`）、`/preset`、`/team`、`/schedule`、`/market`、`/feedback`、`/images` | 切换沙盒权限策略（支持 `read-only`、`workspace-write`、`auto` 及 `yolo`、`full-access`、`bypassPermissions` 归一化至 `danger-full-access` 全自动放行模式）、首轮对话前选择角色预设（首轮后自动锁定）、查看多代理团队看板与写范围冲突、管理定时任务、浏览插件市场中文索引、提交回复评价及全屏浏览真彩图片画廊（自动排除内部 `read` 检视图）。 |
+| **诊断与统计** | `/status`（`/debug`）、`/usage`（`/stats`）、`/reload`（`/restart`） | 查看系统服务连接诊断与运行时版本（`0.9.3`）、会话累计词元与缓存命中账单统计，以及热重载配置与插件状态。 |
+| **更新与同步** | `/update`（`/更新`）、`/upstream-sync`（`/上游同步`） | 检查、升级或取消插件包更新，查看脱敏后的流式安装日志与热更新/重启/回滚状态；查看锁定标签 `v2.6.4`、`@opentui` `0.9.18`、`5` 个关联包、`16` 个受保护文件、四项静态门禁（`0` 违规）以及 `npm run sync:upstream -- --check` 干跑指引。 |
+| **权限与协作** | `/permission`（`/权限`）、`/preset`、`/dsh-settings`、`/team`、`/schedule`、`/market`、`/feedback`、`/images` | 切换沙盒权限策略（支持 `read-only`、`workspace-write`、`auto` 及 `yolo`、`full-access`、`bypassPermissions` 归一化至 `danger-full-access` 全自动放行模式）、首轮对话前选择角色预设（首轮后自动锁定）、打开宿主与插件动态 Schema 配置面板（含敏感字段掩码与乐观锁冲突保护）、查看多代理团队看板与写范围冲突、管理定时任务、浏览插件市场中文索引、提交回复评价及全屏浏览真彩图片画廊（自动排除内部 `read` 检视图）。 |
 
 ## 安装、构建与使用
 
@@ -154,7 +174,7 @@ dsh tui --cwd ~/my-project
 - `-r, --resume <id>`：按会话标识冷恢复持久化会话，完整保留对话历史、压缩检查点与待办列表。
 - `-m, --model <spec>`：指定初始模型或 `provider/model`（如 `deepseek-official/deepseek-flash` 或 `deepseek-official/deepseek-v4-pro`）。
 - `--effort <level>`：指定初始推理强度等级（`low`、`medium`、`high`、`xhigh`）。
-- `--permission-mode <preset>`：指定初始沙盒权限预设，支持标准值 `read-only`（兼容 `plan-only`、`readonly`）、`workspace-write`（兼容 `default`、`ask`）与 `danger-full-access`（兼容 `yolo`、`full-access`、`bypassPermissions`、`bypass`、`bypass-permissions`、`allow-all`、`unrestricted` 全自动放行别名，与运行期 `/permission` 归一化规则完全一致）。
+- `--permission-mode <preset>`：指定初始沙盒权限预设，支持标准值 `read-only`（兼容 `plan-only`、`readonly`）、`workspace-write`（兼容 `default`、`ask`）与 `danger-full-access`（兼容 `yolo`、`full-access`、`bypassPermissions`、`bypass`、`bypass-permissions`、`allow-all`、`unrestricted` 全自动放行别名，与运行期 `/permission` 归一化规则一致）。
 - `--theme-name <name>`：指定初始主题名称（默认 `deepseek`，另支持 `tokyonight`、`catppuccin`、`dracula`、`gruvbox`、`nord` 等；运行期可通过 `/themes` 切换全部 `34` 套内置主题）。
 - `--theme <dark|light>`：指定亮暗模式（默认 `dark`，未传 `--theme-name` 时亦接受合法主题名称）。
 - `--locale <zh-CN|en-US>`：指定界面语言（默认 `zh-CN`）。
@@ -162,11 +182,15 @@ dsh tui --cwd ~/my-project
 
 ## 验证矩阵
 
-### 自动化测试套件 (`14/14` 文件，`236/236` 用例通过)
+### 自动化测试套件 (`16/16` 文件，`248/248` 用例通过)
 
-执行 `npm test`（`vitest run --environment node`）运行全部 `14` 个测试套件共 `236` 项测试，除完整覆盖 `v0.6.0` 至 `v0.9.0` 既有回归基线外，`tests/v091-multi-image-and-enter-latency.spec.ts` 专项验证：
+执行 `npm test`（`vitest run --environment node --no-file-parallelism`）运行全部 `16` 个测试套件共 `248` 项测试，覆盖 `v0.6.0` 至 `v0.9.3` 回归基线。其中 `tests/v093-upstream-sync-and-auto-update.spec.ts`、`tests/v092-dynamic-harness-and-aspect-ratio.spec.ts` 与 `120x38` 真实 Linux 伪终端实测核验：
 
-- **多图 Markdown 原位内联与 `read` 缩略图抑制**：复现新疆三植物（胡杨、红柳、薰衣草）多格式配图与 `2` 次内部 `read` / `view_file` 图像检视同轮执行，断言内部工具文件块与候选缩略图泄漏数为 `0`，正文按序拆分为 `3` 组原位图像块并与 `/images` 画廊一致对齐；多文件 `present`（`3` 图）与同轮正文嵌入自动从 `6` 项去重为 `3` 项；外部 `https://` 图片抓取支持魔数校验、`64 MB` 配额淘汰与延迟完成事件原位升级。
+- **上游基线 `v2.6.4`、三路同步门禁与自动更新生命周期（`v0.9.3`）**：验证全部 `5` 个 `@opentui` 包升级至统一版本 `0.9.18`、`16` 个受保护定制文件零漂移、四项静态卫生门禁全为 `0`（含命令面板与用户消息步进快捷键、半角感叹号前缀键空输入守卫、`DiagramLayoutError` 源码回退、WCAG 对比度与 `99.5%` 缓存命中率、命令摘要 URL 主机名保留）；验证 `--verify-only --json`、`--check --offline --json`、大体积 `--dry-run --json` 管道零截断及隔离沙箱门禁失败逐字节自动回滚；验证宿主插件管理服务启动检查、一次性新版本提示、四阶段更新状态、安装日志敏感密钥脱敏与 `120` 行有界缓冲、`/api/dsh/update/apply` 热更新生效与重启提示（`no-hmr`）及失败自动回滚、`/api/dsh/update/cancel` 取消任务、服务缺失平稳降级，以及 `/api/command` 零重复命令。
+
+- **动态宿主能力与脱敏适配**：动态驱动模型能力（`outputModalities`、推理档位）、`/dsh-settings` Schema（敏感字段掩码与 `409` 冲突检测）、`/export` 环境变量密钥自动擦除、通用技能预解锁、以及最小宿主桩下的 `/account` 供应商发现与权限预设本地化。
+- **多比例内联图片与真彩画廊**：覆盖 `media:`、`http://dsh.local/`、`file://`、`data:` 四种协议的 `8` 个已核验图像视图（`16:9` `36x10`、`1:1` `20x10`、`9:16` EXIF-6 `11x10`、独立宽幅图 `88x17`、草稿缩略图及 `/images` 全屏切换），`27` 个斜杠命令（`0` 重复），`7` 套主题，回车首帧 P95 `2.11 ms`，发送完成 P95 `3.114 ms`，旧品牌可见残留 `0` 处。
+- **多图 Markdown 原位内联与 `read` 缩略图抑制**：复现新疆三植物（胡杨、红柳、薰衣草）多格式配图与 `2` 次内部 `read` / `view_file` 图像检视同轮执行，断言内部工具文件块与候选缩略图泄漏数为 `0`，正文按序拆分为 `3` 组原位图像块并与 `/images` 画廊保持一致；多文件 `present`（`3` 图）与同轮正文嵌入自动从 `6` 项去重为 `3` 项；外部 `https://` 图片抓取支持魔数校验、`64 MB` 配额淘汰与延迟完成事件原位升级。
 - **250K+ 词元与 2,050 文件主目录回车零阻塞基准**：在 `500` 条历史事件（累计 `287,500` 词元）与 `2,050` 文件目录负载下连续提交 `25` 次回车请求，实测主线程同步阻塞 P95 `5.08 ms`（`<= 16.0 ms`）、端到端发送完成 P95 `11.37 ms`（`<= 60.0 ms`）、`selectModel` 调用 `0` 次、`GET /api/dsh/state?excludeImages=1` 磁盘图片扫描 `0` 次，且 `dispose()` 后暂存目录残留文件数为 `0`。
 - **33 步长会话单步吞吐率与窗口占用回归**：复现首轮 `27` 步（累计输入与缓存 `1,334,065` 词元、累计生成 `19,234` 词元、五项总累计账单 `1,353,299` 词元）加次轮 `6` 步（新增输入与缓存 `392,800` 词元、新增生成 `320` 词元，`33` 步合计累计输入与缓存 `1,726,865` 词元、累计生成 `19,554` 词元、五项总累计账单 `1,746,419` 词元）的多轮会话，断言次轮吞吐率精确为 `80.0 tok/s`、最新第 `33` 步单步窗口占用精确为 `68,400` 词元（`7%`），无遥测回退步骤输出词元安全归零且不除零。
 - **对抗边界与故障注入探针**：验证代码块围栏与流式未闭合括号隔离、伪装为 `image/png` 的 `502 Bad Gateway` HTML 错误页拦截、`localServer=false` 目录穿越阻断、`0 ms` 解码零 `NaN`/`Infinity` 以及 `12` 路并发回车突发提交严格保序。
@@ -178,11 +202,11 @@ dsh tui --cwd ~/my-project
 | 压测场景 | 端到端实测覆盖范围 | 关键实测指标与结果 |
 | :--- | :--- | :--- |
 | **场景 1：无密钥冷启动、`/account` 在线录入与多轮中文流式对话** | 无密钥冷启动进入中文首页（`DEEPSEEK` 像素徽标），通过 `/account` 录入在线密钥，自动发现 `deepseek-flash` 与 `deepseek-v4-pro` 并完成 `2` 轮中文对话。 | 通过（完成 `2` 轮对话，旧品牌残留 `0` 处，退出耗时 `588.61 ms`） |
-| **场景 2：全局命令去重与 25 项核心弹窗及别名巡检** | 校验 `GET /api/command`（`3` 项技能命令）、`Ctrl+P` 全局命令面板（`49` 项唯一标题）与侧边栏工作区路径零重复，逐一打开并验证 `25` 项斜杠命令与别名弹窗。 | 通过（面板唯一命令 `49` 项，重复命令 `0` 项，命令可用率 `100.0%`，退出耗时 `257.99 ms`） |
+| **场景 2：全局命令去重与 25 项核心弹窗及别名巡检** | 校验 `GET /api/command`（`3` 项技能命令）、`Ctrl+P` 全局命令面板（`49` 项唯一标题）与侧边栏工作区路径零重复，逐一打开并验证 `25` 项斜杠命令与别名弹窗。 | 通过（面板唯一命令 `49` 项，重复命令 `0` 项，25 项斜杠命令全部可用，退出耗时 `257.99 ms`） |
 | **场景 3：提示词发送准入延迟与 60 帧流式并发队列压测** | 执行 `20` 次进程内适配层准入微基准，以及 `16` 次伪终端斜杠控制命令与 `4` 轮在线高频流式并发入队共 `20` 次伪终端回车准入采样。 | 通过（发送准入 P95 `28.84 ms <= 60 ms`，适配器微基准 P95 `0.85 ms`，退出耗时 `322.63 ms`） |
 | **场景 4：四种图片协议真彩色半块内联与 `/images` 全屏画廊** | 通过终端括号粘贴本地多张四象限测试图，完成 `2` 轮多模态在线问答，覆盖 `media:`、`http://dsh.local`、`file://` 与 `data:image/png;base64` 四类协议并在草稿条、对话流贴片与 `/images` 全屏查看器间切换浏览。 | 通过（验证 `8` 处真彩半块图像视图，单视图最高 `2844` 个彩色半块单元，退出耗时 `628.62 ms`） |
 | **场景 5：中文 Office 四件套在线生成与内联图表光栅预览** | 在线调用文档套件生成中文 `.docx`（`38016` 字节，含表格）、`.xlsx`（`5802` 字节，含 `=AVERAGE` 公式）、双页 `.pptx`（`31988` 字节）、`.pdf`（`120929` 字节，`%PDF-1.4`）与 `1600x1000` 图表 `.png`（`85584` 字节），并在终端内联渲染真彩图表。 | 通过（`5` 类文件结构校验全部有效，内联图表 `194` 个彩色半块、`22` 种独立色彩，退出耗时 `234.47 ms`） |
-| **场景 6：规划模式表单审批、权限弹窗、待办侧栏与目标追踪** | 进入规划模式触发规划方案审批表单，验证执行权限确认弹窗交互、`/ts-audit` 中文待办列表、后台服务作业生命周期与 `/goal` 目标闭环。 | 通过（完成 `4` 轮交互，旧品牌残留 `0` 处，退出耗时 `833.88 ms`） |
+| **场景 6：规划模式表单审批、权限弹窗、待办侧栏与目标追踪** | 进入规划模式触发规划方案审批表单，验证执行权限确认弹窗交互、`/ts-audit` 中文待办列表、后台服务作业生命周期与 `/goal` 目标完成流程。 | 通过（完成 `4` 轮交互，旧品牌残留 `0` 处，退出耗时 `833.88 ms`） |
 | **场景 7：多代理团队看板、写范围冲突告警与预设首轮锁定** | 启用 `/team` 创建 `2` 个共享 `src/core-schema.ts` 写范围的并发任务与 `2` 个子代理会话，验证写范围冲突检测、子代理无损检视与首轮后预设锁定提示。 | 通过（冲突检测准确触发，父会话销毁次数 `0` 次，退出耗时 `271.78 ms`） |
 | **场景 8：标准输入输出 MCP 服务、插件市场、主题热切与定时触发** | 挂载本地 JSON-RPC 标准输入输出 MCP 工具与资源，验证 `/mcp` 与 `/market` 中文索引面板，执行 `3` 套主题 `.volatile()` 热切换（渲染实例代数保持 `1`），并触发实时 `/schedule` 定时任务。 | 通过（采样 `3` 组独立主题背景色，定时任务准时触发，退出耗时 `194.76 ms`） |
 | **场景 9：上下文压缩、中文归档校验、脱敏导出、检索与冷恢复** | 在线执行 `/compact` 上下文压缩、`/feedback` 评价、`/import` 归档中文校验、`/export` 脱敏导出、`/sessions` 中文检索、`/timeline` 时间线查看及跨进程 `--resume` 冷恢复。 | 通过（导出文件敏感密钥泄漏 `0` 处，旧品牌残留 `0` 处，退出耗时 `323.32 ms`） |
