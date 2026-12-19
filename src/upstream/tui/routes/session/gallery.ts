@@ -1,6 +1,11 @@
 import type { LocationRef, SessionMessageInfo } from "@opencode/client"
 import { createMemo, createSignal, mapArray, onCleanup, type Accessor, type Signal } from "solid-js"
-import { collectSessionMedia, type MediaItem, type MentionedFiles } from "../../component/media/model"
+import {
+  collectSessionMedia,
+  deduplicateTurnMedia,
+  type MediaItem,
+  type MentionedFiles,
+} from "../../component/media/model"
 import { keepMediaItems } from "../../component/media/strip"
 
 export type ServerFiles = Readonly<{
@@ -21,8 +26,8 @@ const RETRY_MAX_MS = 60_000
 
 /**
  * The media of `messages`, in order. Each message has its own memo, so a change to one message, such as a streaming
- * part, collects only that message's media again. Kept items keep their strips' tiles. Finished replies add the existing
- * videos their text names.
+ * part, collects only that message's media again. Kept items keep their strips' tiles. Same-turn duplicate tool items
+ * already rendered in Markdown text are deduplicated across steps in the turn.
  */
 export function createSessionGallery(
   messages: Accessor<readonly SessionMessageInfo[]>,
@@ -92,7 +97,12 @@ export function createSessionGallery(
     }
     return createMemo(() => collectSessionMedia([message], location(), mentioned, files.localServer))
   })
-  const items = () => media().flatMap((memo) => memo())
+  const items = () =>
+    deduplicateTurnMedia(
+      messages(),
+      media().map((memo) => memo()),
+      files.localServer,
+    )
   return createMemo<readonly MediaItem[]>((previous) => keepMediaItems(previous, items()), [])
 }
 
@@ -109,5 +119,5 @@ export function galleryMessages(
   )
 }
 
-/** Whether a gallery item lies under part `part` of message `id`: a `text:<n>`'s videos, a `tool:<id>`'s files, `file`s. */
+/** Whether a gallery item lies under part `part` of message `id`: a `text:<n>`'s images/videos, a `tool:<id>`'s files, `file`s. */
 export const inPart = (id: string, part: string) => (item: MediaItem) => item.id.startsWith(`${id}:${part}:`)

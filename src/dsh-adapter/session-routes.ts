@@ -5,7 +5,7 @@
  */
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -19,6 +19,10 @@ import {
   safeTry,
   tryParseRawArgs,
 } from '../bridge/adaptive-schema.ts'
+import {
+  readBridgeMutationSeq,
+  readBridgeStepTelemetry,
+} from '../bridge/cordis-store.ts'
 import {
   normalizeSlashCommandName,
   OFF_HIDDEN_PROVIDERS,
@@ -98,13 +102,17 @@ interface StepStreamTracker {
   readonly assistantMessageID: string
   readonly turn: number
   readonly step: number
-  readonly startedAt: number
+  startedAt: number
+  firstTokenAt?: number
+  streamedAt?: number
+  completedAt?: number
   agent: string
   model: ModelRefWire
   startedEmitted: boolean
   firstTokenEmitted: boolean
   streamedEmitted: boolean
   endedEmitted: boolean
+  hasAuthoritativeUsage: boolean
   nextOrdinal: number
   reasoningOrdinal?: number
   reasoningStarted: boolean
@@ -198,6 +206,29 @@ const ZERO_TOKENS: TokenUsageWire = {
   cache: { read: 0, write: 0 },
 }
 
+const READ_INSPECTION_TOOLS = /^(?:read|fs_read|read_file|view|view_file|file_read)$/i
+const PRESENTATION_IMAGE_TOOLS = /^(?:present|document_render)$/i
+const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/iu
+
+const PACKAGE_RUNTIME_VERSION: string = (() => {
+  for (const relPath of ['../package.json', '../../package.json']) {
+    try {
+      const raw = readFileSync(new URL(relPath, import.meta.url), 'utf8')
+      const parsed = JSON.parse(raw) as { name?: unknown; version?: unknown }
+      if (
+        parsed.name === '@local/dsh-opencode-tui' &&
+        typeof parsed.version === 'string' &&
+        parsed.version.trim().length > 0
+      ) {
+        return parsed.version.trim()
+      }
+    } catch {
+      // Try next candidate path across bundled dist/index.js and source tree.
+    }
+  }
+  return '0.9.1'
+})()
+
 const FAST_CONTROL_SLASH_COMMANDS: ReadonlySet<string> = new Set([
   'compact',
   'plan',
@@ -286,6 +317,10 @@ function normalizeOpenCodeToolName(rawToolName: string): string {
     case 'exec_command':
       return 'shell'
     case 'read_file':
+    case 'fs_read':
+    case 'view':
+    case 'view_file':
+    case 'file_read':
     case 'read':
       return 'read'
     case 'write_file':
@@ -413,33 +448,35 @@ function extractToolMetadata(normalizedToolName: string, card: NormalizedToolCar
   return meta
 }
 
+/**
+ * Fallback single-step context occupancy when a step lacks per-step `BridgeStepTelemetry.usage`.
+ * NEVER reads session-cumulative `meter.usage` (`projections.tokenUsage`), and sets `output: 0, reasoning: 0`
+ * so fallback steps never inflate `SessionTurn.tokensPerSecond` or exceed single-step context occupancy.
+ */
 function buildTokensFromBridge(shared: DshAdapterSharedContext, stepTokenTotal?: number): TokenUsageWire {
   const meter = shared.bridge.state.contextMeter
-  if (meter?.usage) {
+  if (meter && meter.totalTokens > 0 && meter.pressureSource !== 'usage') {
+    const total = Math.max(0, Math.trunc(meter.totalTokens))
+    const rawCacheRead = Math.max(0, Math.trunc(meter.cachedTokens ?? 0))
+    const cacheRead = rawCacheRead > 0 && rawCacheRead <= total ? rawCacheRead : 0
     return {
-      input: Math.max(0, Math.trunc(meter.usage.uncachedInputTokens || 0)),
-      output: Math.max(0, Math.trunc(meter.usage.outputTokens || 0)),
-      reasoning: 0,
-      cache: {
-        read: Math.max(0, Math.trunc(meter.usage.cacheReadTokens || 0)),
-        write: Math.max(0, Math.trunc(meter.usage.cacheWriteTokens || 0)),
-      },
-    }
-  }
-  if (meter && meter.totalTokens > 0) {
-    const input = Math.max(0, Math.trunc(meter.inputTokens ?? meter.totalTokens))
-    const output = Math.max(0, Math.trunc(meter.outputTokens ?? 0))
-    const cacheRead = Math.max(0, Math.trunc(meter.cachedTokens ?? 0))
-    return {
-      input: Math.max(0, input - cacheRead),
-      output,
+      input: Math.max(0, total - cacheRead),
+      output: 0,
       reasoning: 0,
       cache: { read: cacheRead, write: 0 },
     }
   }
   if (typeof stepTokenTotal === 'number' && stepTokenTotal > 0) {
     return {
-      input: Math.trunc(stepTokenTotal),
+      input: Math.max(0, Math.trunc(stepTokenTotal)),
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    }
+  }
+  if (meter && meter.totalTokens > 0) {
+    return {
+      input: Math.max(0, Math.trunc(meter.totalTokens)),
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
@@ -452,6 +489,17 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
   const ledgersByWireId = new Map<string, SessionLedger>()
   const fallbackWireAliasByDshId = new Map<string, string>()
   const fallbackDshIdByWireAlias = new Map<string, string>()
+  const stagedInlineFiles = new Set<string>()
+  const cleanupStagedInlineFiles = (): void => {
+    for (const p of stagedInlineFiles) {
+      try {
+        rmSync(p, { force: true })
+      } catch {
+        // Ignore already-removed temporary attachment files.
+      }
+    }
+    stagedInlineFiles.clear()
+  }
   let initialFreshSessionClaimed = false
   let syncingPromise: Promise<void> | null = null
 
@@ -559,9 +607,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       ...(seed?.projectID ? { projectID: seed.projectID } : {}),
       agent: seed?.agent ?? currentBridgeAgentId(),
       model: seed?.model ?? currentBridgeModelRef(),
-      explicitVariant: seed?.explicitVariant !== undefined
-        ? seed.explicitVariant
-        : (seed?.model?.variant ?? null),
+      explicitVariant: seed?.explicitVariant ?? null,
       createdAt: seed?.createdAt ?? now,
       updatedAt: seed?.updatedAt ?? now,
       archivedAt: seed?.archivedAt,
@@ -679,9 +725,9 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       ...(step.tokens ? { tokens: step.tokens } : {}),
       time: {
         created: step.startedAt,
-        ...(step.firstTokenEmitted ? { firstToken: step.startedAt } : {}),
-        ...(step.streamedEmitted ? { streamed: Date.now() } : {}),
-        ...(step.endedEmitted ? { completed: Date.now() } : {}),
+        ...(step.firstTokenAt !== undefined ? { firstToken: step.firstTokenAt } : {}),
+        ...(step.streamedAt !== undefined ? { streamed: step.streamedAt } : {}),
+        ...(step.completedAt !== undefined ? { completed: step.completedAt } : {}),
       },
     }
   }
@@ -722,7 +768,67 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     }
   }
 
-  const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/iu
+  const resolveLocalImageCandidatePath = (rawValue: string): string | undefined => {
+    const trimmed = rawValue.trim()
+    if (!trimmed) return undefined
+    let candidate = trimmed
+    if (candidate.startsWith('file://')) {
+      try {
+        candidate = decodeURIComponent(new URL(candidate).pathname)
+      } catch {
+        return undefined
+      }
+    } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(candidate)) {
+      return undefined
+    }
+    const homeDir = process.env.HOME || os.homedir()
+    if (candidate === '~') {
+      candidate = homeDir
+    } else if (candidate.startsWith('~/') || candidate.startsWith('~\\')) {
+      candidate = path.join(homeDir, candidate.slice(2))
+    }
+    const baseDir = shared.bridge.state.cwd || shared.cwd
+    const abs = path.resolve(baseDir, candidate)
+    return IMAGE_FILE_EXT_RE.test(abs) ? abs : undefined
+  }
+
+  const extractPresentationImagePaths = (normalizedInput: Record<string, unknown>): string[] => {
+    const seen = new Set<string>()
+    const resolvedPaths: string[] = []
+    const pushCandidate = (raw: unknown): void => {
+      if (typeof raw === 'string') {
+        const abs = resolveLocalImageCandidatePath(raw)
+        if (abs && !seen.has(abs)) {
+          seen.add(abs)
+          resolvedPaths.push(abs)
+        }
+        return
+      }
+      if (isPlainRecord(raw)) {
+        for (const key of ['path', 'filePath', 'file_path', 'file', 'output_path', 'image_path', 'uri']) {
+          if (typeof raw[key] === 'string') {
+            pushCandidate(raw[key])
+          }
+        }
+      }
+    }
+    if (Array.isArray(normalizedInput.files)) {
+      for (const entry of normalizedInput.files) pushCandidate(entry)
+    }
+    if (Array.isArray(normalizedInput.paths)) {
+      for (const entry of normalizedInput.paths) pushCandidate(entry)
+    }
+    for (const scalar of [
+      normalizedInput.filePath,
+      normalizedInput.path,
+      normalizedInput.file_path,
+      normalizedInput.output_path,
+      normalizedInput.image_path,
+    ]) {
+      pushCandidate(scalar)
+    }
+    return resolvedPaths
+  }
 
   const buildToolSuccessContent = async (
     normalizedToolName: string,
@@ -735,42 +841,64 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     if (textBody.length > 0) {
       items.push({ type: 'text', text: textBody })
     }
+
+    const isReadInspection =
+      READ_INSPECTION_TOOLS.test(card.toolName.trim())
+      || READ_INSPECTION_TOOLS.test(normalizedToolName.trim())
+    if (isReadInspection) {
+      if (items.length === 0) {
+        items.push({ type: 'text', text: `已完成 ${card.toolName}` })
+      }
+      return items as [ToolContentWire, ...ToolContentWire[]]
+    }
+
+    const seenUris = new Set<string>()
+    const seenHostPaths = new Set<string>()
+
     for (const img of card.images ?? []) {
       const filePart = await registerImageMedia(img)
-      if (filePart) items.push(filePart)
+      if (filePart?.uri && !seenUris.has(filePart.uri)) {
+        seenUris.add(filePart.uri)
+        if (img.hostPath) seenHostPaths.add(path.resolve(img.hostPath))
+        items.push(filePart)
+      }
     }
+
     for (const deliv of matchingDeliverables) {
+      const delivAbs = deliv.hostPath || (deliv.path ? path.resolve(shared.bridge.state.cwd || shared.cwd, deliv.path) : undefined)
+      if (delivAbs && seenHostPaths.has(path.resolve(delivAbs))) continue
       const filePart = await registerDeliverableMedia(deliv)
-      if (filePart) items.push(filePart)
+      if (filePart?.uri && !seenUris.has(filePart.uri)) {
+        seenUris.add(filePart.uri)
+        if (delivAbs) seenHostPaths.add(path.resolve(delivAbs))
+        items.push(filePart)
+      }
     }
+
     if (
-      !items.some(it => it.type === 'file')
-      && (normalizedToolName === 'read' || card.toolName === 'document_render' || card.toolName === 'present')
+      PRESENTATION_IMAGE_TOOLS.test(card.toolName.trim())
+      || PRESENTATION_IMAGE_TOOLS.test(normalizedToolName.trim())
     ) {
-      const candidatePath = [
-        normalizedInput.filePath,
-        normalizedInput.path,
-        normalizedInput.file_path,
-        normalizedInput.output_path,
-        normalizedInput.image_path,
-      ].find((v): v is string => typeof v === 'string' && v.trim().length > 0 && IMAGE_FILE_EXT_RE.test(v.trim()))
-      if (candidatePath) {
-        const baseDir = shared.bridge.state.cwd || shared.cwd
-        const abs = path.resolve(baseDir, candidatePath.trim())
-        if (existsSync(abs)) {
-          const mime = inferMimeFromPath(abs, 'image/png')
-          const hash = await shared.media.registerFilePath(abs, mime)
-          if (hash) {
-            items.push({
-              type: 'file',
-              uri: `media:${hash}`,
-              mime,
-              name: path.basename(abs),
-            })
-          }
+      const candidateAbsPaths = extractPresentationImagePaths(normalizedInput)
+      for (const abs of candidateAbsPaths) {
+        if (seenHostPaths.has(abs) || !existsSync(abs)) continue
+        const mime = inferMimeFromPath(abs, 'image/png')
+        const hash = await shared.media.registerFilePath(abs, mime)
+        if (!hash) continue
+        const uri = `media:${hash}`
+        seenHostPaths.add(abs)
+        if (!seenUris.has(uri)) {
+          seenUris.add(uri)
+          items.push({
+            type: 'file',
+            uri,
+            mime,
+            name: path.basename(abs),
+          })
         }
       }
     }
+
     if (items.length === 0) {
       items.push({ type: 'text', text: `已完成 ${card.toolName}` })
     }
@@ -815,9 +943,16 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     }
   }
 
-  const emitSse = (type: string, data: Record<string, unknown>, explicitEventId?: string): { id: string; created: number } => {
+  const emitSse = (
+    type: string,
+    data: Record<string, unknown>,
+    explicitEventId?: string,
+    explicitCreated?: number,
+  ): { id: string; created: number } => {
     const id = explicitEventId ?? mintEventId()
-    const created = Date.now()
+    const created = typeof explicitCreated === 'number' && Number.isFinite(explicitCreated) && explicitCreated > 0
+      ? explicitCreated
+      : Date.now()
     const loc = shared.location()
     const eventObj: Record<string, unknown> = {
       id,
@@ -854,6 +989,39 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     }
     shared.sse.emit(eventObj)
     return { id, created }
+  }
+
+  const syncTrackerTelemetryFromBridge = (tracker: StepStreamTracker, stepTokenTotal?: number): void => {
+    const telemetry = readBridgeStepTelemetry(shared.bridge, tracker.turn, tracker.step)
+    if (telemetry) {
+      if (telemetry.startedAt !== undefined && telemetry.startedAt > 0) {
+        if (!tracker.startedEmitted || telemetry.startedAt < tracker.startedAt) {
+          tracker.startedAt = telemetry.startedAt
+        }
+      }
+      if (telemetry.firstTokenAt !== undefined && telemetry.firstTokenAt > 0 && tracker.firstTokenAt === undefined) {
+        tracker.firstTokenAt = telemetry.firstTokenAt
+      }
+      if (telemetry.streamedAt !== undefined && telemetry.streamedAt > 0 && tracker.streamedAt === undefined) {
+        tracker.streamedAt = telemetry.streamedAt
+      }
+      if (telemetry.usage) {
+        tracker.tokens = {
+          input: telemetry.usage.input,
+          output: telemetry.usage.output,
+          reasoning: telemetry.usage.reasoning,
+          cache: {
+            read: telemetry.usage.cacheRead,
+            write: telemetry.usage.cacheWrite,
+          },
+        }
+        tracker.hasAuthoritativeUsage = true
+        return
+      }
+    }
+    if (stepTokenTotal !== undefined && stepTokenTotal > 0 && !tracker.hasAuthoritativeUsage && tracker.tokens === undefined) {
+      tracker.tokens = buildTokensFromBridge(shared, stepTokenTotal)
+    }
   }
 
   /**
@@ -918,13 +1086,19 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           title: childLedger.title,
           agent: childLedger.agent,
           model: childLedger.model,
-          version: '0.9.0',
+          version: PACKAGE_RUNTIME_VERSION,
         })
       }
     }
 
-    const bridgeRunning = st.agentStatus === 'running'
-      || st.transcript.some(it => it?.kind === 'assistant' && it.streaming)
+    const streamingStepKeys = new Set<string>()
+    for (const item of st.transcript) {
+      if (item?.kind === 'assistant' && item.streaming) {
+        streamingStepKeys.add(`turn:${item.turn}:step:${item.step}`)
+      }
+    }
+
+    const bridgeRunning = st.agentStatus === 'running' || streamingStepKeys.size > 0
 
     if (bridgeRunning && !ledger.isExecuting) {
       ledger.isExecuting = true
@@ -960,19 +1134,21 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     ): StepStreamTracker => {
       const stepKey = `turn:${turn}:step:${step}`
       let tracker = ledger.stepsByKey.get(stepKey)
+      const initialTelemetry = readBridgeStepTelemetry(shared.bridge, turn, step)
       if (!tracker) {
         tracker = {
           stepKey,
           assistantMessageID: mintMessageId(),
           turn,
           step,
-          startedAt: Date.now(),
+          startedAt: initialTelemetry?.startedAt ?? Date.now(),
           agent: ledger.agent,
           model: ledger.model,
           startedEmitted: false,
           firstTokenEmitted: false,
           streamedEmitted: false,
           endedEmitted: false,
+          hasAuthoritativeUsage: false,
           nextOrdinal: 0,
           reasoningStarted: false,
           reasoningEnded: false,
@@ -992,17 +1168,23 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         if (assistantItem?.messageId) tracker.dshMessageId = assistantItem.messageId
         if (assistantItem?.seq !== undefined) tracker.seq = assistantItem.seq
       }
+      syncTrackerTelemetryFromBridge(tracker, assistantItem?.tokenTotal)
       if (!tracker.startedEmitted) {
         tracker.startedEmitted = true
         upsertLedgerMessage(ledger, buildAssistantMessageObject(tracker), tracker.seq)
         if (emitEvents) {
-          emitSse('session.step.started', {
-            sessionID: wireSessionId,
-            assistantMessageID: tracker.assistantMessageID,
-            agent: tracker.agent,
-            model: tracker.model,
-            started: tracker.startedAt,
-          })
+          emitSse(
+            'session.step.started',
+            {
+              sessionID: wireSessionId,
+              assistantMessageID: tracker.assistantMessageID,
+              agent: tracker.agent,
+              model: tracker.model,
+              started: tracker.startedAt,
+            },
+            undefined,
+            tracker.startedAt,
+          )
         }
       }
       return tracker
@@ -1046,6 +1228,23 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
               ledger.messageSeqById.set(msgId, item.seq)
             }
           } else {
+            if (!emitEvents && item.mode !== 'steer' && ledger.messages.length > 0) {
+              const prevMsg = ledger.messages[ledger.messages.length - 1]
+              if (prevMsg && prevMsg.type === 'assistant') {
+                const prevTime = isPlainRecord(prevMsg.time) ? prevMsg.time : {}
+                const idleTs = typeof prevTime.completed === 'number'
+                  ? prevTime.completed
+                  : (typeof prevTime.streamed === 'number'
+                    ? prevTime.streamed
+                    : (typeof prevTime.created === 'number' ? prevTime.created : (item.timestamp || Date.now())))
+                upsertLedgerMessage(ledger, {
+                  id: messageIdFromEventId(mintEventId()),
+                  type: 'idle',
+                  outcome: 'succeeded',
+                  time: { created: idleTs },
+                })
+              }
+            }
             msgId = mintMessageId()
             ledger.userItemToMsgId.set(item.id, msgId)
             const files: Array<Record<string, unknown>> = []
@@ -1100,17 +1299,30 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           && item.text.length === existingTracker.emittedTextLen
           && item.reasoning.length === existingTracker.emittedReasoningLen
         ) {
-          continue
+          const lateTelemetry = readBridgeStepTelemetry(shared.bridge, item.turn, item.step)
+          if (existingTracker.hasAuthoritativeUsage || !lateTelemetry?.usage) {
+            continue
+          }
         }
         const tracker = ensureStepTracker(item.turn, item.step, item)
 
         if (!tracker.firstTokenEmitted && (item.reasoning.length > 0 || item.text.length > 0)) {
-          tracker.firstTokenEmitted = true
-          if (emitEvents) {
-            emitSse('session.step.first-token', {
-              sessionID: wireSessionId,
-              assistantMessageID: tracker.assistantMessageID,
-            })
+          if (tracker.firstTokenAt === undefined && emitEvents && item.streaming) {
+            tracker.firstTokenAt = Date.now()
+          }
+          if (tracker.firstTokenAt !== undefined) {
+            tracker.firstTokenEmitted = true
+            if (emitEvents) {
+              emitSse(
+                'session.step.first-token',
+                {
+                  sessionID: wireSessionId,
+                  assistantMessageID: tracker.assistantMessageID,
+                },
+                undefined,
+                tracker.firstTokenAt,
+              )
+            }
           }
         }
 
@@ -1118,7 +1330,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         if (item.reasoning.length > 0) {
           if (!tracker.reasoningStarted) {
             tracker.reasoningStarted = true
-            tracker.reasoningCreatedAt = Date.now()
+            tracker.reasoningCreatedAt = tracker.firstTokenAt ?? tracker.startedAt
             tracker.reasoningOrdinal = tracker.nextOrdinal++
             tracker.partOrder.push({ kind: 'reasoning' })
             if (emitEvents) {
@@ -1144,7 +1356,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           }
           if ((!item.streaming || item.text.length > 0) && !tracker.reasoningEnded) {
             tracker.reasoningEnded = true
-            tracker.reasoningCompletedAt = Date.now()
+            tracker.reasoningCompletedAt = tracker.streamedAt ?? Date.now()
             tracker.reasoningText = item.reasoning
             if (emitEvents) {
               emitSse('session.reasoning.ended', {
@@ -1198,23 +1410,43 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           }
         }
 
-        if (item.tokenTotal !== undefined && item.tokenTotal > 0) {
-          tracker.tokens = buildTokensFromBridge(shared, item.tokenTotal)
+        if (!item.streaming && !tracker.streamedEmitted) {
+          tracker.streamedAt = tracker.streamedAt ?? Date.now()
+          tracker.streamedEmitted = true
+          if (emitEvents) {
+            emitSse(
+              'session.step.streamed',
+              {
+                sessionID: wireSessionId,
+                assistantMessageID: tracker.assistantMessageID,
+              },
+              undefined,
+              tracker.streamedAt,
+            )
+          }
         }
+
+        syncTrackerTelemetryFromBridge(tracker, item.tokenTotal)
         upsertLedgerMessage(ledger, buildAssistantMessageObject(tracker), tracker.seq)
         continue
       }
 
       if (item.kind === 'tool') {
         const card = item.card
+        const normalizedName = normalizeOpenCodeToolName(card.toolName)
+        const isReadTool =
+          READ_INSPECTION_TOOLS.test(card.toolName.trim())
+          || READ_INSPECTION_TOOLS.test(normalizedName.trim())
         const existingTool = ledger.stepsByKey.get(`turn:${card.turn}:step:${card.step}`)?.tools.get(card.callId)
-        const cardHasHydratedImage = (card.images?.some(im => !im.offloaded && Boolean(im.pngBytes?.byteLength || im.hostPath)) ?? false)
-          || ((deliverablesByCallId.get(card.callId)?.some(d => d.isImage)) ?? false)
-        const toolHasRegisteredFile = existingTool?.content.some(c => c.type === 'file') ?? false
+        const hydratedCardImageCount = isReadTool
+          ? 0
+          : (card.images?.filter(im => !im.offloaded && Boolean(im.pngBytes?.byteLength || im.hostPath)).length ?? 0)
+            + (deliverablesByCallId.get(card.callId)?.filter(d => d.isImage).length ?? 0)
+        const existingRegisteredFileCount = existingTool?.content.filter(c => c.type === 'file').length ?? 0
         if (
           existingTool !== undefined
           && (
-            (card.status === 'completed' && existingTool.terminalStatus === 'completed' && (!cardHasHydratedImage || toolHasRegisteredFile))
+            (card.status === 'completed' && existingTool.terminalStatus === 'completed' && hydratedCardImageCount <= existingRegisteredFileCount)
             || (card.status === 'error' && existingTool.terminalStatus === 'error')
           )
         ) {
@@ -1222,17 +1454,27 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         }
         const tracker = ensureStepTracker(card.turn, card.step)
         if (!tracker.firstTokenEmitted) {
-          tracker.firstTokenEmitted = true
-          if (emitEvents) {
-            emitSse('session.step.first-token', {
-              sessionID: wireSessionId,
-              assistantMessageID: tracker.assistantMessageID,
-            })
+          if (tracker.firstTokenAt === undefined && emitEvents && card.status === 'streaming-args') {
+            tracker.firstTokenAt = Date.now()
+          }
+          if (tracker.firstTokenAt !== undefined) {
+            tracker.firstTokenEmitted = true
+            if (emitEvents) {
+              emitSse(
+                'session.step.first-token',
+                {
+                  sessionID: wireSessionId,
+                  assistantMessageID: tracker.assistantMessageID,
+                },
+                undefined,
+                tracker.firstTokenAt,
+              )
+            }
           }
         }
         if (tracker.reasoningStarted && !tracker.reasoningEnded) {
           tracker.reasoningEnded = true
-          tracker.reasoningCompletedAt = Date.now()
+          tracker.reasoningCompletedAt = tracker.streamedAt ?? Date.now()
           if (emitEvents) {
             emitSse('session.reasoning.ended', {
               sessionID: wireSessionId,
@@ -1243,7 +1485,6 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           }
         }
 
-        const normalizedName = normalizeOpenCodeToolName(card.toolName)
         let tool = tracker.tools.get(card.callId)
         if (!tool) {
           tool = {
@@ -1256,7 +1497,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             lastProgressJson: '',
             normalizedInput: {},
             content: [{ type: 'text', text: '' }],
-            createdAt: Date.now(),
+            createdAt: tracker.streamedAt ?? tracker.startedAt,
           }
           tracker.tools.set(card.callId, tool)
           tracker.partOrder.push({ kind: 'tool', callId: card.callId })
@@ -1309,7 +1550,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
           if (!tool.calledEmitted) {
             tool.calledEmitted = true
-            tool.ranAt = Date.now()
+            tool.ranAt = emitEvents ? Date.now() : (tracker.streamedAt ?? tracker.startedAt)
             if (emitEvents) {
               emitSse('session.tool.called', {
                 sessionID: wireSessionId,
@@ -1340,16 +1581,18 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             card.status === 'completed'
             && (
               tool.terminalStatus !== 'completed'
-              || (cardHasHydratedImage && !tool.content.some(c => c.type === 'file'))
+              || hydratedCardImageCount > existingRegisteredFileCount
             )
           ) {
             const matchingDeliverables = deliverablesByCallId.get(card.callId) ?? []
             const content = await buildToolSuccessContent(tool.name, tool.normalizedInput, card, matchingDeliverables)
+            const nextFileCount = content.filter(c => c.type === 'file').length
+            const shouldEmitSuccess = tool.terminalStatus !== 'completed' || nextFileCount > existingRegisteredFileCount
             tool.terminalStatus = 'completed'
             tool.content = content
             tool.metadata = meta
-            tool.completedAt = tool.completedAt ?? Date.now()
-            if (emitEvents) {
+            tool.completedAt = tool.completedAt ?? (emitEvents ? Date.now() : (tracker.streamedAt ?? tracker.startedAt))
+            if (emitEvents && shouldEmitSuccess) {
               emitSse('session.tool.success', {
                 sessionID: wireSessionId,
                 assistantMessageID: tracker.assistantMessageID,
@@ -1364,7 +1607,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             tool.terminalStatus = 'error'
             tool.error = { type: 'tool_error', message: errMessage }
             tool.metadata = meta
-            tool.completedAt = Date.now()
+            tool.completedAt = emitEvents ? Date.now() : (tracker.streamedAt ?? tracker.startedAt)
             if (emitEvents) {
               emitSse('session.tool.failed', {
                 sessionID: wireSessionId,
@@ -1428,21 +1671,50 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       }
     }
 
+    // Precompute max `(turn, step)` once in O(S) so step finalization never scans O(S^2)
+    let maxStepTurn = -1
+    let maxStepNum = -1
+    for (const tr of ledger.stepsByKey.values()) {
+      if (tr.turn > maxStepTurn || (tr.turn === maxStepTurn && tr.step > maxStepNum)) {
+        maxStepTurn = tr.turn
+        maxStepNum = tr.step
+      }
+    }
+
     // Finalize any steps whose assistant message is no longer streaming and whose tools have all settled
     for (const tracker of ledger.stepsByKey.values()) {
       if (tracker.endedEmitted) continue
-      const assistantStillStreaming = st.transcript.some(
-        it => it?.kind === 'assistant' && it.turn === tracker.turn && it.step === tracker.step && it.streaming,
-      )
-      const toolsStillActive = [...tracker.tools.values()].some(t => t.terminalStatus === undefined)
-      const newerStepExists = [...ledger.stepsByKey.values()].some(
-        other => other.turn > tracker.turn || (other.turn === tracker.turn && other.step > tracker.step),
-      )
+      const assistantStillStreaming = streamingStepKeys.has(tracker.stepKey)
+      let toolsStillActive = false
+      for (const t of tracker.tools.values()) {
+        if (t.terminalStatus === undefined) {
+          toolsStillActive = true
+          break
+        }
+      }
+      const newerStepExists =
+        tracker.turn < maxStepTurn
+        || (tracker.turn === maxStepTurn && tracker.step < maxStepNum)
 
       if (!assistantStillStreaming && !toolsStillActive && (!bridgeRunning || newerStepExists)) {
+        syncTrackerTelemetryFromBridge(tracker)
+        if (!tracker.firstTokenEmitted && tracker.firstTokenAt !== undefined) {
+          tracker.firstTokenEmitted = true
+          if (emitEvents) {
+            emitSse(
+              'session.step.first-token',
+              {
+                sessionID: wireSessionId,
+                assistantMessageID: tracker.assistantMessageID,
+              },
+              undefined,
+              tracker.firstTokenAt,
+            )
+          }
+        }
         if (tracker.reasoningStarted && !tracker.reasoningEnded) {
           tracker.reasoningEnded = true
-          tracker.reasoningCompletedAt = Date.now()
+          tracker.reasoningCompletedAt = tracker.streamedAt ?? Date.now()
           if (emitEvents) {
             emitSse('session.reasoning.ended', {
               sessionID: wireSessionId,
@@ -1464,30 +1736,48 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           }
         }
         if (!tracker.streamedEmitted) {
+          tracker.streamedAt = tracker.streamedAt ?? Date.now()
           tracker.streamedEmitted = true
           if (emitEvents) {
-            emitSse('session.step.streamed', {
-              sessionID: wireSessionId,
-              assistantMessageID: tracker.assistantMessageID,
-            })
+            emitSse(
+              'session.step.streamed',
+              {
+                sessionID: wireSessionId,
+                assistantMessageID: tracker.assistantMessageID,
+              },
+              undefined,
+              tracker.streamedAt,
+            )
           }
         }
+        let latestToolCompletedAt = tracker.streamedAt ?? tracker.startedAt
+        for (const t of tracker.tools.values()) {
+          if (t.completedAt !== undefined && t.completedAt > latestToolCompletedAt) {
+            latestToolCompletedAt = t.completedAt
+          }
+        }
+        tracker.completedAt = tracker.completedAt ?? (emitEvents ? Date.now() : latestToolCompletedAt)
         tracker.endedEmitted = true
         tracker.finish = tracker.tools.size > 0 && !tracker.textStarted ? 'tool-calls' : 'stop'
         const stepTokens = tracker.tokens ?? buildTokensFromBridge(shared)
         tracker.tokens = stepTokens
         ledger.tokens = stepTokens
-        ledger.updatedAt = Date.now()
+        ledger.updatedAt = tracker.completedAt
         upsertLedgerMessage(ledger, buildAssistantMessageObject(tracker), tracker.seq)
 
         if (emitEvents) {
-          emitSse('session.step.ended', {
-            sessionID: wireSessionId,
-            assistantMessageID: tracker.assistantMessageID,
-            finish: tracker.finish,
-            cost: 0,
-            tokens: stepTokens,
-          })
+          emitSse(
+            'session.step.ended',
+            {
+              sessionID: wireSessionId,
+              assistantMessageID: tracker.assistantMessageID,
+              finish: tracker.finish,
+              cost: 0,
+              tokens: stepTokens,
+            },
+            undefined,
+            tracker.completedAt,
+          )
           emitSse('session.usage.updated', {
             sessionID: wireSessionId,
             cost: 0,
@@ -1528,6 +1818,26 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             time: { created },
           })
         }
+      }
+    } else if (!emitEvents && !bridgeRunning && ledger.messages.length > 0) {
+      const tailMsg = ledger.messages[ledger.messages.length - 1]
+      if (tailMsg && tailMsg.type === 'assistant') {
+        const wasInterrupted = st.transcript.some(
+          it => it?.kind === 'assistant' && it.turn === st.activeTurn && it.interrupted === true,
+        )
+        const tailTime = isPlainRecord(tailMsg.time) ? tailMsg.time : {}
+        const idleTs = typeof tailTime.completed === 'number'
+          ? tailTime.completed
+          : (typeof tailTime.streamed === 'number'
+            ? tailTime.streamed
+            : (typeof tailTime.created === 'number' ? tailTime.created : Date.now()))
+        ledger.outcome = wasInterrupted ? 'interrupted' : 'succeeded'
+        upsertLedgerMessage(ledger, {
+          id: messageIdFromEventId(mintEventId()),
+          type: 'idle',
+          outcome: ledger.outcome,
+          time: { created: idleTs },
+        })
       }
     }
   }
@@ -1836,6 +2146,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     try {
       await mkdir(attachDir, { recursive: true })
       await writeFile(stagedPath, bytes)
+      stagedInlineFiles.add(stagedPath)
       return stagedPath
     } catch {
       return undefined
@@ -1884,7 +2195,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         }
       }
 
-      if (typeof f.uri === 'string' && f.uri.startsWith('media:')) {
+      if (typeof f.uri === 'string' && (f.uri.startsWith('media:') || /^http:\/\/dsh\.local\/api\/(?:experimental|dsh)\/media\//iu.test(f.uri))) {
         const existing = shared.media.get(f.uri)
         if (!existing && typeof f.data === 'string' && f.data.length > 0) {
           // Fall through to inline `f.data` decoding below when `media:` entry is not yet cached.
@@ -1911,9 +2222,12 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
               effectivePath = stagedPath
             }
           }
+          const fallbackHash = f.uri.startsWith('media:')
+            ? f.uri.slice('media:'.length)
+            : decodeURIComponent(f.uri.split('/media/')[1]?.split(/[?#]/u)[0] ?? '')
           const canonicalHash = existing.bytes.byteLength > 0
             ? shared.media.registerBuffer(existing.bytes, resolvedMime, effectivePath, effectiveName)
-            : f.uri.slice('media:'.length)
+            : ((existing as { readonly hash?: string }).hash ?? fallbackHash)
           wireFiles.push({
             ...(b64 ? { data: b64 } : {}),
             uri: `media:${canonicalHash}`,
@@ -2026,13 +2340,15 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
   const buildContextUsagePayload = (ledger: SessionLedger): Record<string, unknown> => {
     const meter = shared.bridge.state.contextMeter
     const limit = meter?.contextWindow ?? 128_000
-    const measured = meter?.totalTokens ?? (
+    const ledgerSingleStepSum =
       ledger.tokens.input
       + ledger.tokens.output
       + ledger.tokens.reasoning
       + ledger.tokens.cache.read
       + ledger.tokens.cache.write
-    )
+    const measured = ledgerSingleStepSum > 0
+      ? ledgerSingleStepSum
+      : (meter && meter.pressureSource !== 'usage' ? meter.totalTokens : 0)
     const sysTok = Math.max(0, Math.trunc(meter?.breakdown?.systemTokens ?? 0))
     const toolsTok = Math.max(0, Math.trunc(meter?.breakdown?.toolsTokens ?? 0))
     const msgTok = Math.max(0, Math.trunc(meter?.breakdown?.messageTokens ?? Math.max(0, measured - sysTok - toolsTok)))
@@ -2046,7 +2362,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       window: {
         measured: Math.max(0, Math.trunc(measured)),
         limit: Math.max(1, Math.trunc(limit)),
-        lastOutput: Math.max(0, Math.trunc(meter?.outputTokens ?? ledger.tokens.output)),
+        lastOutput: ledger.tokens.output,
         lastReasoning: ledger.tokens.reasoning,
         model: ledger.model,
       },
@@ -2546,12 +2862,14 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         offsetTokens += estTok
         return [part]
       })
-      const measuredPrompt = shared.bridge.state.contextMeter?.totalTokens ?? Math.max(ledger.tokens.input, offsetTokens)
+      const meter = shared.bridge.state.contextMeter
+      const measuredPrompt = (meter && meter.pressureSource !== 'usage' ? meter.totalTokens : undefined)
+        ?? Math.max(ledger.tokens.input + ledger.tokens.cache.read, offsetTokens)
       return jsonResponse({
         data: {
           sessionID: ledger.wireId,
           throughSeq: ledger.messages.length,
-          source: shared.bridge.state.contextMeter?.pressureSource === 'measured' ? 'live' : 'estimated',
+          source: meter?.pressureSource === 'measured' ? 'live' : 'estimated',
           model: ledger.model,
           measuredPrompt: Math.max(0, Math.trunc(measuredPrompt)),
           parts,
@@ -2700,8 +3018,12 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         if (skillId) {
           const targetDsh = resolveDshSessionId(wireId) || shared.bridge.state.sessionId
           preUnlockOfficeToolsForSession(targetDsh, `/${skillId}`, [skillId])
-          void shared.bridge.submitInput(`/${skillId}`).catch(() => undefined).finally(() => {
-            void queueBridgeSync(true)
+          setImmediate(() => {
+            void Promise.resolve(shared.bridge.submitInput(`/${skillId}`))
+              .catch(() => undefined)
+              .finally(() => {
+                void queueBridgeSync(true)
+              })
           })
         }
         return empty204()
@@ -2785,8 +3107,20 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         }
 
         if (isPlainRecord(body.model) && typeof body.model.providerID === 'string' && typeof body.model.id === 'string') {
-          const variant = typeof body.model.variant === 'string' ? body.model.variant : null
-          await shared.bridge.selectModel(body.model.providerID, body.model.id, variant)
+          const rawVariant = body.model.variant
+          const hasExplicitVariant = typeof rawVariant === 'string' && rawVariant.trim().length > 0
+          const variant = hasExplicitVariant ? rawVariant.trim() : null
+          const curProvider = shared.bridge.state.provider || ''
+          const curModel = shared.bridge.state.model || ''
+          const curEffort = shared.bridge.state.reasoningEffort ?? ''
+          const omittedOrEmptyVariant = rawVariant === undefined || (typeof rawVariant === 'string' && rawVariant.trim() === '')
+          const modelChanged =
+            body.model.providerID !== curProvider
+            || body.model.id !== curModel
+            || (!omittedOrEmptyVariant && (variant ?? '') !== curEffort)
+          if (modelChanged) {
+            await shared.bridge.selectModel(body.model.providerID, body.model.id, variant)
+          }
         }
 
         if (typeof body.title === 'string' && body.title.trim().length > 0) {
@@ -2814,7 +3148,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
               ...(explicitCreationVariant ? { variant: explicitCreationVariant } : {}),
             }
             : currentBridgeModelRef(),
-          explicitVariant: isPlainRecord(body.model) ? explicitCreationVariant : undefined,
+          explicitVariant: isPlainRecord(body.model) ? explicitCreationVariant : null,
         })
         if (isPlainRecord(body.metadata)) ledger.metadata = body.metadata
         if (Array.isArray(body.permissions)) ledger.permissions = body.permissions as Array<Record<string, unknown>>
@@ -2830,7 +3164,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           ...(ledger.title ? { title: ledger.title } : {}),
           agent: ledger.agent,
           model: ledger.model,
-          version: '0.9.0',
+          version: PACKAGE_RUNTIME_VERSION,
         })
 
         if (pathname === '/session') return jsonResponse(info)
@@ -2856,9 +3190,6 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       return jsonResponse({ data: activeMap })
     }
 
-    // Only match `/api/session/:sessionID...` from here down; delegate `/permission` and `/form`
-    // and `/shell` sub-routes if handled by T-07 (`POST /api/session/:id/shell` is owned by T-07,
-    // `/permission` & `/form` are owned by T-07/T-08!).
     if (!pathname.startsWith('/api/session/')) {
       return undefined
     }
@@ -2869,7 +3200,6 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     if (!wireSessionId || wireSessionId === 'active') return undefined
 
     const subRoute = segments.slice(1).join('/')
-    // Leave `permission`, `form`, and `shell` sub-routes to sibling handlers (`T-07` / `T-08`)
     if (
       segments[1] === 'permission'
       || segments[1] === 'form'
@@ -3018,35 +3348,39 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       const modelID = typeof modelPayload.id === 'string'
         ? modelPayload.id.trim()
         : (typeof modelPayload.modelID === 'string' ? modelPayload.modelID.trim() : shared.bridge.state.model)
-      const variant = typeof modelPayload.variant === 'string' && modelPayload.variant.trim().length > 0
-        ? modelPayload.variant.trim()
+      const rawVariant = modelPayload.variant
+      const omittedOrEmptyVariant =
+        rawVariant === undefined || (typeof rawVariant === 'string' && rawVariant.trim() === '')
+      const variant = typeof rawVariant === 'string' && rawVariant.trim().length > 0
+        ? rawVariant.trim()
         : undefined
 
       const ledger = ensureLedger(wireSessionId, dshSessionId)
       const previous = { ...ledger.model }
+      const curProvider = shared.bridge.state.provider || ''
+      const curModel = shared.bridge.state.model || ''
+      const curEffort = shared.bridge.state.reasoningEffort ?? ''
+      const nextEffort = variant ?? ''
+
+      // Contract 2.2: Omitted/empty variant (`undefined` or `""`) is non-mutating whenever provider & model already match bridge.state.
+      if (omittedOrEmptyVariant && providerID === curProvider && modelID === curModel) {
+        return empty204()
+      }
+
       const nextModel: ModelRefWire = {
         providerID,
         id: modelID,
         ...(variant ? { variant } : {}),
       }
-      const curProvider = shared.bridge.state.provider || ''
-      const curModel = shared.bridge.state.model || ''
-      const curEffort = shared.bridge.state.reasoningEffort ?? ''
-      const nextEffort = variant ?? ''
-      const implicitDefaultVariantUnchanged =
-        nextEffort === ''
-        && ledger.explicitVariant === null
-        && previous.providerID === providerID
-        && previous.id === modelID
       const ignoreOffVariant = OFF_HIDDEN_PROVIDERS.has(providerID) && nextEffort === '' && curEffort === 'off'
       const ledgerUnchanged =
         previous.providerID === providerID
         && previous.id === modelID
-        && ((previous.variant ?? '') === nextEffort || implicitDefaultVariantUnchanged)
+        && (previous.variant ?? '') === nextEffort
       const bridgeUnchanged =
         providerID === curProvider
         && modelID === curModel
-        && (ignoreOffVariant || nextEffort === curEffort || implicitDefaultVariantUnchanged)
+        && (ignoreOffVariant || nextEffort === curEffort)
       if (ledgerUnchanged && bridgeUnchanged) {
         return empty204()
       }
@@ -3305,21 +3639,37 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         }
       }
       if (isPlainRecord(body.model) && typeof body.model.providerID === 'string' && typeof body.model.id === 'string') {
-        const variant = typeof body.model.variant === 'string' ? body.model.variant : null
-        ledger.model = {
-          providerID: body.model.providerID,
-          id: body.model.id,
-          ...(variant ? { variant } : {}),
-        }
+        const rawVariant = body.model.variant
+        const omittedOrEmptyVariant =
+          rawVariant === undefined || (typeof rawVariant === 'string' && rawVariant.trim() === '')
+        const hasExplicitVariant = typeof rawVariant === 'string' && rawVariant.trim().length > 0
+        const variant = hasExplicitVariant ? rawVariant.trim() : null
         const curProvider = shared.bridge.state.provider || ''
         const curModel = shared.bridge.state.model || ''
         const curEffort = shared.bridge.state.reasoningEffort ?? ''
         const nextEffort = variant ?? ''
+        const providerAndModelMatch =
+          body.model.providerID === curProvider
+          && body.model.id === curModel
         const ignoreOffVariant = OFF_HIDDEN_PROVIDERS.has(body.model.providerID) && nextEffort === '' && curEffort === 'off'
+        // Contract 2.2: Omitted/empty variant (`undefined` or `""`) is non-mutating whenever provider & model already match bridge.state.
         const modelChanged =
-          body.model.providerID !== curProvider
-          || body.model.id !== curModel
-          || (!ignoreOffVariant && nextEffort !== curEffort)
+          !providerAndModelMatch
+          || (!omittedOrEmptyVariant && !ignoreOffVariant && nextEffort !== curEffort)
+        if (hasExplicitVariant) {
+          ledger.explicitVariant = variant
+          ledger.model = {
+            providerID: body.model.providerID,
+            id: body.model.id,
+            variant: variant!,
+          }
+        } else if (!providerAndModelMatch) {
+          ledger.explicitVariant = null
+          ledger.model = {
+            providerID: body.model.providerID,
+            id: body.model.id,
+          }
+        }
         if (modelChanged) {
           await shared.bridge.selectModel(body.model.providerID, body.model.id, variant)
         }
@@ -3394,13 +3744,24 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         ? 'steer'
         : 'followup'
 
+      // Yield onto `setImmediate(...)` so OpenTUI paints the cleared `<textarea>` and optimistic user bubble
+      // within a single 16 ms frame before agent execution starts.
       if (isSubagentSession && typeof shared.bridge.steerSubagent === 'function') {
-        void shared.bridge.steerSubagent(dshSessionId, outboundText).finally(() => {
-          void queueBridgeSync(true, true)
+        const steerFn = shared.bridge.steerSubagent
+        setImmediate(() => {
+          void Promise.resolve(steerFn(dshSessionId, outboundText))
+            .catch(() => undefined)
+            .finally(() => {
+              void queueBridgeSync(true, true)
+            })
         })
       } else {
-        void shared.bridge.submitInput(outboundText, dshMode).finally(() => {
-          void queueBridgeSync(true, true)
+        setImmediate(() => {
+          void Promise.resolve(shared.bridge.submitInput(outboundText, dshMode))
+            .catch(() => undefined)
+            .finally(() => {
+              void queueBridgeSync(true, true)
+            })
         })
       }
 
@@ -3435,8 +3796,13 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         evtId,
       )
       if (text.trim().length > 0) {
-        void shared.bridge.submitInput(text, delivery === 'steer' ? 'steer' : 'followup').finally(() => {
-          void queueBridgeSync(true)
+        const synthMode = delivery === 'steer' ? 'steer' : 'followup'
+        setImmediate(() => {
+          void Promise.resolve(shared.bridge.submitInput(text, synthMode))
+            .catch(() => undefined)
+            .finally(() => {
+              void queueBridgeSync(true)
+            })
         })
       }
       return jsonResponse({
@@ -3545,8 +3911,12 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         const dshMode: 'followup' | 'steer' = delivery === 'steer' && shared.bridge.state.agentStatus === 'running'
           ? 'steer'
           : 'followup'
-        void shared.bridge.submitInput(slashLine, dshMode).catch(() => undefined).finally(() => {
-          void queueBridgeSync(true)
+        setImmediate(() => {
+          void Promise.resolve(shared.bridge.submitInput(slashLine, dshMode))
+            .catch(() => undefined)
+            .finally(() => {
+              void queueBridgeSync(true)
+            })
         })
         return empty204()
       }
@@ -3720,7 +4090,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         title: forkedLedger.title,
         agent: forkedLedger.agent,
         model: forkedLedger.model,
-        version: '0.9.0',
+        version: PACKAGE_RUNTIME_VERSION,
       })
       if (boundaryObj) {
         emitSse('session.forked', {
@@ -4059,10 +4429,13 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
               } else if (cType === 'block-end' && isPlainRecord(chunk.block) && chunk.block.type === 'text' && typeof chunk.block.text === 'string' && accText.length === 0) {
                 accText = chunk.block.text
               } else if (cType === 'usage' && isPlainRecord(chunk.usage)) {
+                const totalOut = Math.max(0, Math.trunc(Number(chunk.usage.outputTokens ?? 0) || 0))
+                const rawReason = Math.max(0, Math.trunc(Number(chunk.usage.reasoningTokens ?? 0) || 0))
+                const reasTok = rawReason > 0 ? Math.min(totalOut, rawReason) : 0
                 streamTokens = {
                   input: Math.max(0, Math.trunc(Number(chunk.usage.inputTokens ?? 0) || 0)),
-                  output: Math.max(0, Math.trunc(Number(chunk.usage.outputTokens ?? 0) || 0)),
-                  reasoning: Math.max(0, Math.trunc(Number(chunk.usage.reasoningTokens ?? 0) || 0)),
+                  output: Math.max(0, totalOut - reasTok),
+                  reasoning: reasTok,
                   cache: {
                     read: Math.max(0, Math.trunc(Number(chunk.usage.cacheReadTokens ?? 0) || 0)),
                     write: Math.max(0, Math.trunc(Number(chunk.usage.cacheWriteTokens ?? 0) || 0)),
@@ -4411,6 +4784,8 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
   const attachBridgeSync = (): (() => void) => {
     let disposed = false
     let lastAgentStatus = shared.bridge.state.agentStatus
+    process.once('exit', cleanupStagedInlineFiles)
+    let lastObservedMutationSeq = readBridgeMutationSeq(shared.bridge)
     // Hydrate current bridge state once silently before live incremental event emission begins
     void queueBridgeSync(false, true)
 
@@ -4431,17 +4806,31 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         void st.transcript.length
         for (const item of st.transcript) {
           if (!item) continue
-          if (item.kind === 'assistant') {
+          if (item.kind === 'user') {
+            void item.text
+            void item.images?.length
+          } else if (item.kind === 'assistant') {
             void item.text
             void item.reasoning
             void item.streaming
             void item.interrupted
             void item.tokenTotal
+            void item.images?.length
           } else if (item.kind === 'tool') {
             void item.card.status
             void item.card.rawArguments
             void item.card.fallbackText
             void item.card.errorReason
+            void item.card.images?.length
+            if (item.card.images) {
+              for (const im of item.card.images) {
+                void im.hostPath
+                void im.pngBytes
+                void im.offloaded
+              }
+            }
+          } else if (item.kind === 'deliverables') {
+            void item.files.length
           }
         }
         void st.fleet?.subagents.length
@@ -4449,15 +4838,19 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         const statusNow = st.agentStatus
         const transitionedToIdle = lastAgentStatus === 'running' && statusNow !== 'running'
         lastAgentStatus = statusNow
+        lastObservedMutationSeq = readBridgeMutationSeq(shared.bridge)
         void queueBridgeSync(true, transitionedToIdle)
       })
       return dispose
     })
 
-    // 2. Lightweight unref'd poll fallback so plain non-Solid mock `CordisTuiBridge` harnesses
-    // in headless tests also emit full incremental SSE streams automatically.
+    // 2. Lightweight unref'd poll fallback gated on `readBridgeMutationSeq(shared.bridge)` (`O(1)` skip when idle/unchanged,
+    // while plain non-Solid mock bridges with `seq === 0` continue to sync automatically).
     const pollTimer = setInterval(() => {
       if (disposed) return
+      const seq = readBridgeMutationSeq(shared.bridge)
+      if (seq > 0 && seq === lastObservedMutationSeq) return
+      lastObservedMutationSeq = seq
       void queueBridgeSync(true, false)
     }, 48)
     if (typeof (pollTimer as { unref?: () => void }).unref === 'function') {
@@ -4477,6 +4870,15 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       } catch {
         // Ignore root disposal errors
       }
+      process.off('exit', cleanupStagedInlineFiles)
+      for (const p of stagedInlineFiles) {
+        try {
+          rmSync(p, { force: true })
+        } catch {
+          // Ignore already-removed temporary attachment files.
+        }
+      }
+      stagedInlineFiles.clear()
     }
   }
 

@@ -7,8 +7,10 @@
  */
 import { Buffer } from 'node:buffer'
 import { spawn, type ChildProcess } from 'node:child_process'
+import { existsSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type {
   JobInfo,
   McpResource,
@@ -25,17 +27,24 @@ import type {
   BackgroundJobRow,
   McpServerRow,
   PluginMarketRow,
+  PresentedDeliverableItem,
   ShellExecutionItem,
   SubagentMemberRow,
   TranscriptImageItem,
   WorkflowRunRow,
 } from '../types.ts'
+import { inferMimeFromPath } from './media-store.ts'
 import {
   empty204,
   jsonResponse,
   type DshAdapterSharedContext,
   type RouteHandler,
 } from './shared-types.ts'
+
+const READ_INSPECTION_TOOLS = /^(?:read|fs_read|read_file|view|view_file|file_read)$/i
+const IMAGE_TARGET_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)(?:[?#].*)?$/iu
+const IMAGE_URI_SCHEME_RE = /^(?:media:|data:image\/|http:\/\/dsh\.local\/api\/(?:experimental|dsh)\/media\/)/iu
+const DSH_LOCAL_MEDIA_HASH_RE = /^http:\/\/dsh\.local\/api\/(?:experimental|dsh)\/media\/([^/?#]+)/iu
 
 function resolveCtxService<T>(ctx: DshAdapterSharedContext['ctx'], key: string): T | undefined {
   const viaGet = safeCtxGet<T>(ctx, key)
@@ -305,11 +314,71 @@ function collectFeedbackRatings(shared: DshAdapterSharedContext): Record<string,
   return ratings
 }
 
+function stripMarkdownCodeFences(markdown: string): string {
+  const lines = markdown.split(/\r?\n/u)
+  const kept: string[] = []
+  let activeFence: '```' | '~~~' | null = null
+  for (const line of lines) {
+    const trimmed = line.trimStart()
+    if (activeFence === null) {
+      if (trimmed.startsWith('```')) {
+        activeFence = '```'
+        continue
+      }
+      if (trimmed.startsWith('~~~')) {
+        activeFence = '~~~'
+        continue
+      }
+      kept.push(line)
+    } else if (trimmed.startsWith(activeFence)) {
+      activeFence = null
+    }
+  }
+  return kept.join('\n')
+}
+
+function extractMarkdownImageReferences(text: string): Array<{ readonly alt: string; readonly target: string }> {
+  if (!text || (!text.includes('(') && !text.includes('.'))) return []
+  const outsideFences = stripMarkdownCodeFences(text)
+  const results: Array<{ readonly alt: string; readonly target: string }> = []
+  const linkOrImageRe = /(!?)\[([^\]]*)\]\(\s*(?:<([^>\r\n]+)>|([^\s)\r\n]+))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/gu
+
+  for (const line of outsideFences.split('\n')) {
+    let matchedOnLine = false
+    linkOrImageRe.lastIndex = 0
+    for (const match of line.matchAll(linkOrImageRe)) {
+      const isBang = match[1] === '!'
+      const alt = (match[2] ?? '').trim()
+      const target = (match[3] ?? match[4] ?? '').trim()
+      if (!target) continue
+      if (isBang || IMAGE_TARGET_EXT_RE.test(target) || IMAGE_URI_SCHEME_RE.test(target)) {
+        results.push({ alt, target })
+        matchedOnLine = true
+      }
+    }
+    if (!matchedOnLine) {
+      const bareCandidate = line.trim().replace(/^[-*+]\s+/u, '').replace(/^`|`$/gu, '').trim()
+      if (
+        bareCandidate.length > 0
+        && !/\s/u.test(bareCandidate)
+        && IMAGE_TARGET_EXT_RE.test(bareCandidate)
+        && !/^https?:\/\//iu.test(bareCandidate)
+      ) {
+        results.push({ alt: '', target: bareCandidate })
+      }
+    }
+  }
+
+  return results
+}
+
 function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDescriptor[] {
   const out: RenderedImageDescriptor[] = []
   const seen = new Set<string>()
   const seenUris = new Set<string>()
   const seenPaths = new Set<string>()
+  const baseDir = shared.location().directory || shared.bridge.state.cwd || shared.cwd
+  const homeDir = process.env.HOME || os.homedir() || baseDir
 
   const pushUnique = (desc: RenderedImageDescriptor): void => {
     const normPath = desc.hostPath ? path.resolve(desc.hostPath) : undefined
@@ -318,6 +387,30 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
     if (desc.uri) seenUris.add(desc.uri)
     if (normPath) seenPaths.add(normPath)
     out.push(desc)
+  }
+
+  const registerDeliverableItem = (deliv: PresentedDeliverableItem): void => {
+    if (!deliv.isImage) return
+    const key = deliv.hostPath ?? deliv.path
+    if (seen.has(key)) return
+    seen.add(key)
+    const mime = inferMimeFromPath(deliv.displayPath || deliv.path, 'image/png')
+    const rawTarget = deliv.hostPath ?? deliv.path
+    const expandedTarget = rawTarget
+      ? (rawTarget.startsWith('~/') || rawTarget.startsWith('~\\')
+        ? path.join(homeDir, rawTarget.slice(2))
+        : rawTarget)
+      : undefined
+    const targetPath = expandedTarget ? path.resolve(baseDir, expandedTarget) : undefined
+    const hash = targetPath ? shared.media.registerFilePathSync?.(targetPath, mime) : undefined
+    if (hash) seen.add(`media:${hash}`)
+    pushUnique({
+      id: `deliverable:${deliv.callId}:${deliv.displayPath}`,
+      title: deliv.description ? `${deliv.displayPath} — ${deliv.description}` : deliv.displayPath,
+      mime,
+      ...(hash !== undefined ? { uri: `media:${hash}` } : {}),
+      ...(targetPath !== undefined ? { hostPath: targetPath } : {}),
+    })
   }
 
   const registerTranscriptImage = (img: TranscriptImageItem, titleFallback: string): void => {
@@ -343,6 +436,108 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
       ...(img.bytes !== undefined ? { bytes: img.bytes } : {}),
       ...(img.width !== undefined ? { width: img.width } : {}),
       ...(img.height !== undefined ? { height: img.height } : {}),
+    })
+  }
+
+  const registerMarkdownTarget = (itemId: string, refIdx: number, alt: string, rawTarget: string): void => {
+    if (rawTarget.startsWith('media:')) {
+      const hash = rawTarget.slice('media:'.length).trim()
+      if (!hash) return
+      const entry = shared.media.get(hash)
+      const canonicalHash = (entry as { readonly hash?: string } | undefined)?.hash ?? hash
+      const mediaUri = `media:${canonicalHash}`
+      pushUnique({
+        id: `md:${itemId}:${String(refIdx)}`,
+        title: alt || entry?.name || (entry?.path ? path.basename(entry.path) : `图像 ${canonicalHash.slice(0, 10)}`),
+        mime: entry?.mime || 'image/png',
+        uri: mediaUri,
+        ...(entry?.path !== undefined ? { hostPath: entry.path } : {}),
+        ...(entry?.bytes !== undefined ? { bytes: entry.bytes.byteLength } : {}),
+      })
+      return
+    }
+
+    const dshLocalMatch = DSH_LOCAL_MEDIA_HASH_RE.exec(rawTarget)
+    if (dshLocalMatch?.[1]) {
+      const hash = decodeURIComponent(dshLocalMatch[1]).trim()
+      if (!hash) return
+      const entry = shared.media.get(hash)
+      const canonicalHash = (entry as { readonly hash?: string } | undefined)?.hash ?? hash
+      pushUnique({
+        id: `md:${itemId}:${String(refIdx)}`,
+        title: alt || entry?.name || (entry?.path ? path.basename(entry.path) : `图像 ${canonicalHash.slice(0, 10)}`),
+        mime: entry?.mime || 'image/png',
+        uri: `media:${canonicalHash}`,
+        ...(entry?.path !== undefined ? { hostPath: entry.path } : {}),
+        ...(entry?.bytes !== undefined ? { bytes: entry.bytes.byteLength } : {}),
+      })
+      return
+    }
+
+    if (rawTarget.startsWith('data:image/')) {
+      const commaIdx = rawTarget.indexOf(',')
+      const header = commaIdx >= 0 ? rawTarget.slice(5, commaIdx) : 'image/png'
+      const mime = header.split(';')[0]?.trim() || 'image/png'
+      const isBase64 = header.split(';').slice(1).some(part => part.trim().toLowerCase() === 'base64')
+      if (commaIdx >= 0 && isBase64) {
+        const bytes = new Uint8Array(Buffer.from(rawTarget.slice(commaIdx + 1), 'base64'))
+        if (bytes.byteLength > 0) {
+          const hash = shared.media.registerBuffer(bytes, mime, undefined, alt || undefined)
+          pushUnique({
+            id: `md:${itemId}:${String(refIdx)}`,
+            title: alt || `内联图像 ${String(refIdx + 1)}`,
+            mime,
+            uri: `media:${hash}`,
+            bytes: bytes.byteLength,
+          })
+          return
+        }
+      }
+      pushUnique({
+        id: `md:${itemId}:${String(refIdx)}`,
+        title: alt || `内联图像 ${String(refIdx + 1)}`,
+        mime,
+        uri: rawTarget,
+      })
+      return
+    }
+
+    if (/^https?:\/\//iu.test(rawTarget)) {
+      const urlPathname = safeTry(() => new URL(rawTarget).pathname, '') || ''
+      const mime = inferMimeFromPath(urlPathname, 'image/png')
+      pushUnique({
+        id: `md:${itemId}:${String(refIdx)}`,
+        title: alt || (urlPathname ? path.basename(urlPathname) : '') || rawTarget,
+        mime,
+        uri: rawTarget,
+      })
+      return
+    }
+
+    let localPathCandidate = rawTarget
+    if (localPathCandidate.startsWith('file://')) {
+      const decoded = safeTry(() => decodeURIComponent(new URL(localPathCandidate).pathname), '')
+      if (!decoded) return
+      localPathCandidate = decoded
+    } else if (localPathCandidate === '~') {
+      localPathCandidate = homeDir
+    } else if (localPathCandidate.startsWith('~/') || localPathCandidate.startsWith('~\\')) {
+      localPathCandidate = path.join(homeDir, localPathCandidate.slice(2))
+    }
+
+    const cleanLocal = localPathCandidate.split(/[?#]/u)[0]?.trim() ?? ''
+    if (!cleanLocal) return
+    const absPath = path.resolve(baseDir, cleanLocal)
+    const isFile = safeTry(() => existsSync(absPath) && statSync(absPath).isFile(), false)
+    if (!isFile) return
+    const mime = inferMimeFromPath(absPath, 'image/png')
+    const hash = shared.media.registerFilePathSync?.(absPath, mime)
+    pushUnique({
+      id: `md:${itemId}:${String(refIdx)}`,
+      title: alt || path.basename(absPath),
+      mime,
+      uri: hash !== undefined ? `media:${hash}` : pathToFileURL(absPath).href,
+      hostPath: absPath,
     })
   }
 
@@ -373,31 +568,29 @@ function collectRenderedImages(shared: DshAdapterSharedContext): RenderedImageDe
 
   for (const item of shared.bridge.state.transcript ?? []) {
     if (!item) continue
-    if ((item.kind === 'user' || item.kind === 'assistant') && Array.isArray(item.images)) {
+    if (item.kind === 'user' && Array.isArray(item.images)) {
       for (const img of item.images) registerTranscriptImage(img, item.id)
+    } else if (item.kind === 'assistant') {
+      if (Array.isArray(item.images)) {
+        for (const img of item.images) registerTranscriptImage(img, item.id)
+      }
+      if (typeof item.text === 'string' && item.text.length > 0) {
+        const mdRefs = extractMarkdownImageReferences(item.text)
+        for (let idx = 0; idx < mdRefs.length; idx++) {
+          const ref = mdRefs[idx]!
+          registerMarkdownTarget(item.id, idx, ref.alt, ref.target)
+        }
+      }
     } else if (item.kind === 'tool' && Array.isArray(item.card.images)) {
+      if (READ_INSPECTION_TOOLS.test(item.card.toolName.trim())) continue
       for (const img of item.card.images) registerTranscriptImage(img, item.card.toolName)
+    } else if (item.kind === 'deliverables' && Array.isArray(item.files)) {
+      for (const deliv of item.files) registerDeliverableItem(deliv)
     }
   }
 
   for (const deliv of shared.bridge.state.fleet?.deliverables ?? []) {
-    if (!deliv.isImage) continue
-    const key = deliv.hostPath ?? deliv.path
-    if (seen.has(key)) continue
-    seen.add(key)
-    const mime = deliv.displayPath.toLowerCase().endsWith('.jpg') || deliv.displayPath.toLowerCase().endsWith('.jpeg')
-      ? 'image/jpeg'
-      : (deliv.displayPath.toLowerCase().endsWith('.webp') ? 'image/webp' : 'image/png')
-    const targetPath = deliv.hostPath ?? deliv.path
-    const hash = targetPath ? shared.media.registerFilePathSync?.(targetPath, mime) : undefined
-    if (hash) seen.add(`media:${hash}`)
-    pushUnique({
-      id: `deliverable:${deliv.callId}:${deliv.displayPath}`,
-      title: deliv.displayPath,
-      mime,
-      ...(hash !== undefined ? { uri: `media:${hash}` } : {}),
-      ...(deliv.hostPath !== undefined ? { hostPath: deliv.hostPath } : {}),
-    })
+    registerDeliverableItem(deliv)
   }
 
   for (const entry of shared.media.listEntries?.() ?? []) {
@@ -1170,6 +1363,7 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
 
   const buildDshCustomStateSnapshot = (overrides?: {
     readonly marketPlugins?: readonly PluginMarketRow[]
+    readonly includeImages?: boolean
   }) => {
     const state = shared.bridge.state
     const fleet = state.fleet
@@ -1185,6 +1379,7 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
       fleet?.activeGoal
       ?? (isPlainRecord(fleetRec?.goal) ? fleetRec.goal : null)
     const subagents = collectRawSubagents(shared)
+    const includeImages = overrides?.includeImages ?? true
 
     return {
       team: teamTasks,
@@ -1208,7 +1403,7 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
       feedbackRatings: collectFeedbackRatings(shared),
       inspectingSubagentId,
       rawInspectingSubagentId: state.inspectingSubagentId ?? null,
-      renderedImages: collectRenderedImages(shared),
+      renderedImages: includeImages ? collectRenderedImages(shared) : [],
     }
   }
 
@@ -1632,7 +1827,14 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
 
     // --- Custom `/api/dsh/*` Endpoints for DSH Builtin Plugin ---
     if (method === 'GET' && pathname === '/api/dsh/state') {
-      return jsonResponse(buildDshCustomStateSnapshot())
+      const excludeParam = url.searchParams.get('excludeImages')
+      const includeParam = url.searchParams.get('includeImages')
+      const excludeImages =
+        excludeParam === '1'
+        || excludeParam === 'true'
+        || includeParam === '0'
+        || includeParam === 'false'
+      return jsonResponse(buildDshCustomStateSnapshot({ includeImages: !excludeImages }))
     }
     if (method === 'POST' && pathname === '/api/dsh/action') {
       return handleDshAction(request)

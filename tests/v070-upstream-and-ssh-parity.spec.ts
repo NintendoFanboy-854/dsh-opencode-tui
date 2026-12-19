@@ -1061,7 +1061,11 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
     })
     const plainSetup = await mountTestApp(plainBridge, 100, 30)
     try {
-      const plainFrame = plainSetup.captureCharFrame()
+      let plainFrame = plainSetup.captureCharFrame()
+      for (let attempt = 0; attempt < 25 && !plainFrame.includes('DeepSeek-Lite-Plain'); attempt += 1) {
+        await plainSetup.flush(45)
+        plainFrame = plainSetup.captureCharFrame()
+      }
       expect(plainFrame).toContain('DeepSeek-Lite-Plain')
       expect(plainFrame).not.toContain('· medium')
     } finally {
@@ -1163,6 +1167,6 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
     }
 
     const readme = await readFile(path.join(PACKAGE_ROOT, 'README.md'), 'utf8')
-    expect(readme).toMatch(/v0\.[789]\.\d+/)
+    expect(readme).toContain('v0.9.1')
   }, 25_000)
 })

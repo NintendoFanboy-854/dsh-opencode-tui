@@ -2,7 +2,7 @@
  * OpenCode v2 catalog, workspace, VCS, filesystem, config, model/provider, agent, command,
  * skill, reference, and plugin routes (`src/dsh-adapter/catalog-routes.ts`).
  */
-import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -31,6 +31,25 @@ import {
 
 const BOOT_EPOCH_MS = Date.now()
 
+const PACKAGE_RUNTIME_VERSION: string = (() => {
+  for (const relPath of ['../package.json', '../../package.json']) {
+    try {
+      const raw = readFileSync(new URL(relPath, import.meta.url), 'utf8')
+      const parsed = JSON.parse(raw) as { name?: unknown; version?: unknown }
+      if (
+        parsed.name === '@local/dsh-opencode-tui' &&
+        typeof parsed.version === 'string' &&
+        parsed.version.trim().length > 0
+      ) {
+        return parsed.version.trim()
+      }
+    } catch {
+      // Try next candidate path across bundled dist/index.js and source tree.
+    }
+  }
+  return '0.9.1'
+})()
+
 const DEFAULT_AGENT_PERMISSIONS = [
   { action: '*', resource: '*', effect: 'allow' as const },
   { action: 'read', resource: '*.env', effect: 'ask' as const },
@@ -45,6 +64,20 @@ const IGNORED_FS_WALK_DIRS = new Set([
   '.turbo',
   '.next',
   '.cache',
+])
+
+const HEAVY_HOME_DOT_DIRS = new Set([
+  '.local',
+  '.cargo',
+  '.conda',
+  '.rustup',
+  '.npm',
+  '.venv',
+  '.docker',
+  '.vscode-server',
+  '.Trash',
+  '.mozilla',
+  '.thunderbird',
 ])
 
 /**
@@ -338,6 +371,7 @@ async function walkWorkspaceEntries(
 ): Promise<Array<{ readonly path: string; readonly type: 'file' | 'directory' }>> {
   const root = path.resolve(baseDir)
   const lowerQuery = query.trim().toLowerCase()
+  const skipHeavyHomeDotDirs = !lowerQuery.startsWith('.')
   const results: Array<{ readonly path: string; readonly type: 'file' | 'directory'; readonly score: number }> = []
   const queue: Array<{ readonly dir: string; readonly depth: number }> = [{ dir: root, depth: 0 }]
   let visited = 0
@@ -352,11 +386,15 @@ async function walkWorkspaceEntries(
       continue
     }
     for (const dirent of dirents) {
-      visited++
-      if (visited > maxVisited) break
-      if (dirent.name === '.git' || (dirent.isDirectory() && IGNORED_FS_WALK_DIRS.has(dirent.name))) {
+      if (
+        dirent.name === '.git'
+        || (dirent.isDirectory() && IGNORED_FS_WALK_DIRS.has(dirent.name))
+        || (skipHeavyHomeDotDirs && HEAVY_HOME_DOT_DIRS.has(dirent.name))
+      ) {
         continue
       }
+      visited++
+      if (visited > maxVisited) break
       const absChild = path.join(current.dir, dirent.name)
       const relPath = toRelativeWorkspacePath(root, absChild)
       const entryType: 'file' | 'directory' = dirent.isDirectory() ? 'directory' : 'file'
@@ -814,7 +852,7 @@ function resolveDshRuntimeVersion(shared: DshAdapterSharedContext): string {
   if (typeof rootPkg?.version === 'string' && rootPkg.version.length > 0) {
     return rootPkg.version
   }
-  return '0.9.0'
+  return PACKAGE_RUNTIME_VERSION
 }
 
 export function createCatalogRoutes(shared: DshAdapterSharedContext): RouteHandler {

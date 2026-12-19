@@ -6,7 +6,7 @@
  * via in-process HTTP/SSE transport (`http://dsh.local`), isolated sandbox paths, and live `.volatile()` config sync.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -88,6 +88,26 @@ let nextInstanceSeq = 1
 const patchedRenderers = new WeakSet<CliRenderer>()
 const MODULE_ORIGINAL_FETCH: typeof globalThis.fetch | undefined =
   typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : undefined
+;(globalThis as Record<string, unknown>).__dshOriginalFetch = MODULE_ORIGINAL_FETCH
+
+const PACKAGE_RUNTIME_VERSION: string = (() => {
+  for (const relPath of ['../package.json', '../../package.json']) {
+    try {
+      const raw = readFileSync(new URL(relPath, import.meta.url), 'utf8')
+      const parsed = JSON.parse(raw) as { name?: unknown; version?: unknown }
+      if (
+        parsed.name === '@local/dsh-opencode-tui' &&
+        typeof parsed.version === 'string' &&
+        parsed.version.trim().length > 0
+      ) {
+        return parsed.version.trim()
+      }
+    } catch {
+      // Try next candidate path across bundled dist/index.js and source tree.
+    }
+  }
+  return '0.9.1'
+})()
 
 function createFallbackCordisContext(): Context {
   const noopUnsub = () => {}
@@ -114,7 +134,7 @@ function isForbiddenHomePath(candidate: string): boolean {
 function resolveIsolatedOpenCodePaths(
   ctx: Context,
   launchCwd: string,
-): { readonly paths: Global.Interface; readonly emptyPkgDir: string } {
+): { readonly paths: Global.Interface; readonly emptyPkgDir: string; readonly instanceDir: string } {
   const candidates: string[] = []
 
   const homePaths = safeCtxGet<unknown>(ctx, 'homePaths')
@@ -152,8 +172,13 @@ function resolveIsolatedOpenCodePaths(
   }
 
   const instanceDir = path.join(baseRoot, 'dsh-opencode-tui-state', `inst-${process.pid}-${nextInstanceSeq++}`)
+  const envHome = process.env.HOME?.trim() || os.homedir()?.trim() || ''
+  const resolvedUserHome =
+    envHome.length > 0 && !isForbiddenHomePath(envHome) && existsSync(path.resolve(envHome))
+      ? path.resolve(envHome)
+      : path.join(instanceDir, 'home')
   const paths: Global.Interface = {
-    home: path.join(instanceDir, 'home'),
+    home: resolvedUserHome,
     data: path.join(instanceDir, 'data'),
     bin: path.join(instanceDir, 'bin'),
     log: path.join(instanceDir, 'log'),
@@ -165,7 +190,7 @@ function resolveIsolatedOpenCodePaths(
   }
 
   const allDirs: readonly string[] = [
-    paths.home,
+    path.join(instanceDir, 'home'),
     paths.data,
     paths.bin,
     paths.log,
@@ -188,7 +213,7 @@ function resolveIsolatedOpenCodePaths(
     'utf8',
   )
 
-  return { paths, emptyPkgDir }
+  return { paths, emptyPkgDir, instanceDir }
 }
 
 function guardRendererTerminalTitle(renderer: CliRenderer): void {
@@ -257,6 +282,12 @@ export function createDshOpenCodeAdapter(options: CreateDshOpenCodeAdapterOption
     typeof globalThis.fetch === 'function' && globalThis.fetch !== getDshInProcessFetch()
       ? globalThis.fetch.bind(globalThis)
       : (MODULE_ORIGINAL_FETCH !== getDshInProcessFetch() ? MODULE_ORIGINAL_FETCH : undefined)
+  if (
+    (globalThis as Record<string, unknown>).__dshOriginalFetch === undefined
+    && realNetworkFetch !== undefined
+  ) {
+    ;(globalThis as Record<string, unknown>).__dshOriginalFetch = realNetworkFetch
+  }
 
   const getLocation = (): DshLocationEnvelope => {
     const liveBridgeCwd = bridge.state.cwd?.trim() ? path.resolve(bridge.state.cwd.trim()) : undefined
@@ -446,7 +477,18 @@ export async function mountUpstreamOpenCodeTui(
   guardRendererTerminalTitle(renderer)
 
   const launchCwd = adapter.getLocation().directory
-  const { paths: isolatedPaths, emptyPkgDir } = resolveIsolatedOpenCodePaths(adapter.shared.ctx, launchCwd)
+  const { paths: isolatedPaths, emptyPkgDir, instanceDir } = resolveIsolatedOpenCodePaths(adapter.shared.ctx, launchCwd)
+  let instanceDirCleaned = false
+  const cleanupInstanceDir = (): void => {
+    if (instanceDirCleaned) return
+    instanceDirCleaned = true
+    try {
+      rmSync(instanceDir, { recursive: true, force: true })
+    } catch {
+      // Ignore cleanup errors on already-removed or read-only directories.
+    }
+  }
+  process.once('exit', cleanupInstanceDir)
   const tuiConfigPath = path.join(isolatedPaths.config, 'tui.json')
 
   const rawConfiguredTheme: string | undefined =
@@ -633,7 +675,7 @@ export async function mountUpstreamOpenCodeTui(
   const effectProgram = runUpstreamTui({
     app: {
       name: 'deepseek',
-      version: '0.9.0',
+      version: PACKAGE_RUNTIME_VERSION,
       channel: 'stable',
       highlights: [],
     },
@@ -684,7 +726,10 @@ export async function mountUpstreamOpenCodeTui(
     } catch {
       // Ignore already-unsubscribed callback.
     }
-    void adapter.dispose()
+    void adapter.dispose().finally(() => {
+      process.off('exit', cleanupInstanceDir)
+      cleanupInstanceDir()
+    })
     if (!quitNotified) {
       quitNotified = true
       onRequestQuit?.()
@@ -737,6 +782,8 @@ export async function mountUpstreamOpenCodeTui(
           }),
         ]),
       ])
+      process.off('exit', cleanupInstanceDir)
+      cleanupInstanceDir()
     })()
     return disposeTask
   }

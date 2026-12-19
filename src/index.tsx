@@ -49,7 +49,7 @@ export {
   type MountedUpstreamOpenCodeTui,
 } from './dsh-adapter/index.ts'
 
-const CLI_VERSION = '0.9.0'
+const CLI_VERSION = '0.9.1'
 
 const VALID_THEMES: readonly ConfigThemeName[] = [
   'deepseek',

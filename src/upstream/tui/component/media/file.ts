@@ -5,9 +5,13 @@ import path from "node:path"
 import {
   decodeDataUriBytes,
   decodeUniversalImageUri,
+  expandHomePath,
+  extensionForImageMime,
   extractLocalFilePath,
   fetchDshInProcessBytes,
+  fetchExternalImageBytes,
   isDshLocalUrl,
+  isExternalHttpUrl,
   shouldResolveToBytes,
 } from "../../util/media"
 import { locationPath, MEDIA_EXTENSIONS, mediaMime, pathFlavor, type MediaItem } from "./model"
@@ -18,17 +22,41 @@ import { locationPath, MEDIA_EXTENSIONS, mediaMime, pathFlavor, type MediaItem }
  * Creating them prunes the directory in the background (see `pruneMediaFiles`); a read waits for that to finish.
  */
 const fileExists = (p: string) =>
-  stat(p).then(
+  stat(expandHomePath(p)).then(
     (info) => info.isFile(),
     () => false,
   )
+
+function normalizeCacheKey(hashOrKey: string | readonly string[]): string {
+  if (typeof hashOrKey === "string") {
+    const trimmed = hashOrKey.trim()
+    if (/^[0-9a-f]{32,128}$/i.test(trimmed)) return trimmed.toLowerCase()
+    return createHash("sha256").update(trimmed).digest("hex")
+  }
+  return createHash("sha256").update(JSON.stringify(hashOrKey)).digest("hex")
+}
+
+function inferExternalImageExtension(url: string, mime?: string): string {
+  const pathname = URL.parse(url)?.pathname ?? ""
+  const urlExt = path.posix.extname(pathname).toLowerCase()
+  if (urlExt && MEDIA_EXTENSIONS[urlExt]?.startsWith("image/")) {
+    return urlExt === ".jpeg" ? ".jpg" : urlExt
+  }
+  return extensionForImageMime(mime) ?? ".png"
+}
 
 export function createMediaFiles(directory: string, limits = MEDIA_FILE_LIMITS) {
   const inflight = new Map<string, Promise<string>>()
   const pruned = pruneMediaFiles(directory, limits).catch(() => {})
 
-  function ensure(hash: string, extension: string, bytes: () => Promise<Uint8Array>) {
-    const file = path.join(directory, hash + extension)
+  function ensure(
+    hashOrKey: string | readonly string[],
+    extension: string,
+    bytes: () => Promise<Uint8Array> | Uint8Array,
+  ) {
+    const hash = normalizeCacheKey(hashOrKey)
+    const safeExtension = extension.startsWith(".") ? extension : extension ? `.${extension}` : ""
+    const file = path.join(directory, hash + safeExtension)
     const pending =
       inflight.get(file) ??
       (async () => {
@@ -52,19 +80,17 @@ export function createMediaFiles(directory: string, limits = MEDIA_FILE_LIMITS) 
   return {
     ensure,
     write: (bytes: Uint8Array, extension: string) =>
-      ensure(createHash("sha256").update(bytes).digest("hex"), extension, () => Promise.resolve(bytes)),
+      ensure(createHash("sha256").update(bytes).digest("hex"), extension, () => bytes),
   }
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000
-
 export const MEDIA_FILE_LIMITS = {
-  /** A file unused for this long goes. */
-  unusedMs: 7 * DAY_MS,
-  /** Then the least recently used go until the rest fit. */
-  bytes: 2 * 1024 * 1024 * 1024,
-  /** A temporary file this old is left over from a write that never finished; a younger one may be being written. */
-  temporaryMs: DAY_MS,
+  /** A file unused for this long goes (6 hours). */
+  unusedMs: 6 * 60 * 60 * 1000,
+  /** Then the least recently used go until the rest fit (64 MB). */
+  bytes: 64 * 1024 * 1024,
+  /** A temporary file this old is left over from a write that never finished (10 minutes). */
+  temporaryMs: 10 * 60 * 1000,
 }
 
 export async function pruneMediaFiles(directory: string, limits = MEDIA_FILE_LIMITS) {
@@ -114,19 +140,31 @@ export async function resolveVideoFile(item: MediaItem, sources: MediaSources) {
 }
 
 /**
- * Decodes `media:<sha256>`, `http(s)://dsh.local/...`, `file:///...` / local paths, and `data:image/...;base64,...`
- * directly to `Uint8Array` (falling back to remote server file read if not local) for `<image>`.
+ * Decodes `media:<sha256>`, `http(s)://dsh.local/...`, external `http(s)://...`, `file:///...` / `~/` / local paths,
+ * and `data:image/...;base64,...` directly to `Uint8Array` (falling back to remote server file read if not local) for `<image>`.
  */
 export async function resolveImageSource(item: MediaItem, sources: MediaSources): Promise<string | Uint8Array> {
   if (item.path) {
     const directBytes = await readLocalBytes(item.path)
     if (directBytes) return directBytes
   }
+  if (isExternalHttpUrl(item.uri)) {
+    const url = item.uri.trim()
+    const ext = inferExternalImageExtension(url, item.mime)
+    const cachedPath = await sources.files.ensure([url], ext, () => fetchExternalImageBytes(url)).catch(() => undefined)
+    if (cachedPath) {
+      const cachedBytes = await readLocalBytes(cachedPath)
+      if (cachedBytes && cachedBytes.byteLength > 0) return cachedBytes
+      return cachedPath
+    }
+    return fetchExternalImageBytes(url)
+  }
   if (shouldResolveToBytes(item.uri)) {
     const decoded = await decodeUniversalImageUri(item.uri, {
       media: sources.media,
       pathHint: item.path,
       sourceUriHint: sources.localServer ? item.source : undefined,
+      baseDirHint: sources.localServer ? item.location?.directory : undefined,
     }).catch(() => undefined)
     if (decoded && decoded.byteLength > 0) return decoded
   }
@@ -141,7 +179,7 @@ export async function resolveImageSource(item: MediaItem, sources: MediaSources)
 
 async function readLocalBytes(filePath: string): Promise<Uint8Array | undefined> {
   try {
-    const buf = await readFile(filePath)
+    const buf = await readFile(expandHomePath(filePath))
     return buf.byteLength > 0 ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : undefined
   } catch {
     return undefined
@@ -149,9 +187,13 @@ async function readLocalBytes(filePath: string): Promise<Uint8Array | undefined>
 }
 
 async function localFile(item: MediaItem, localServer: boolean) {
-  if (item.path && (await fileExists(item.path))) return item.path
-  const uri = /^file:/i.test(item.uri) || extractLocalFilePath(item.uri) ? item.uri : item.source
-  const file = localServer && uri ? extractLocalFilePath(uri) : undefined
+  if (item.path) {
+    const expanded = expandHomePath(item.path)
+    if (await fileExists(expanded)) return expanded
+  }
+  const baseDir = item.location?.directory
+  const uri = /^file:/i.test(item.uri) || extractLocalFilePath(item.uri, { baseDir }) ? item.uri : item.source
+  const file = localServer && uri ? extractLocalFilePath(uri, { baseDir }) : undefined
   return file && (await fileExists(file)) ? file : undefined
 }
 
@@ -166,12 +208,13 @@ async function readMedia(item: MediaItem, sources: MediaSources) {
 }
 
 export async function serverFileExists(file: string, location: LocationRef, sources: MediaSources) {
+  const expanded = expandHomePath(file)
   if (sources.localServer)
-    return stat(file).then(
+    return stat(expanded).then(
       (info) => info.isFile(),
       () => false,
     )
-  const relative = locationPath(file, location.directory)
+  const relative = locationPath(expanded, location.directory)
   if (relative === undefined || !sources.listFiles) return false
   const name = path.posix.basename(relative)
   const entries = await sources
@@ -184,7 +227,12 @@ async function readServerFile(item: MediaItem, sources: MediaSources) {
   if (isDshLocalUrl(item.uri)) {
     return fetchDshInProcessBytes(item.uri)
   }
-  const localPath = sources.localServer ? extractLocalFilePath(item.uri) : undefined
+  if (isExternalHttpUrl(item.uri)) {
+    return fetchExternalImageBytes(item.uri)
+  }
+  const localPath = sources.localServer
+    ? extractLocalFilePath(item.uri, { baseDir: item.location?.directory })
+    : undefined
   if (localPath) {
     const bytes = await readLocalBytes(localPath)
     if (bytes) return bytes
@@ -194,7 +242,12 @@ async function readServerFile(item: MediaItem, sources: MediaSources) {
   if (url?.protocol !== "file:" || url.host || !location || !sources.readFile)
     throw new Error(`无法从当前终端读取 ${item.uri}`)
   const pathname = decodeURIComponent(url.pathname)
-  const relative = locationPath(/^\/[a-z]:\//i.test(pathname) ? pathname.slice(1) : pathname, location.directory)
+  const normalizedPathname = /^\/~(?:\/|$)/.test(pathname)
+    ? expandHomePath(pathname.slice(1))
+    : /^\/[a-z]:\//i.test(pathname)
+      ? pathname.slice(1)
+      : pathname
+  const relative = locationPath(normalizedPathname, location.directory)
   if (relative === undefined) throw new Error(`${item.uri} 超出工作目录 ${location.directory}`)
   return sources.readFile({ path: relative, location })
 }

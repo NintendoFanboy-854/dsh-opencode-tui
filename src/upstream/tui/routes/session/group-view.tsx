@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js"
 import { RGBA, type Renderable } from "@opentui/core"
 import { useRenderer, type JSX } from "@opentui/solid"
 import type { SessionMessageAssistantTool, SessionMessageInfo } from "@opencode/client"
+import { isReadInspectionToolPart } from "../../component/media/model"
 import { useTheme } from "../../context/theme"
 import { reasoningSummary } from "../../context/thinking"
 import { SplitBorder } from "../../ui/border"
@@ -90,6 +91,7 @@ function GroupContent(props: GroupProps) {
         }),
   )
   const tools = createMemo(() => (props.node.kind !== "exploration" ? [] : toolRefs(refs(), props.message)))
+  const imageTools = createMemo(() => tools().filter((tool) => !isReadInspectionToolPart(tool.part)))
   const latest = createMemo((previous: string | null) => {
     const item = thoughts().at(-1)
     if (!item) return previous
@@ -150,7 +152,7 @@ function GroupContent(props: GroupProps) {
               </InlineToolRow>
             </Show>
             <Show when={expanded() && tools().length > 0}>{children("tool")}</Show>
-            <Show when={!props.imagesOutside}>{props.images(tools)}</Show>
+            <Show when={!props.imagesOutside && imageTools().length > 0}>{props.images(imageTools)}</Show>
           </Show>
         }
       >
@@ -201,11 +203,11 @@ function ActivityGroup(props: GroupProps) {
   const entries = createMemo(() => descendants(props.node))
   const summary = createMemo(() => summarizeActivity(props.node, props.message, props.pending, props.completed))
   const richMedia = useRichMedia()
-  const tools = createMemo(() =>
+  const imageTools = createMemo(() =>
     toolRefs(
       entries().flatMap((entry) => (entry.type === "part" && !isPending(entry, props.pending) ? [entry.ref] : [])),
       props.message,
-    ),
+    ).filter((tool) => !isReadInspectionToolPart(tool.part)),
   )
   return (
     <GroupAnchor groupID={disclosure.id()} active={summary().label !== ""}>
@@ -227,8 +229,8 @@ function ActivityGroup(props: GroupProps) {
             <Children {...props} nodes={props.node.children} mode="normal" />
           </box>
         </Show>
-        <Show when={richMedia() && !disclosure.expanded() && !props.imagesOutside && tools().length > 0}>
-          {props.images(tools)}
+        <Show when={richMedia() && !disclosure.expanded() && !props.imagesOutside && imageTools().length > 0}>
+          {props.images(imageTools)}
         </Show>
       </Show>
       <PendingEntries {...props} entries={entries()} />

@@ -1285,12 +1285,25 @@ export function createData(config: CreateDataInput) {
         return
       case "session.tool.success":
         message.editTool(event.data.sessionID, event.data.assistantMessageID, event.data.id, (tool) => {
+          const nextContent: [ToolContent, ...ToolContent[]] = omitFiles()
+            ? omitFileData(event.data.content)
+            : [event.data.content[0], ...event.data.content.slice(1)]
+          if (tool.state.status === "completed") {
+            const existingFileCount = (tool.state.content ?? []).filter((item) => item.type === "file").length
+            const incomingFileCount = nextContent.filter((item) => item.type === "file").length
+            if (incomingFileCount > existingFileCount) {
+              tool.state.content = nextContent
+              tool.state.metadata = event.data.metadata
+              if (event.data.native) tool.native = { ...tool.native, ...event.data.native }
+            }
+            return
+          }
           if (tool.state.status !== "running") return
           tool.state = {
             status: "completed",
             input: tool.state.input,
             metadata: event.data.metadata,
-            content: omitFiles() ? omitFileData(event.data.content) : [...event.data.content],
+            content: nextContent,
           }
           tool.executed = event.data.executed || tool.executed === true
           if (event.data.native) tool.native = { ...tool.native, ...event.data.native }

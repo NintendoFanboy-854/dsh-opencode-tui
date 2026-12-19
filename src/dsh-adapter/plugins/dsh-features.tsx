@@ -30,6 +30,8 @@ export const DSH_ACTION_URL = 'http://dsh.local/api/dsh/action'
 export const DSH_PLUGINS_URL = 'http://dsh.local/api/plugin'
 export const MAX_FEEDBACK_NOTE_BYTES = 8192
 
+const READ_INSPECTION_TOOLS = /^(?:read|fs_read|read_file|view|view_file|file_read)$/i
+
 declare global {
   // Zero-TCP in-process fetch hook wired by `src/dsh-adapter/` before `Tui.run()` boots.
   // eslint-disable-next-line no-var
@@ -158,6 +160,10 @@ export interface DshActionResult<T = unknown> {
   readonly state?: DshStateSnapshot
   readonly message?: string
   readonly error?: string
+}
+
+export interface FetchDshStateOptions {
+  readonly includeImages?: boolean
 }
 
 let injectedFetch: typeof globalThis.fetch | undefined
@@ -656,8 +662,13 @@ export function normalizeDshState(payload: unknown): DshStateSnapshot {
   }
 }
 
-export async function fetchDshState(customFetch?: typeof globalThis.fetch): Promise<DshStateSnapshot> {
-  const response = await dshFetch(DSH_STATE_URL, { method: 'GET' }, customFetch)
+export async function fetchDshState(
+  customFetch?: typeof globalThis.fetch,
+  options?: FetchDshStateOptions,
+): Promise<DshStateSnapshot> {
+  const includeImages = options?.includeImages ?? true
+  const url = includeImages ? DSH_STATE_URL : `${DSH_STATE_URL}?excludeImages=1`
+  const response = await dshFetch(url, { method: 'GET' }, customFetch)
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
     throw new Error(detail || `加载扩展状态失败 (HTTP ${response.status})`)
@@ -740,7 +751,11 @@ export async function dispatchDshAction<T = unknown>(
   }
 }
 
-function useDshSnapshot(customFetch?: typeof globalThis.fetch, initialState?: DshStateSnapshot) {
+function useDshSnapshot(
+  customFetch?: typeof globalThis.fetch,
+  initialState?: DshStateSnapshot,
+  options?: FetchDshStateOptions,
+) {
   const [state, setState] = createSignal<DshStateSnapshot>(initialState ?? createEmptyDshState())
   const [loading, setLoading] = createSignal(initialState === undefined)
   const [loadError, setLoadError] = createSignal<string | null>(null)
@@ -749,7 +764,7 @@ function useDshSnapshot(customFetch?: typeof globalThis.fetch, initialState?: Ds
   const reload = async () => {
     if (!hydrated) setLoading(true)
     try {
-      const next = await fetchDshState(customFetch)
+      const next = await fetchDshState(customFetch, options)
       setState(next)
       setLoadError(null)
       return next
@@ -1889,15 +1904,33 @@ export function DshImagesDialog(props: {
         const msgRec = msg as unknown as Record<string, unknown>
         const inlineFiles = Array.isArray(msgRec.files) ? msgRec.files : []
         for (const f of inlineFiles) pushFilePart(f, msg.type)
-        const inlineParts = Array.isArray(msgRec.parts)
-          ? msgRec.parts
-          : listPartsFn
-            ? listPartsFn(msg.id)
-            : []
+        const inlineParts = Array.isArray(msgRec.content)
+          ? msgRec.content
+          : Array.isArray(msgRec.parts)
+            ? msgRec.parts
+            : listPartsFn
+              ? listPartsFn(msg.id)
+              : []
         for (const rawPart of inlineParts) {
-          if (isRecord(rawPart) && rawPart.type === 'file') {
+          if (!isRecord(rawPart)) continue
+          if (rawPart.type === 'tool') {
+            const toolName = asString(rawPart.name).trim()
+            const stateRec = isRecord(rawPart.state) ? rawPart.state : undefined
+            const metaRec = isRecord(stateRec?.metadata) ? stateRec.metadata : undefined
+            const dshToolName = asString(metaRec?.dshToolName).trim()
+            if (READ_INSPECTION_TOOLS.test(toolName) || READ_INSPECTION_TOOLS.test(dshToolName)) {
+              continue
+            }
+            if (Array.isArray(stateRec?.content)) {
+              for (const item of stateRec.content) {
+                if (isRecord(item) && item.type === 'file') pushFilePart(item, msg.type)
+              }
+            }
+            continue
+          }
+          if (rawPart.type === 'file') {
             pushFilePart(rawPart, msg.type)
-          } else if (isRecord(rawPart) && Array.isArray(rawPart.attachments)) {
+          } else if (Array.isArray(rawPart.attachments)) {
             for (const att of rawPart.attachments) pushFilePart(att, msg.type)
           }
         }
@@ -2020,7 +2053,7 @@ export function DshSidebarSection(props: {
     setLocalOpen((prev) => !prev)
   }
 
-  const { state, reload } = useDshSnapshot(props.customFetch, props.initialState)
+  const { state, reload } = useDshSnapshot(props.customFetch, props.initialState, { includeImages: false })
 
   onMount(() => {
     let refreshTimer: ReturnType<typeof setTimeout> | undefined

@@ -236,7 +236,7 @@ function TestTuiEnvironment(props: ParentProps<{ rootDir?: string }>) {
           worktree: REPO_ROOT,
         }}
       >
-        <TuiAppProvider value={{ name: 'dsh', version: '0.9.0', channel: 'stable' }}>
+        <TuiAppProvider value={{ name: 'dsh', version: '0.9.1', channel: 'stable' }}>
           <TuiTerminalEnvironmentProvider value={{ platform: 'linux' }}>
             <TuiStartupProvider value={{ skipInitialLoading: false }}>
               <ClipboardProvider value={{ read: async () => undefined, write: async () => {} }}>
@@ -1064,7 +1064,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       })
       await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('0.9.0') && f.includes('构建') && f.includes('DeepSeek Reasoner'),
+        (f) => f.includes('0.9.1') && f.includes('构建') && f.includes('DeepSeek Reasoner'),
         12_000,
       )
     }, 20_000)
@@ -1123,13 +1123,13 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       testSetup.resize(100, 30)
       const frame = await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('0.9.0'),
+        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('0.9.1'),
       )
       const sameLine = frame
         .split('\n')
         .some((line) => line.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && line.includes('▄▀▀▀ █▀▀▀ █▀▀▀ █ ▄▀'))
       expect(sameLine).toBe(true)
-      expect(frame).toContain('0.9.0')
+      expect(frame).toContain('0.9.1')
     })
 
     it('1.04 renders <Home /> Prompt placeholder and swaps to Shell mode on leading ! prefix', async () => {
@@ -1288,7 +1288,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       )
       expect(sessionsFrame).toContain('Root engineering session')
       testSetup.mockInput.pressEscape()
-      await waitForRenderedFrame(testSetup, (f) => f.includes('0.9.0'))
+      await waitForRenderedFrame(testSetup, (f) => f.includes('0.9.1'))
     })
 
     it('1.11 opens @file mention Autocomplete popup from live filesystem catalog and inserts mention on Enter', async () => {
@@ -2197,6 +2197,7 @@ describe('2. In-Process src/dsh-adapter/* v2 Wire & Schema Fidelity', () => {
       })
       expect(res.status).toBe(200)
       expect(h.emittedCtxEvents.some((e) => e.event === 'tools/result')).toBe(true)
+      await new Promise((resolve) => setImmediate(resolve))
       const submittedArg = h.spies.submitInput.mock.calls[0]?.[0] ?? ''
       expect(submittedArg.startsWith('/office ')).toBe(true)
       expect(submittedArg).toContain('logo.png')

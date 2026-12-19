@@ -1,4 +1,4 @@
-import { createMemo, createSignal, Match, Show, Switch } from "solid-js"
+import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js"
 import { RGBA, TextAttributes, type MouseEvent } from "@opentui/core"
 import { useRenderer, type JSX } from "@opentui/solid"
 import type {
@@ -6,9 +6,9 @@ import type {
   SessionMessageAssistantReasoning,
   SessionMessageAssistantText,
 } from "@opencode/client"
-import { viewerMedia, type MediaItem } from "../../component/media/model"
+import { parseMarkdownMediaBlocks, viewerMedia, type MediaItem } from "../../component/media/model"
 import { MediaStrip } from "../../component/media/strip"
-import { useTranscriptMedia } from "../../config/flag"
+import { useRichMedia, useTranscriptMedia } from "../../config/flag"
 import { Spinner } from "../../component/spinner"
 import { useMedia } from "../../context/media"
 import { createSyntaxStyleMemo, useTheme, useThemes } from "../../context/theme"
@@ -197,11 +197,13 @@ function ReasoningHeader(props: {
   )
 }
 
-export function TextPart(props: {
-  last: boolean
-  part: SessionMessageAssistantText
+function TextMarkdownSegment(props: {
+  content: string
+  streaming: boolean
+  enableFind: boolean
+  messageID: string
   partID: string
-  message: SessionMessageAssistant
+  fullText: string
 }) {
   const ctx = use()
   const theme = useTheme()
@@ -209,41 +211,163 @@ export function TextPart(props: {
   const plugins = usePlugin()
   const links = useSessionLinks()
   const math = useInlineMath()
-  const find = useFindHighlight(() => ({
-    messageID: props.message.id,
-    partID: props.partID,
-    text: props.part.text.trim(),
-  }))
+  const find = props.enableFind
+    ? useFindHighlight(() => ({
+        messageID: props.messageID,
+        partID: props.partID,
+        text: props.fullText,
+      }))
+    : undefined
+
   return (
-    <Show when={props.part.text.trim()}>
+    <Show when={props.content}>
       <box paddingLeft={3} flexShrink={0}>
         <markdown
           ref={(renderable) => {
             links(renderable)
             math(renderable)
-            find(renderable)
+            find?.(renderable)
           }}
           syntaxStyle={syntax()}
           renderBlock={plugins.markdown()}
-          content={props.part.text.trim()}
-          streaming={props.message.time.completed === undefined}
+          content={props.content}
+          streaming={props.streaming}
           tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.border.base }}
           conceal={ctx.markdownMode() === "rendered"}
           fg={theme.markdown.text}
           bg={theme.background.base}
         />
       </box>
-      <SessionMedia match={inPart(props.message.id, props.partID)} />
     </Show>
   )
 }
 
-export function SessionMedia(props: { match: (item: MediaItem) => boolean; paddingLeft?: number }) {
+export function TextPart(props: {
+  last: boolean
+  part: SessionMessageAssistantText
+  partID: string
+  message: SessionMessageAssistant
+}) {
+  const ctx = use()
+  const richMedia = useRichMedia()
+  const transcriptMedia = useTranscriptMedia()
+  const gallery = () => ctx.media?.() ?? []
+  const streaming = () => props.message.time.completed === undefined
+
+  const partItems = createMemo(() => gallery().filter(inPart(props.message.id, props.partID)))
+  const partItemById = createMemo(() => new Map(partItems().map((item) => [item.id, item])))
+  const blocks = createMemo(() => parseMarkdownMediaBlocks(props.part.text))
+
+  const usePositionalBlocks = createMemo(
+    () =>
+      richMedia() &&
+      transcriptMedia() &&
+      ctx.markdownMode() === "rendered" &&
+      blocks().some((block) => block.kind === "images"),
+  )
+
+  const firstMarkdownBlockIndex = createMemo(() => blocks().findIndex((block) => block.kind === "markdown"))
+
+  const resolveBlockItems = (occurrenceIndices: readonly number[]): MediaItem[] =>
+    occurrenceIndices.flatMap((occIdx) => {
+      const matched = partItemById().get(`${props.message.id}:${props.partID}:md:${occIdx}`)
+      return matched ? [matched] : []
+    })
+
+  const renderedInlineIds = createMemo(() => {
+    if (!usePositionalBlocks()) return new Set<string>()
+    const ids = new Set<string>()
+    for (const block of blocks()) {
+      if (block.kind !== "images") continue
+      for (const item of resolveBlockItems(block.occurrenceIndices)) {
+        ids.add(item.id)
+      }
+    }
+    return ids
+  })
+
+  return (
+    <Show when={props.part.text.trim()}>
+      <Show
+        when={usePositionalBlocks()}
+        fallback={
+          <>
+            <TextMarkdownSegment
+              content={props.part.text.trim()}
+              streaming={streaming()}
+              enableFind={true}
+              messageID={props.message.id}
+              partID={props.partID}
+              fullText={props.part.text.trim()}
+            />
+            <SessionMedia match={inPart(props.message.id, props.partID)} />
+          </>
+        }
+      >
+        <For each={blocks()}>
+          {(block, index) => (
+            <Switch>
+              <Match when={block.kind === "markdown" ? block : undefined}>
+                {(mdBlock) => (
+                  <TextMarkdownSegment
+                    content={mdBlock().content}
+                    streaming={streaming() && index() === blocks().length - 1}
+                    enableFind={index() === firstMarkdownBlockIndex()}
+                    messageID={props.message.id}
+                    partID={props.partID}
+                    fullText={props.part.text.trim()}
+                  />
+                )}
+              </Match>
+              <Match when={block.kind === "images" ? block : undefined}>
+                {(imgBlock) => {
+                  const matchedItems = createMemo(() => resolveBlockItems(imgBlock().occurrenceIndices))
+                  return (
+                    <Show
+                      when={matchedItems().length > 0}
+                      fallback={
+                        <Show when={imgBlock().fallbackContent}>
+                          <TextMarkdownSegment
+                            content={imgBlock().fallbackContent}
+                            streaming={false}
+                            enableFind={false}
+                            messageID={props.message.id}
+                            partID={props.partID}
+                            fullText={props.part.text.trim()}
+                          />
+                        </Show>
+                      }
+                    >
+                      <SessionMedia items={matchedItems()} />
+                    </Show>
+                  )
+                }}
+              </Match>
+            </Switch>
+          )}
+        </For>
+        <SessionMedia
+          match={(item) => inPart(props.message.id, props.partID)(item) && !renderedInlineIds().has(item.id)}
+        />
+      </Show>
+    </Show>
+  )
+}
+
+export function SessionMedia(props: {
+  match?: (item: MediaItem) => boolean
+  items?: readonly MediaItem[]
+  paddingLeft?: number
+}) {
   const ctx = use()
   const media = useMedia()
   const gallery = () => ctx.media?.() ?? []
   const transcriptMedia = useTranscriptMedia()
-  const items = createMemo(() => (transcriptMedia() ? gallery().filter(props.match) : []))
+  const items = createMemo(() => {
+    if (!transcriptMedia()) return []
+    if (props.items !== undefined) return props.items
+    return props.match ? gallery().filter(props.match) : []
+  })
   const paddingLeft = () => props.paddingLeft ?? 3
 
   return (
