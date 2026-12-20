@@ -6,6 +6,7 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { deflateSync, inflateSync } from "node:zlib"
+import { resolveDshTuiVersion } from "../editor"
 
 export type MediaCache = ReturnType<typeof createMediaCache>
 
@@ -449,7 +450,7 @@ export async function fetchExternalImageBytes(url: string): Promise<Uint8Array> 
     const response = await networkFetch(trimmed, {
       headers: {
         Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        "User-Agent": "Mozilla/5.0 (compatible; DeepSeek-TUI/0.9.1; +https://www.deepseek.com)",
+        "User-Agent": `Mozilla/5.0 (compatible; DeepSeek-TUI/${resolveDshTuiVersion()}; +https://www.deepseek.com)`,
       },
       redirect: "follow",
       signal: AbortSignal.timeout(10_000),

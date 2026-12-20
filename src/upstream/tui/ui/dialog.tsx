@@ -166,9 +166,17 @@ export function DialogHeader(
         </text>
       )}
       {props.children}
-      <text fg={theme.text.muted} flexShrink={0} onMouseUp={() => (props.onClose ?? dialog.back)()}>
-        {closeLabel()}
-      </text>
+      <box
+        flexShrink={0}
+        onMouseUp={(e: { stopPropagation(): void }) => {
+          e.stopPropagation()
+          ;(props.onClose ?? dialog.back)()
+        }}
+      >
+        <text fg={theme.text.muted} wrapMode="none">
+          {closeLabel()}
+        </text>
+      </box>
     </box>
   )
   return (
@@ -378,7 +386,20 @@ function DialogFooterItem(props: { action: DialogFooterAction; variant: "primary
     </>
   )
   return (
-    <Show when={newDesigns()} fallback={<text onMouseUp={trigger}>{label(theme.text.muted)}</text>}>
+    <Show
+      when={newDesigns()}
+      fallback={
+        <box
+          flexShrink={0}
+          onMouseUp={(e: { stopPropagation(): void }) => {
+            e.stopPropagation()
+            trigger()
+          }}
+        >
+          <text wrapMode="none">{label(theme.text.muted)}</text>
+        </box>
+      }
+    >
       <box
         paddingLeft={1}
         paddingRight={1}
@@ -713,12 +734,31 @@ function init() {
     ],
   }))
 
+  function closeByNodeId(nodeId: string): boolean {
+    const idx = store.stack.findIndex((item) => item.nodeId === nodeId)
+    if (idx === -1) return false
+    const removed = store.stack.slice(idx)
+    const nextStack = store.stack.slice(0, idx)
+    for (const item of removed) {
+      savedFocusByFrame.delete(item.id)
+    }
+    setStore("stack", nextStack)
+    for (const item of removed) {
+      item.onClose?.()
+    }
+    const nextTop = nextStack.at(-1)
+    if (nextTop) restoreFrameFocus(nextTop.id)
+    else refocusRoot()
+    return true
+  }
+
   return {
     clear,
     push,
     replaceTop,
     replace,
     back,
+    closeByNodeId,
     pop() {
       back()
     },

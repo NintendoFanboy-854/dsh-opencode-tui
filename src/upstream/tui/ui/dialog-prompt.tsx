@@ -2,7 +2,7 @@ import { TextareaRenderable } from "@opentui/core"
 import { Keymap } from "../context/keymap"
 import { useTheme } from "../context/theme"
 import { DialogButtons, DialogFooter, DialogHeader, DialogLayout, useDialog, type DialogSize } from "./dialog"
-import { Show, createEffect, createSignal, onMount, type JSX } from "solid-js"
+import { Show, createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { Spinner } from "../component/spinner"
 import { useCursorStyle, useNewDesigns } from "../config"
 import { useRenderer } from "@opentui/solid"
@@ -122,7 +122,7 @@ export function DialogPrompt(props: DialogPromptProps) {
         setMaskedLen(textarea.plainText.length)
       }
     }, 30)
-    return () => clearInterval(timer)
+    onCleanup(() => clearInterval(timer))
   })
 
   onMount(() => {

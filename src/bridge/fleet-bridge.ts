@@ -151,8 +151,8 @@ const ZH_CN_STATUS_ENUM_MAP: Readonly<Record<string, string>> = {
   'allow-once': '仅允许一次', ask: '询问', deny: '拒绝', never: '免审批',
   high: '高', medium: '中', low: '低', minimal: '极低', xhigh: '极高', max: '最高', none: '无', off: '关闭',
   seq: '序号', atseq: '事件序号', 'read-only': '只读', readonly: '只读',
-  'workspace-write': '工作区读写', 'danger-full-access': '完全访问', auto: '自动评审', custom: '自定义', default: '默认',
-  followup: '跟进', steer: '引导', plan: '规划', context: '上下文',
+  'workspace-write': '工作区写入', 'danger-full-access': '完全访问', auto: '自动', custom: '自定义', default: '默认',
+  followup: '跟进', steer: '引导', plan: '计划模式', context: '上下文',
   'signed-out': '未登录', 'credential-stored': '已登录', initializing: '初始化中',
   'waiting-browser': '等待浏览器授权', exchanging: '交换凭证中', committing: '保存凭证中',
   expired: '已过期', opening: '正在打开', opened: '已打开',
@@ -904,7 +904,7 @@ export function completeSlashCommandArgs(
     }
     case 'plan': {
       const items: SlashArgCompletionItem[] = [
-        { value: 'off', label: 'off', description: isZh ? '退出规划模式并恢复执行' : 'Leave plan mode' },
+        { value: 'off', label: 'off', description: isZh ? '退出计划模式并恢复执行' : 'Leave plan mode' },
       ]
       return filterCompletionItems(items, prefix)
     }
@@ -1050,9 +1050,9 @@ const SLASH_COMMAND_META_SPECS: Readonly<Record<string, SlashCommandMetaSpec>> =
     hasCompleter: true,
   },
   plan: {
-    zhDescription: '进入或退出只读规划模式',
+    zhDescription: '进入或退出只读计划模式',
     enDescription: 'Enter or leave read-only plan mode',
-    zhArgHint: '[off | 规划说明]',
+    zhArgHint: '[off | 计划说明]',
     enArgHint: '[off | message]',
     hasCompleter: true,
   },
@@ -3106,6 +3106,99 @@ export async function forkSessionAction(
     }
   } catch (error) {
     return { ok: false, error: `分叉会话失败：${errorMessageText(error)}` }
+  } finally {
+    if (observed !== undefined) {
+      safeTry(() => (observed as unknown as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.(), undefined)
+    }
+  }
+}
+
+/**
+ * Persistently rewind a session by creating a durable child session with `origin: 'rewind'`
+ * seeded up to `cutSeq`, attaching it to the workspace, and archiving the source session.
+ */
+export async function rewindSessionAction(
+  ctx: Context,
+  sourceSessionId: string,
+  cutSeq: number,
+  locale: UiLocale = 'zh-CN',
+): Promise<FleetActionOutcome<ForkedSessionOutcome>> {
+  const isEn = locale === 'en-US'
+  const cleanSourceId = sourceSessionId.trim()
+  if (cleanSourceId.length === 0) {
+    return { ok: false, error: isEn ? 'Source session ID cannot be empty.' : '源会话 ID 不能为空。' }
+  }
+  if (!Number.isSafeInteger(cutSeq) || cutSeq < 0) {
+    return { ok: false, error: isEn ? 'Rewind cutSeq must be a non-negative integer.' : '回退序号必须为非负整数。' }
+  }
+
+  const liveSess = safeTry(() => ctx.sessions?.get?.(SessionId(cleanSourceId)), undefined)
+  if (liveSess !== undefined && typeof ctx.sessions?.flush === 'function') {
+    await ctx.sessions.flush(liveSess).catch(() => false)
+  }
+
+  const sessionQuery = safeCtxGet<SessionQueryEngine>(ctx, 'sessionQuery')
+  let observed: Awaited<ReturnType<SessionQueryEngine['observeSession']>> | undefined
+  try {
+    if (sessionQuery !== undefined && typeof sessionQuery.observeSession === 'function') {
+      observed = await sessionQuery.observeSession(SessionId(cleanSourceId))
+    }
+    const sourceHeader = observed?.header ?? liveSess?.header
+    const forkableData = (observed?.data ?? (liveSess as unknown as { data?: ForkableSessionData } | undefined)?.data) as
+      | (ForkableSessionData & { fork?: (id: SessionId, opts: { at: ReturnType<typeof SessionSeq>; meta: Record<string, unknown> }) => Promise<ForkableSessionData> })
+      | undefined
+    if (forkableData === undefined || typeof forkableData.fork !== 'function') {
+      return {
+        ok: false,
+        error: isEn
+          ? 'Current host session storage does not support persistent rewind (data.fork).'
+          : '当前宿主会话存储不支持持久化回退（data.fork）。',
+      }
+    }
+
+    const childId = SessionId(`tui-rewind-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`)
+    const childData = await forkableData.fork(childId, {
+      at: SessionSeq(cutSeq),
+      meta: {
+        origin: 'rewind',
+        parentSession: cleanSourceId,
+        isSeeded: true,
+      },
+    })
+
+    const liveAgentOpts = buildLiveDefaultAgentOptions(ctx)
+    let handle: AgentHandle | undefined
+    if (typeof ctx.agents?.createFromData === 'function') {
+      handle = await ctx.agents.createFromData(childData, {
+        mode: 'create',
+        ...(liveAgentOpts !== undefined ? { agentOptions: liveAgentOpts } : {}),
+        setup(agentCtx) { installModelSelection(agentCtx) },
+      })
+    }
+
+    const workspaceRegistry = safeCtxGet<WorkspaceRegistry>(ctx, 'workspaceRegistry')
+    if (workspaceRegistry !== undefined) {
+      if (sourceHeader?.cwd !== undefined && typeof workspaceRegistry.create === 'function') {
+        const ws = await workspaceRegistry.create(sourceHeader.cwd).catch(() => undefined)
+        if (ws !== undefined && typeof ws.attachSession === 'function') {
+          await ws.attachSession(childId).catch(() => undefined)
+        }
+      }
+      if (typeof workspaceRegistry.archiveSession === 'function') {
+        await workspaceRegistry.archiveSession(SessionId(cleanSourceId), { stopActivity: true })
+      }
+    }
+
+    return {
+      ok: true,
+      value: { sessionId: childId, ...(handle !== undefined ? { handle } : {}) },
+      toast: isEn ? `Rewound to new session ${childId.slice(0, 12)}` : `已持久化回退并生成会话 ${childId.slice(0, 12)}`,
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      error: isEn ? `Failed to rewind session: ${errorMessageText(error)}` : `持久化回退失败：${errorMessageText(error)}`,
+    }
   } finally {
     if (observed !== undefined) {
       safeTry(() => (observed as unknown as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.(), undefined)

@@ -4,7 +4,7 @@ import { Option, Schema, SchemaGetter } from "effect"
 import { isRecord } from "../util/record"
 import { useTuiPaths } from "./runtime"
 import { createSimpleContext } from "./helper"
-import { editorIntegration } from "../editor"
+import { editorIntegration, resolveDshTuiVersion } from "../editor"
 
 const MCP_PROTOCOL_VERSION = "2025-11-25"
 
@@ -225,7 +225,7 @@ export const { use: useEditorContext, provider: EditorContextProvider } = create
         request("initialize", {
           protocolVersion: MCP_PROTOCOL_VERSION,
           capabilities: {},
-          clientInfo: { name: "deepseek-harness", version: "0.9.0" },
+          clientInfo: { name: "deepseek-harness", version: resolveDshTuiVersion() },
         })
       })
 

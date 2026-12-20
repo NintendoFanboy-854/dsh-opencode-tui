@@ -265,17 +265,8 @@ export function Session(props: {
   const openingTab = () => busyTab(busyCounts({ data, sessionID: route.sessionID, location: location() }))
   const mediaSources = useMediaSources()
   const client = useClient()
-  createEffect(
-    on(
-      () => local.agent.current()?.id,
-      (agentID, previousAgentID) => {
-        if (!agentID || previousAgentID === undefined || agentID === previousAgentID) return
-        const currentSession = session()
-        if (!currentSession || currentSession.agent === agentID) return
-        void client.api.session.switchAgent({ sessionID: route.sessionID, agent: agentID }).catch(() => {})
-      },
-    ),
-  )
+  // Mode cycling via Shift+Tab / F10 updates ONLY the local composer badge & border color (zero idle RPC spam).
+  // The selected mode is committed to the backend when the user actually submits a prompt.
   const visible = createMemo(() =>
     galleryMessages(messages(), richMedia(), session()?.revert?.messageID, queuedPrompts()),
   )
@@ -867,23 +858,26 @@ export function Session(props: {
         })
         .then(() => {
           if (!claimed || !canOpen()) return
-          dialog.replace(() => (
-            <DialogGoUpsell
-              reset={freeLimitReset(event.data.error.retryAfterMs, event.created)}
-              canContinue={hasRecalledPrompt}
-              onDontShowAgain={() => {
-                updateGoUpsellMemory((draft) => {
-                  draft.dontShow = true
-                })
-                void updateGoUpsell((draft) => {
-                  draft.dontShow = true
-                }).catch(() => undefined)
-              }}
-              onSubscribe={() => {
-                prompt()?.submit()
-              }}
-            />
-          ))
+          dialog.push(
+            () => (
+              <DialogGoUpsell
+                reset={freeLimitReset(event.data.error.retryAfterMs, event.created)}
+                canContinue={hasRecalledPrompt}
+                onDontShowAgain={() => {
+                  updateGoUpsellMemory((draft) => {
+                    draft.dontShow = true
+                  })
+                  void updateGoUpsell((draft) => {
+                    draft.dontShow = true
+                  }).catch(() => undefined)
+                }}
+                onSubscribe={() => {
+                  prompt()?.submit()
+                }}
+              />
+            ),
+            { nodeId: "session:go-upsell" },
+          )
         })
     }),
   )
@@ -916,62 +910,92 @@ export function Session(props: {
       return { composer: appendToSessionPrompt(sessionID, restored, renderer.widthMethod, { redoable: false }) }
     })
   const openQueuedPrompts = () =>
-    dialog.replace(() => (
-      <DialogSelect
-        title="待发消息队列"
-        searchInTitle
-        titlePlaceholder="搜索待发消息"
-        options={queuedPrompts().map((prompt, index) => ({
-          title: prompt.text,
-          value: prompt.id,
-          footer: `第 ${index + 1} / ${queuedPrompts().length} 条`,
-        }))}
-        onSelect={(option) => {
-          void mutatePending("steer", option.value).then((steered) => {
-            if (steered) dialog.clear()
+    dialog.push(
+      () => {
+        const options = createMemo(() => {
+          const list = pendingUsers()
+          return list.map((item, index) => {
+            const tag = item.delivery === "steer" ? "[下一步插话]" : "[下一轮排队]"
+            return {
+              title: `${tag} ${item.payload.text}`,
+              value: item.id,
+              footer: `第 ${index + 1} / ${list.length} 条`,
+            }
           })
-        }}
-        actions={[
-          {
-            command: "queued_prompt.delete",
-            title: "删除",
-            onTrigger: (option) => {
-              const last = queuedPrompts().length === 1
-              void mutatePending("cancel", option.value).then((cancelled) => {
-                if (cancelled && last) dialog.clear()
+        })
+        return (
+          <DialogSelect
+            title="待发消息队列"
+            searchInTitle
+            titlePlaceholder="搜索待发消息"
+            options={options()}
+            onSelect={(option) => {
+              void mutatePending("steer", option.value).then((steered) => {
+                if (steered) dialog.clear()
               })
-            },
-          },
-          {
-            command: "queued_prompt.undo",
-            title: "撤回至输入框",
-            onTrigger: (option) => {
-              const target = prompt()
-              const queued = queuedPrompts().find((item) => item.id === option.value)
-              if (!target || !queued) return
-              if (target.mode === "shell" && target.current.text) {
-                toast.show({ message: "请先退出终端命令模式再撤回待发消息", variant: "error" })
-                return
-              }
-              void undoPending(queued.id, queued.payload, "撤回")
-                .then((undone) => {
-                  if (!undone || sessionDisposed) return
-                  dialog.clear()
-                  undone.composer?.focus()
-                })
-                .catch((error) =>
-                  toast.show({
-                    title: "撤回待发消息失败",
-                    message: errorMessage(error),
-                    variant: "error",
-                  }),
-                )
-            },
-          },
-        ]}
-        footerHints={[{ title: "立即发送", label: "enter", group: "primary" }]}
-      />
-    ))
+            }}
+            actions={[
+              {
+                command: "queued_prompt.toggle",
+                bind: "ctrl+t",
+                title: "切换插话/排队",
+                onTrigger: (option) => {
+                  const item = pendingUsers().find((entry) => entry.id === option.value)
+                  if (!item) return
+                  const next = item.delivery === "steer" ? "queue" : "steer"
+                  void mutatePending(next, option.value)
+                },
+              },
+              {
+                command: "queued_prompt.delete",
+                bind: "ctrl+d",
+                title: "删除",
+                onTrigger: (option) => {
+                  const last = pendingUsers().length === 1
+                  void mutatePending("cancel", option.value).then((cancelled) => {
+                    if (cancelled && last) dialog.clear()
+                  })
+                },
+              },
+              {
+                command: "queued_prompt.undo",
+                bind: "ctrl+u",
+                title: "撤回至输入框",
+                onTrigger: (option) => {
+                  const target = prompt()
+                  const queued = pendingUsers().find((item) => item.id === option.value)
+                  if (!target || !queued) return
+                  if (target.mode === "shell" && target.current.text) {
+                    toast.show({ message: "请先退出终端命令模式再撤回待发消息", variant: "error" })
+                    return
+                  }
+                  void undoPending(queued.id, queued.payload, "撤回")
+                    .then((undone) => {
+                      if (!undone || sessionDisposed) return
+                      dialog.clear()
+                      undone.composer?.focus()
+                    })
+                    .catch((error) =>
+                      toast.show({
+                        title: "撤回待发消息失败",
+                        message: errorMessage(error),
+                        variant: "error",
+                      }),
+                    )
+                },
+              },
+            ]}
+            footerHints={[
+              { title: "立即插话", label: "enter", group: "primary" },
+              { title: "切换", label: "ctrl+t", group: "secondary" },
+              { title: "撤回", label: "ctrl+u", group: "secondary" },
+              { title: "删除", label: "ctrl+d", group: "secondary" },
+            ]}
+          />
+        )
+      },
+      { nodeId: "session:pending-inbox" },
+    )
   const alignMessage = (messageID: string, top: number) => {
     scroll.stickyScroll = false
     setNavigationMessage(messageID)
@@ -1218,14 +1242,14 @@ export function Session(props: {
       title: "向上翻页",
       group: "会话",
       palette: undefined,
-      run: () => moveTranscript(-scroll.height / 2),
+      run: () => moveTranscript(-Math.max(1, Math.floor((scroll?.height ?? 2) / 2))),
     },
     {
       id: "session.page.down",
       title: "向下翻页",
       group: "会话",
       palette: undefined,
-      run: () => moveTranscript(scroll.height / 2),
+      run: () => moveTranscript(Math.max(1, Math.floor((scroll?.height ?? 2) / 2))),
     },
     {
       id: "session.line.up",
@@ -1386,15 +1410,18 @@ export function Session(props: {
       group: "会话",
       slash: { name: "fork" },
       run: () => {
-        dialog.replace(() => (
-          <DialogFork
-            sessionID={route.sessionID}
-            onMove={(messageID) => {
-              if (!messageID) return
-              jumpToMessage(messageID)
-            }}
-          />
-        ))
+        dialog.push(
+          () => (
+            <DialogFork
+              sessionID={route.sessionID}
+              onMove={(messageID) => {
+                if (!messageID) return
+                jumpToMessage(messageID)
+              }}
+            />
+          ),
+          { nodeId: "session:fork" },
+        )
       },
     },
     {
@@ -1740,7 +1767,7 @@ export function Session(props: {
       title: "查看待发队列",
       id: "session.queued_prompts",
       group: "输入",
-      enabled: queuedPrompts().length > 0,
+      enabled: pendingUsers().length > 0,
       run: openQueuedPrompts,
     },
     {
@@ -1998,7 +2025,13 @@ export function Session(props: {
                   <Show when={forms()[0]?.id} keyed>
                     {(_) => {
                       const form = forms()[0]
-                      return form ? <FormPrompt form={form} /> : null
+                      return form ? (
+                        <FormPrompt
+                          form={form}
+                          onPageUp={() => moveTranscript(-Math.max(4, Math.floor((scroll?.height ?? 16) / 2)))}
+                          onPageDown={() => moveTranscript(Math.max(4, Math.floor((scroll?.height ?? 16) / 2)))}
+                        />
+                      ) : null
                     }}
                   </Show>
                 </Match>
@@ -2518,10 +2551,11 @@ function SessionSwitchMessageV2(props: { message: SessionMessageInfo }) {
     )
   const text = () => {
     if (props.message.type === "agent-switched") {
-      const agent = formatAgentDisplayName(props.message.agent)
+      const rawAgent = formatAgentDisplayName(props.message.agent)
+      const label = rawAgent.endsWith("模式") ? rawAgent : `${rawAgent} 模式`
       if (props.message.previous && props.message.previous !== props.message.agent)
-        return `已从 ${formatAgentDisplayName(props.message.previous)} 切换至 ${agent} 模式`
-      return `已切换至 ${agent} 模式`
+        return `已从 ${formatAgentDisplayName(props.message.previous)} 切换至 ${label}`
+      return `已切换至 ${label}`
     }
     if (props.message.type === "model-switched") {
       const { model, previous } = props.message
@@ -2878,16 +2912,28 @@ function UserMessage(props: { message: SessionMessageUser }) {
   const color = createMemo(() => {
     const message = props.message as {
       agent?: string
-      metadata?: { modeSnapshot?: { color?: string; effectiveMode?: string } }
+      metadata?: { modeSnapshot?: { color?: string; effectiveMode?: string; agent?: string } }
     }
+    const agentID =
+      message.metadata?.modeSnapshot?.agent ??
+      message.metadata?.modeSnapshot?.effectiveMode ??
+      message.agent ??
+      "workspace-write"
+    const canonicalColor: Record<string, string> = {
+      build: "#5b9bd5",
+      "workspace-write": "#5b9bd5",
+      plan: "#f5a742",
+      "danger-full-access": "#ef5350",
+      "read-only": "#38bdf8",
+      auto: "#a78bfa",
+      custom: "#c084fc",
+    }
+    const fixed = canonicalColor[agentID]
+    if (fixed) return RGBA.fromHex(fixed)
     const snapshotColor = message.metadata?.modeSnapshot?.color
     if (typeof snapshotColor === "string" && /^#[0-9a-f]{6}$/i.test(snapshotColor)) {
       return RGBA.fromHex(snapshotColor)
     }
-    const agentID =
-      message.metadata?.modeSnapshot?.effectiveMode ??
-      message.agent ??
-      "build"
     return local.agent.color(agentID)
   })
   const delivery = createMemo(() => ctx.pendingDelivery(props.message.id))
@@ -2902,7 +2948,7 @@ function UserMessage(props: { message: SessionMessageUser }) {
     <Show when={props.message.text.trim() || files().length || skills().length}>
       <box
         border={["left"]}
-        borderColor={delivery() ? theme.border.base : color()}
+        borderColor={color()}
         customBorderChars={SplitBorder.customBorderChars}
         backgroundColor={theme.background.raised.base}
       >
@@ -2921,24 +2967,29 @@ function UserMessage(props: { message: SessionMessageUser }) {
             // The app opens the clicked link.
             if (clickedLink(renderer, event)) return
             if (delivery() === "steer") {
-              dialog.replace(() => (
-                <DialogSelect
-                  title="待处理消息"
-                  renderFilter={!newDesigns()}
-                  options={[
-                    { title: "移入待发队列", value: "queue" as const },
-                    { title: "删除", value: "cancel" as const },
-                  ]}
-                  onSelect={(option) => {
-                    void updatePendingSteer(option.value)
-                  }}
-                />
-              ))
+              dialog.push(
+                () => (
+                  <DialogSelect
+                    title="待处理消息"
+                    renderFilter={!newDesigns()}
+                    options={[
+                      { title: "移入待发队列", value: "queue" as const },
+                      { title: "删除", value: "cancel" as const },
+                    ]}
+                    onSelect={(option) => {
+                      void updatePendingSteer(option.value)
+                    }}
+                  />
+                ),
+                { nodeId: "session:pending-steer-action" },
+              )
               return
             }
             // The dialog outlives this row, whose props go stale when a resync drops the message.
             const messageID = props.message.id
-            dialog.replace(() => <DialogMessage messageID={messageID} sessionID={ctx.sessionID} />)
+            dialog.push(() => <DialogMessage messageID={messageID} sessionID={ctx.sessionID} />, {
+              nodeId: "session:message-detail",
+            })
           }}
           paddingTop={1}
           paddingBottom={1}
@@ -3032,60 +3083,81 @@ function QueuedPromptDock(props: {
       customBorderChars={SplitBorder.customBorderChars}
       onMouseOver={() => setHover(true)}
       onMouseOut={() => setHover(false)}
-      onMouseUp={props.onOpen}
     >
       <box
         width="100%"
         paddingTop={1}
         paddingBottom={1}
         paddingLeft={2}
-        paddingRight={2}
+        paddingRight={1}
         backgroundColor={hover() ? theme.decrease(theme.background.raised.base) : theme.background.raised.base}
         flexDirection="row"
-        gap={2}
+        gap={1}
         justifyContent="space-between"
       >
-        <text fg={theme.text.muted} wrapMode="none" truncate flexGrow={1} flexShrink={1} minWidth={0}>
-          <span style={{ fg: badgeColor() }}>{badgeLabel()}</span>
-          <span style={{ fg: theme.text.base }}> {props.prompts.length} 条待发</span>
-          <Show when={next()}>{(text) => <> · {text()}</>}</Show>
-        </text>
-        <box flexDirection="row" gap={2} flexShrink={0}>
+        <box
+          flexGrow={1}
+          flexShrink={1}
+          minWidth={0}
+          onMouseUp={(event) => {
+            event.stopPropagation()
+            props.onOpen()
+          }}
+        >
+          <text fg={theme.text.muted} wrapMode="none" truncate>
+            <span style={{ fg: badgeColor() }}>{badgeLabel()}</span>
+            <span style={{ fg: theme.text.base }}> {props.prompts.length} 条待发</span>
+            <Show when={next()}>{(text) => <> · {text()}</>}</Show>
+          </text>
+        </box>
+        <box flexDirection="row" gap={1} flexShrink={0}>
           <Show when={!isSteer() && props.onPromote && head()}>
-            <text
-              fg={theme.text.action.secondary.base}
+            <box
+              paddingLeft={1}
+              paddingRight={1}
+              flexShrink={0}
               onMouseUp={(event) => {
                 event.stopPropagation()
                 const item = head()
                 if (item) props.onPromote?.(item.id)
               }}
             >
-              立即插话
-            </text>
+              <text fg={theme.text.action.secondary.base} wrapMode="none">
+                立即插话
+              </text>
+            </box>
           </Show>
           <Show when={props.onEdit && head()}>
-            <text
-              fg={theme.text.muted}
+            <box
+              paddingLeft={1}
+              paddingRight={1}
+              flexShrink={0}
               onMouseUp={(event) => {
                 event.stopPropagation()
                 const item = head()
                 if (item) props.onEdit?.(item.id)
               }}
             >
-              编辑
-            </text>
+              <text fg={theme.text.muted} wrapMode="none">
+                编辑
+              </text>
+            </box>
           </Show>
           <Show when={props.onCancel && head()}>
-            <text
-              fg={theme.text.muted}
+            <box
+              paddingLeft={1}
+              paddingRight={1}
+              flexShrink={0}
               onMouseUp={(event) => {
                 event.stopPropagation()
                 const item = head()
                 if (item) props.onCancel?.(item.id)
               }}
             >
-              撤回
-            </text>
+              <text fg={theme.text.muted} wrapMode="none">
+                撤回
+              </text>
+            </box>
           </Show>
         </box>
       </box>
@@ -3275,7 +3347,9 @@ function SessionImages(props: { images: readonly { uri: string }[]; paddingLeft?
                 onMouseUp={(event: MouseEvent) => {
                   if (event.button !== 0) return
                   event.stopPropagation()
-                  dialog.replace(() => <DialogImagePreview images={images()} initial={index()} />)
+                  dialog.push(() => <DialogImagePreview images={images()} initial={index()} />, {
+                    nodeId: "session:image-preview",
+                  })
                 }}
               >
                 <Show when={!media.failed()} fallback={<text>无预览</text>}>
@@ -4076,7 +4150,7 @@ function Execute(props: ToolProps) {
   const openDetails = () => {
     // The dialog outlives this row, whose props go stale when a resync drops the message.
     const part = props.part
-    dialog.replace(() => <DialogExecute part={part} />)
+    dialog.push(() => <DialogExecute part={part} />, { nodeId: "session:execute-detail" })
   }
 
   return (
@@ -4302,8 +4376,13 @@ function Question(props: ToolProps) {
         </BlockTool>
       </Match>
       <Match when={true}>
-        <InlineTool icon="→" pending="正在等待确认…" complete={count()} part={props.part}>
-          已确认 {count()} 个问题
+        <InlineTool
+          icon={answers() || props.part.state.status === "completed" ? "→" : "⋯"}
+          pending={`等待确认 ${count()} 个问题`}
+          complete={Boolean(answers() || props.part.state.status === "completed")}
+          part={props.part}
+        >
+          {`已回答 ${count()} 个问题`}
         </InlineTool>
       </Match>
     </Switch>

@@ -5,6 +5,7 @@ import { batch, createEffect, createMemo, createSignal, For, Show } from "solid-
 import { OneCellSpinner } from "../../../component/one-cell-spinner"
 import { useConfig } from "../../../config"
 import { entrySplashLayout } from "../../../mini/splash"
+import { resolveDshTuiVersion } from "../../../editor"
 import { stringWidth } from "../../../util/string-width"
 import { StoryFooter } from "./footer"
 import type { Story } from "./index"
@@ -32,7 +33,7 @@ function OneCellSpinnerStory(props: { context: Plugin.Context }) {
   const previewWidth = () => (solo() ? Math.min(dimensions().width, 64) : dimensions().width)
   const speeds = createMemo(() => (dimensions().width >= 60 ? [0.5, 1, 2] : [speed()]))
   const splash = createMemo(() =>
-    entrySplashLayout({ width: Math.max(1, previewWidth() - 8), version: "0.9.0", detail: "~/src/deepseek" }),
+    entrySplashLayout({ width: Math.max(1, previewWidth() - 8), version: resolveDshTuiVersion(), detail: "~/src/deepseek" }),
   )
   let scroll: ScrollBoxRenderable | undefined
   const revealSelected = () => {

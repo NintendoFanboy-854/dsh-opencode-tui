@@ -4,15 +4,25 @@ import { DialogSelect } from "../ui/dialog-select"
 import { useDialog } from "../ui/dialog"
 
 const AGENT_TITLE_ZH: Record<string, string> = {
-  build: "构建模式",
-  plan: "规划模式",
+  "workspace-write": "工作区写入",
+  build: "工作区写入",
+  plan: "计划模式",
+  "danger-full-access": "完全访问",
+  "read-only": "只读",
+  auto: "自动",
+  custom: "自定义",
   general: "通用执行子代理",
   explore: "代码探索子代理",
 }
 
 const AGENT_DESCRIPTION_ZH: Record<string, string> = {
-  build: "默认编码与执行模式，可直接读写文件与运行命令",
-  plan: "只读规划与架构分析模式，生成可执行方案而不直接修改代码",
+  "workspace-write": "默认工作区写入权限预设，可在工作区内编辑文件并执行命令",
+  build: "默认工作区写入权限预设，可在工作区内编辑文件并执行命令",
+  plan: "计划模式，专注方案设计与分析而不直接修改文件",
+  "danger-full-access": "完全访问权限预设，允许无限制访问文件与执行命令",
+  "read-only": "只读权限预设，仅允许浏览与检索而不修改文件",
+  auto: "自动权限预设，根据操作风险动态评估",
+  custom: "自定义权限预设",
   general: "通用多步骤调研与子任务执行子代理",
   explore: "快速代码库检索与结构探索子代理",
 }

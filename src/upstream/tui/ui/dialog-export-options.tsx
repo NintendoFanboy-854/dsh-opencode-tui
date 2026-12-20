@@ -1,7 +1,7 @@
 import { Keymap } from "../context/keymap"
 import { useNewDesigns } from "../config"
 import { useTheme } from "../context/theme"
-import { DialogHeader, DialogLayout, type DialogContext } from "./dialog"
+import { DialogHeader, DialogLayout, useDialog, type DialogContext } from "./dialog"
 import { DialogSelect, DialogSelectChoice } from "./dialog-select"
 import { createStore } from "solid-js/store"
 import { createMemo, createSignal, For, Show } from "solid-js"
@@ -137,6 +137,7 @@ function DialogExportOptionsList(props: DialogExportOptionsProps) {
 }
 
 function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
+  const dialog = useDialog()
   const theme = useTheme().surface("dialog")
   const markColor = (active: boolean, checked: boolean) =>
     active ? theme.text.formfield.focused : checked ? theme.text.formfield.selected : theme.text.muted
@@ -178,6 +179,7 @@ function LegacyDialogExportOptions(props: DialogExportOptionsProps) {
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: dialog.isTopFrame(),
     commands: [
       { bind: "tab", title: "下一导出选项", group: "对话框", run: () => move(1) },
       { bind: "shift+tab", title: "上一导出选项", group: "对话框", run: () => move(-1) },
@@ -300,7 +302,7 @@ DialogExportOptions.show = (dialog: DialogContext, defaultThinking: boolean) => 
     tools: boolean
     sanitize: boolean
   } | null>((resolve) => {
-    dialog.replace(
+    dialog.push(
       () => (
         <DialogExportOptions
           defaultThinking={defaultThinking}
@@ -309,6 +311,7 @@ DialogExportOptions.show = (dialog: DialogContext, defaultThinking: boolean) => 
         />
       ),
       () => resolve(null),
+      { nodeId: "dialog:export-options", title: "导出会话记录" },
     )
   })
 }

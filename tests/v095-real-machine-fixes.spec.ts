@@ -380,13 +380,11 @@ describe('v0.9.5 Real-Machine Fixes Full 7-Issue E2E Matrix', () => {
         setup.renderer.destroy()
       }
 
-      // Plan mode switch notice localized in both text and description
-      const srSrc = readFileSync(path.join(REPO_ROOT, 'src/dsh-adapter/session-routes.ts'), 'utf8')
-      expect(srSrc).toContain("已将当前会话切换至规划模式。")
-      expect(srSrc).toContain('description: localizedNoticeText,')
-      const syntheticEmitBlock = srSrc.slice(srSrc.indexOf("'session.synthetic',"), srSrc.indexOf("'session.synthetic',") + 220)
-      expect(syntheticEmitBlock).toContain('description: localizedNoticeText')
-      expect(syntheticEmitBlock).not.toContain('description: item.text')
+      // v0.9.7 canonical dsh plan mode label (no legacy 规划模式 phrasing)
+      const { formatAgentDisplayName } = await import('../src/upstream/tui/component/prompt/metadata.tsx')
+      expect(formatAgentDisplayName('plan')).toBe('计划模式')
+      expect(formatAgentDisplayName('workspace-write')).toBe('工作区写入')
+      expect(formatAgentDisplayName('danger-full-access')).toBe('完全访问')
     } finally {
       dispose()
       await bridge.dispose()

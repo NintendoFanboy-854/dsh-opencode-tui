@@ -2343,7 +2343,12 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
                     enabled: cfg.disabled !== true,
                   }
                 : cfg
-          await shared.bridge.savePluginConfigField(mcpManagerEntry.id, ['servers', serverName], dshEntry).catch(() => {})
+          try {
+            await shared.bridge.savePluginConfigField(mcpManagerEntry.id, ['servers', serverName], dshEntry)
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error)
+            return errorResponse(500, 'McpConfigSaveError', `保存 MCP 配置失败：${msg}`)
+          }
         }
         await shared.bridge.refreshFleet?.()
         emitSse('mcp.status.changed', {})
@@ -2356,7 +2361,12 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
           e => e.pluginName.includes('mcp-manager') || e.id.includes('mcp-manager'),
         )
         if (mcpManagerEntry !== undefined) {
-          await shared.bridge.savePluginConfigField(mcpManagerEntry.id, ['servers', serverName], undefined).catch(() => {})
+          try {
+            await shared.bridge.savePluginConfigField(mcpManagerEntry.id, ['servers', serverName], undefined)
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error)
+            return errorResponse(500, 'McpConfigDeleteError', `删除 MCP 配置失败：${msg}`)
+          }
         }
         await shared.bridge.refreshFleet?.()
         emitSse('mcp.status.changed', {})

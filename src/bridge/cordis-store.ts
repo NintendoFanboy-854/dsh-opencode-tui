@@ -1542,18 +1542,31 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       safeTry(() => listener(), undefined)
     }
   }
+  let lastModeNoticeText: string | undefined
   const localizePlanModeNotice = (raw: string): string => {
     if (raw === 'The user switched this session to plan mode.') {
-      return '已将当前会话切换至规划模式。'
+      return '已将当前会话切换至计划模式。'
     }
     if (raw === 'The user switched this session back to the default mode.') {
-      return '已将当前会话切回默认构建模式。'
+      return '已将当前会话切回工作区写入。'
     }
     return raw
   }
   const pushSystemNotice = (level: 'info' | 'warning' | 'error', text: string, timestamp = Date.now()): void => {
-    const sanitized = localizePlanModeNotice(hostServices.redactText(text.trim()))
-    if (sanitized.length > 0) mutateTranscript(items => [...items, { kind: 'system-notice', id: `notice-${String(++noticeCounter)}`, level, text: sanitized, timestamp }])
+    const trimmed = text.trim()
+    const isModeSwitchNotice =
+      trimmed === 'The user switched this session to plan mode.'
+      || trimmed === 'The user switched this session back to the default mode.'
+      || /^The user switched this session (?:to|back to) /u.test(trimmed)
+    const sanitized = localizePlanModeNotice(hostServices.redactText(trimmed))
+    if (sanitized.length === 0) return
+    if (isModeSwitchNotice) {
+      if (lastModeNoticeText === sanitized) return
+      lastModeNoticeText = sanitized
+    } else {
+      lastModeNoticeText = undefined
+    }
+    mutateTranscript(items => [...items, { kind: 'system-notice', id: `notice-${String(++noticeCounter)}`, level, text: sanitized, timestamp }])
   }
   const extractErrorMeta = (
     err: unknown,
@@ -2007,7 +2020,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
             ...(parsedArguments !== undefined ? { parsedArguments } : {}),
             ...(errorReason !== undefined ? { errorReason } : {}),
             ...(images.length > 0 ? { images } : {}),
-          })
+            ...(meta !== undefined ? { resultMeta: meta } : {}),
+          } as NormalizedToolCard)
         })
         if (classifyToolSemantics(ctx, agent, completedToolName, undefined, toolResult).mutatesFiles) {
           invalidateFleetSnapshotCache()
@@ -2038,9 +2052,31 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         invalidateFleetSnapshotCache()
         void refreshFleet(); break
       case 'goal/change':
-      case 'plan/mode':
-      case 'permission/preset':
         void refreshFleet(); break
+      case 'plan/mode': {
+        const pmData = (event as unknown as { readonly data?: unknown }).data
+        if (isPlainRecord(pmData) && typeof pmData.active === 'boolean') {
+          const nextCollab: CollaborationMode = pmData.active ? 'plan' : lastNonPlanMode
+          if (state.collaborationMode !== nextCollab) {
+            setState('collaborationMode', nextCollab)
+            bumpMutationSeq()
+            refreshRegisteredToolNames()
+          }
+        }
+        void refreshFleet(); break
+      }
+      case 'permission/preset': {
+        const ppData = (event as unknown as { readonly data?: unknown }).data
+        if (isPlainRecord(ppData) && typeof ppData.preset === 'string' && ppData.preset.trim().length > 0) {
+          const nextPreset = ppData.preset.trim()
+          setState('activePreset', nextPreset)
+          if (nextPreset === 'workspace-write' || nextPreset === 'read-only' || nextPreset === 'danger-full-access' || nextPreset === 'auto') {
+            setState('permissionPreset', nextPreset)
+          }
+          bumpMutationSeq()
+        }
+        void refreshFleet(); break
+      }
       default: {
         const dyn = event as unknown as { readonly type: string; readonly seq: number; readonly time: number; readonly data?: unknown }
         if (dyn.type === 'llm/retry-started' && isPlainRecord(dyn.data) && typeof dyn.data.turn === 'number' && typeof dyn.data.step === 'number') {
@@ -2166,7 +2202,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
               fallbackText,
               ...(errReason !== undefined ? { errorReason: errReason } : {}),
               ...(images.length > 0 ? { images } : {}),
-            })
+              ...(meta !== undefined ? { resultMeta: meta } : {}),
+            } as NormalizedToolCard)
           })
           if (classifyToolSemantics(ctx, agent, subToolName, parsedArguments, toolResult).mutatesFiles) {
             invalidateFleetSnapshotCache()
@@ -3303,8 +3340,22 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       }
     }
     if (childEvents === undefined) {
-      const persistence = safeCtxGet<{ readEvents?: (id: SessionId) => Promise<readonly SessionEvent[]> }>(ctx, 'sessionPersistence')
-      if (persistence !== undefined && typeof persistence.readEvents === 'function') {
+      const persistence = safeCtxGet<{
+        open?: (id: SessionId, mode: 'read') => Promise<{ read: (start: number, count: number) => Promise<readonly SessionEvent[]>; close?: () => Promise<void> | void }>
+        readEvents?: (id: SessionId) => Promise<readonly SessionEvent[]>
+      }>(ctx, 'sessionPersistence')
+      if (persistence !== undefined && typeof persistence.open === 'function') {
+        let handle: { read: (start: number, count: number) => Promise<readonly SessionEvent[]>; close?: () => Promise<void> | void } | undefined
+        try {
+          handle = await persistence.open(SessionId(cleanChildId), 'read')
+          const evs = await handle.read(0, Number.MAX_SAFE_INTEGER)
+          if (Array.isArray(evs)) childEvents = [...evs]
+        } catch {
+          childEvents = undefined
+        } finally {
+          await Promise.resolve(handle?.close?.()).catch(() => undefined)
+        }
+      } else if (persistence !== undefined && typeof persistence.readEvents === 'function') {
         childEvents = await persistence.readEvents(SessionId(cleanChildId)).catch(() => undefined)
       }
     }

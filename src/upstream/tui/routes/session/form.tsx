@@ -74,7 +74,7 @@ type FormDraft = {
 
 const drafts = new Map<string, FormDraft>()
 
-export function FormPrompt(props: { form: FormWithLocation }) {
+export function FormPrompt(props: { form: FormWithLocation; onPageUp?: () => void; onPageDown?: () => void }) {
   const data = useData()
   const theme = useTheme()
   const renderer = useRenderer()
@@ -135,12 +135,55 @@ export function FormPrompt(props: { form: FormWithLocation }) {
     return field.type === "boolean" || (field.type === "string" && field.options !== undefined)
   })
   const tabs = createMemo(() => (single() ? 1 : fields().length + 1))
-  const tabbed = createMemo(() => {
-    const width = fields().reduce(
-      (sum, item) => sum + stringWidth(truncate(formLabel(item), 24)) + 3,
-      stringWidth("提交") + 3,
-    )
-    return width <= dimensions().width - 8
+  const cleanText = (value: string | undefined) => (value ?? "").replace(/\r\n?/g, "\n")
+  const stepWindow = createMemo(() => {
+    const list = fields()
+    const total = list.length
+    if (single() || total === 0)
+      return {
+        start: 0,
+        end: total,
+        hasLeft: false,
+        hasRight: false,
+        items: [] as { item: FormField; index: number; label: string }[],
+      }
+    const avail = Math.max(24, dimensions().width - 18)
+    const labelOf = (item: FormField, idx: number) =>
+      `[${idx + 1}/${total} ${truncate(cleanText(formLabel(item)), 12)}]`
+    const widths = list.map((item, idx) => stringWidth(labelOf(item, idx)) + 2)
+    const focus = Math.min(Math.max(0, store.tab), total - 1)
+    let start = focus
+    let end = focus + 1
+    let used = widths[focus] ?? 0
+    while (true) {
+      let expanded = false
+      const leftReserve = start > 0 ? 2 : 0
+      const rightReserve = end < total ? 2 : 0
+      if (end < total && used + (widths[end] ?? 0) + leftReserve + rightReserve <= avail) {
+        used += widths[end] ?? 0
+        end++
+        expanded = true
+      }
+      const leftReserve2 = start > 0 ? 2 : 0
+      const rightReserve2 = end < total ? 2 : 0
+      if (start > 0 && used + (widths[start - 1] ?? 0) + leftReserve2 + rightReserve2 <= avail) {
+        used += widths[start - 1] ?? 0
+        start--
+        expanded = true
+      }
+      if (!expanded) break
+    }
+    return {
+      start,
+      end,
+      hasLeft: start > 0,
+      hasRight: end < total,
+      items: list.slice(start, end).map((item, offset) => ({
+        item,
+        index: start + offset,
+        label: labelOf(item, start + offset),
+      })),
+    }
   })
   const completed = (item: FormField) => {
     const value = store.answers[item.key]
@@ -815,11 +858,23 @@ export function FormPrompt(props: { form: FormWithLocation }) {
   const messageLines = createMemo(() => (message() ?? "").split(/\r?\n/))
   const messageOverflows = createMemo(() => messageLines().length > bodyMaxHeight())
   const scrollBodyBy = (delta: number) => {
-    if (confirm()) {
-      review?.scrollBy(delta)
+    const target = confirm() ? review : bodyScroll
+    if (!target) {
+      if (delta < 0) props.onPageUp?.()
+      else if (delta > 0) props.onPageDown?.()
       return
     }
-    bodyScroll?.scrollBy(delta)
+    const maxScroll = Math.max(0, (target.scrollHeight ?? 0) - (target.viewport?.height ?? target.height ?? 0))
+    const currentTop = target.scrollTop ?? 0
+    if (delta < 0 && currentTop <= 0 && props.onPageUp) {
+      props.onPageUp()
+      return
+    }
+    if (delta > 0 && currentTop >= maxScroll && props.onPageDown) {
+      props.onPageDown()
+      return
+    }
+    target.scrollBy(delta)
   }
 
   return (
@@ -851,57 +906,63 @@ export function FormPrompt(props: { form: FormWithLocation }) {
             <text fg={theme.text.base}>{message()}</text>
           </scrollbox>
         </Show>
-        <Show when={!single() && !tabbed()}>
-          <box flexDirection="row" gap={3} paddingLeft={1}>
-            <text fg={theme.text.muted}>
-              {confirm() ? "确认汇总" : `第 ${Math.min(store.tab, fields().length - 1) + 1} / ${fields().length} 项`}
-            </text>
-            <Show when={fields().length > 0}>
-              <text fg={theme.text.muted}>
-                · 已填写 {answered()}/{fields().length}
+        <Show when={!single() && fields().length > 0}>
+          <box flexDirection="row" alignItems="center" height={1} paddingLeft={1} gap={1} flexShrink={0}>
+            <Show when={stepWindow().hasLeft}>
+              <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>
+                ‹
               </text>
             </Show>
-          </box>
-        </Show>
-        <Show when={!single() && tabbed()}>
-          <box flexDirection="row" paddingLeft={1}>
-            <For each={fields()}>
-              {(item, index) => {
-                const isTab = () => index() === store.tab
-                const color = () =>
-                  isTab()
-                    ? theme.text.base
-                    : tabHover() === index()
-                      ? theme.text.formfield.focused
-                      : theme.text.muted
-                return (
-                  <box
-                    paddingRight={2}
-                    backgroundColor={theme.background.raised.base}
-                    onMouseOver={() => setTabHover(index())}
-                    onMouseOut={() => setTabHover(null)}
-                    onMouseUp={() => {
-                      if (renderer.getSelection()?.getSelectedText()) return
-                      selectTabFromMouse(item)
-                    }}
-                  >
-                    <text fg={color()} attributes={isTab() ? TextAttributes.BOLD : undefined}>
-                      {truncate(formLabel(item), 24)}
-                    </text>
-                  </box>
-                )
-              }}
-            </For>
+            <box flexDirection="row" alignItems="center" gap={1} flexGrow={1} flexShrink={1} minWidth={0} height={1}>
+              <For each={stepWindow().items}>
+                {(entry) => {
+                  const isTab = () => entry.index === store.tab
+                  const color = () =>
+                    isTab()
+                      ? theme.text.base
+                      : tabHover() === entry.index
+                        ? theme.text.formfield.focused
+                        : theme.text.muted
+                  return (
+                    <box
+                      height={1}
+                      flexShrink={0}
+                      backgroundColor={theme.background.raised.base}
+                      onMouseOver={() => setTabHover(entry.index)}
+                      onMouseOut={() => setTabHover(null)}
+                      onMouseUp={(event) => {
+                        event.stopPropagation()
+                        if (renderer.getSelection()?.getSelectedText()) return
+                        selectTabFromMouse(entry.item)
+                      }}
+                    >
+                      <text fg={color()} wrapMode="none" attributes={isTab() ? TextAttributes.BOLD : undefined}>
+                        {entry.label}
+                      </text>
+                    </box>
+                  )
+                }}
+              </For>
+            </box>
+            <Show when={stepWindow().hasRight}>
+              <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>
+                ›
+              </text>
+            </Show>
             <box
+              height={1}
+              flexShrink={0}
               backgroundColor={theme.background.raised.base}
               onMouseOver={() => setTabHover("confirm")}
               onMouseOut={() => setTabHover(null)}
-              onMouseUp={() => {
+              onMouseUp={(event) => {
+                event.stopPropagation()
                 if (renderer.getSelection()?.getSelectedText()) return
                 selectTabFromMouse()
               }}
             >
               <text
+                wrapMode="none"
                 fg={
                   confirm()
                     ? theme.text.base
@@ -911,7 +972,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
                 }
                 attributes={confirm() ? TextAttributes.BOLD : undefined}
               >
-                提交
+                {`[提交 ${answered()}/${fields().length}]`}
               </text>
             </box>
           </box>
@@ -950,9 +1011,11 @@ export function FormPrompt(props: { form: FormWithLocation }) {
 
         <Show when={!confirm() && answerField()}>
           <box paddingLeft={1} gap={1}>
-            <box>
-              <text fg={theme.text.base}>{answerField()!.description ?? formLabel(answerField()!)}</text>
-            </box>
+            <scrollbox maxHeight={8} scrollbarOptions={{ visible: true }} flexShrink={0}>
+              <text fg={theme.text.base} wrapMode="word">
+                {cleanText(answerField()!.description ?? formLabel(answerField()!))}
+              </text>
+            </scrollbox>
             <Show when={textual() ? answerField()!.key : undefined} keyed>
               <box paddingLeft={1}>
                 <textarea
@@ -1196,49 +1259,104 @@ export function FormPrompt(props: { form: FormWithLocation }) {
       <box
         flexDirection="row"
         flexShrink={0}
+        height={1}
         gap={1}
         paddingLeft={2}
         paddingRight={3}
         paddingBottom={1}
         justifyContent="space-between"
       >
-        <box flexDirection="row" gap={2}>
+        <box flexDirection="row" gap={2} flexShrink={0} height={1}>
           <Show when={!single()}>
-            <text fg={theme.text.base}>
-              {"⇆"} <span style={{ fg: theme.text.muted }}>切换</span>
-            </text>
+            <box
+              flexShrink={0}
+              height={1}
+              onMouseUp={(event) => {
+                event.stopPropagation()
+                if (renderer.getSelection()?.getSelectedText()) return
+                const prevIdx = (store.tab - 1 + tabs()) % tabs()
+                selectTab(prevIdx)
+              }}
+            >
+              <text fg={theme.text.muted} wrapMode="none">
+                [← 上一题]
+              </text>
+            </box>
+            <box
+              flexShrink={0}
+              height={1}
+              onMouseUp={(event) => {
+                event.stopPropagation()
+                if (renderer.getSelection()?.getSelectedText()) return
+                const nextIdx = (store.tab + 1) % tabs()
+                selectTab(nextIdx)
+              }}
+            >
+              <text fg={theme.text.muted} wrapMode="none">
+                [下一题 →]
+              </text>
+            </box>
+            <box
+              flexShrink={0}
+              height={1}
+              onMouseUp={(event) => {
+                event.stopPropagation()
+                if (renderer.getSelection()?.getSelectedText()) return
+                submit()
+              }}
+            >
+              <text fg={theme.text.action.primary.base} wrapMode="none">
+                {`[提交全部 (已答 ${answered()}/${fields().length})]`}
+              </text>
+            </box>
           </Show>
-          <Show when={!confirm() && !textual() && !externalField() && !store.editing}>
-            <text fg={theme.text.base}>
-              {"↑↓"} <span style={{ fg: theme.text.muted }}>选择</span>
-            </text>
+          <Show when={single()}>
+            <box
+              flexShrink={0}
+              height={1}
+              onMouseUp={(event) => {
+                event.stopPropagation()
+                if (renderer.getSelection()?.getSelectedText()) return
+                if (confirm()) submit()
+                if (externalField()) acknowledgeExternal()
+              }}
+            >
+              <text fg={theme.text.base} wrapMode="none">
+                enter <span style={{ fg: theme.text.muted }}>{actionLabel()}</span>
+              </text>
+            </box>
           </Show>
-          <Show when={confirm() && reviewContentHeight() > reviewMaxHeight()}>
-            <text fg={theme.text.base}>
-              {"↑↓"} <span style={{ fg: theme.text.muted }}>滚动</span>
-            </text>
+          <Show when={externalField()}>
+            <box
+              flexShrink={0}
+              height={1}
+              onMouseUp={(event) => {
+                event.stopPropagation()
+                copyExternal()
+              }}
+            >
+              <text fg={theme.text.base} wrapMode="none">
+                c <span style={{ fg: theme.text.muted }}>复制</span>
+              </text>
+            </box>
           </Show>
-          <text
-            fg={theme.text.base}
-            onMouseUp={() => {
-              if (renderer.getSelection()?.getSelectedText()) return
-              if (confirm()) submit()
-              if (externalField()) acknowledgeExternal()
+          <box
+            flexShrink={0}
+            height={1}
+            onMouseUp={(event) => {
+              event.stopPropagation()
+              cancel()
             }}
           >
-            enter <span style={{ fg: theme.text.muted }}>{actionLabel()}</span>
-          </text>
-          <Show when={externalField()}>
-            <text fg={theme.text.base} onMouseUp={copyExternal}>
-              c <span style={{ fg: theme.text.muted }}>复制</span>
+            <text fg={theme.text.base} wrapMode="none">
+              esc <span style={{ fg: theme.text.muted }}>{store.editing && !textual() ? "关闭" : "取消"}</span>
             </text>
-          </Show>
-          <text fg={theme.text.base} onMouseUp={cancel}>
-            esc <span style={{ fg: theme.text.muted }}>{store.editing && !textual() ? "关闭" : "取消"}</span>
-          </text>
+          </box>
         </box>
         <Show when={store.error}>
-          <text fg={theme.text.feedback.error.base}>{store.error}</text>
+          <text fg={theme.text.feedback.error.base} wrapMode="none" truncate>
+            {store.error}
+          </text>
         </Show>
       </box>
     </box>

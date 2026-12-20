@@ -787,7 +787,7 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
       const pv = runParse(['-v'])
       expect(pv.parsed).toBeUndefined()
       expect(pv.exitCode).toBe(0)
-      expect(versionOut.join('')).toContain('0.9.4')
+      expect(versionOut.join('')).toContain('0.9.7')
     } finally {
       process.stdout.write = origStdoutWrite
     }

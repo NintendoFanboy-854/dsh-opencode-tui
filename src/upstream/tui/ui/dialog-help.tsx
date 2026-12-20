@@ -25,9 +25,11 @@ export function DialogHelp() {
     const paletteKey = shortcuts.get("command.palette.show") ?? "Ctrl+P"
     const items: HelpEntry[] = [
       { id: "send", category: "会话与输入操作", title: "  ├─ 发送消息", description: "提交当前输入内容并开始对话", footer: "Enter" },
-      { id: "newline", category: "会话与输入操作", title: "  ├─ 输入换行", description: "在输入框中插入换行符", footer: "Shift+Enter" },
+      { id: "newline", category: "会话与输入操作", title: "  ├─ 输入换行", description: "在输入框中插入换行符", footer: "Shift+Enter / Ctrl+J" },
+      { id: "queue", category: "会话与输入操作", title: "  ├─ 加入下一轮队列", description: "在运行中将消息加入下一轮发送队列", footer: "Ctrl+X Enter" },
       { id: "interrupt", category: "会话与输入操作", title: "  ├─ 中断当前生成", description: "停止正在进行的回复或关闭弹窗", footer: "Esc" },
-      { id: "mode", category: "会话与输入操作", title: "  ├─ 切换构建与规划模式", description: "在构建执行与规划分析模式间切换", footer: "Tab" },
+      { id: "mode", category: "会话与输入操作", title: "  ├─ 切换权限预设与计划模式", description: "在工作区写入、计划模式、完全访问与只读之间循环切换", footer: "Shift+Tab / F10" },
+      { id: "tabs", category: "会话与输入操作", title: "  ├─ 切换会话标签页", description: "在已打开的会话标签页之间切换", footer: "Ctrl+X ] / [" },
       { id: "effort", category: "会话与输入操作", title: "  ├─ 切换推理强度", description: "调整当前模型的思考深度", footer: "/effort" },
       { id: "compact", category: "会话与输入操作", title: "  ├─ 压缩上下文", description: "总结历史消息以释放上下文空间", footer: "/compact" },
       { id: "btw", category: "会话与输入操作", title: "  ├─ 旁路快问", description: "在不打断主线任务的情况下快速提问", footer: "/btw" },

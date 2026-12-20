@@ -2,7 +2,7 @@
  * OpenCode v2 catalog, workspace, VCS, filesystem, config, model/provider, agent, command,
  * skill, reference, and plugin routes (`src/dsh-adapter/catalog-routes.ts`).
  */
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -27,27 +27,11 @@ import {
   type DshLocationEnvelope,
   type RouteHandler,
 } from './shared-types.ts'
+import { DSH_TUI_VERSION } from './version.ts'
 
 const BOOT_EPOCH_MS = Date.now()
 
-const PACKAGE_RUNTIME_VERSION: string = (() => {
-  for (const relPath of ['../package.json', '../../package.json']) {
-    try {
-      const raw = readFileSync(new URL(relPath, import.meta.url), 'utf8')
-      const parsed = JSON.parse(raw) as { name?: unknown; version?: unknown }
-      if (
-        parsed.name === '@local/dsh-opencode-tui' &&
-        typeof parsed.version === 'string' &&
-        parsed.version.trim().length > 0
-      ) {
-        return parsed.version.trim()
-      }
-    } catch {
-      // Try next candidate path across bundled dist/index.js and source tree.
-    }
-  }
-  return '0.9.3'
-})()
+const PACKAGE_RUNTIME_VERSION: string = DSH_TUI_VERSION
 
 const DEFAULT_AGENT_PERMISSIONS = [
   { action: '*', resource: '*', effect: 'allow' as const },
@@ -656,11 +640,12 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
 
   const agents: Array<Record<string, unknown>> = [
     {
-      id: 'build',
-      name: 'build',
+      id: 'workspace-write',
+      name: 'workspace-write',
+      aliases: ['build'],
       ...(activeModelRef ? { model: activeModelRef } : {}),
       request: { settings: {}, headers: {}, body: {} },
-      description: '读写模式 (workspace-write)',
+      description: '工作区写入',
       mode: 'primary',
       native: true,
       hidden: false,
@@ -672,7 +657,7 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       name: 'plan',
       ...(activeModelRef ? { model: activeModelRef } : {}),
       request: { settings: {}, headers: {}, body: {} },
-      description: '规划模式 (plan)',
+      description: '计划模式',
       mode: 'primary',
       native: true,
       hidden: false,
@@ -684,11 +669,11 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       name: 'danger-full-access',
       ...(activeModelRef ? { model: activeModelRef } : {}),
       request: { settings: {}, headers: {}, body: {} },
-      description: '完全模式 (danger-full-access)',
+      description: '完全访问',
       mode: 'primary',
       native: true,
       hidden: false,
-      color: '#ef4444',
+      color: '#ef5350',
       permissions: DEFAULT_AGENT_PERMISSIONS,
     },
     {
@@ -696,7 +681,7 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       name: 'read-only',
       ...(activeModelRef ? { model: activeModelRef } : {}),
       request: { settings: {}, headers: {}, body: {} },
-      description: '只读模式 (read-only)',
+      description: '只读',
       mode: 'primary',
       native: true,
       hidden: false,
@@ -715,7 +700,7 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
   const hasAutoPreset = permPresetEntries.some(
     (entry: { name?: string; id?: string }) => entry && typeof entry === 'object' && ((entry.name ?? entry.id) === 'auto'),
   )
-  const seenIds = new Set<string>(['build', 'plan', 'danger-full-access', 'read-only'])
+  const seenIds = new Set<string>(['workspace-write', 'build', 'plan', 'danger-full-access', 'read-only'])
   if (hasAutoPreset) {
     seenIds.add('auto')
     agents.push({
@@ -723,11 +708,11 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       name: 'auto',
       ...(activeModelRef ? { model: activeModelRef } : {}),
       request: { settings: {}, headers: {}, body: {} },
-      description: '自动审查模式 (auto)',
+      description: '自动',
       mode: 'primary',
       native: true,
       hidden: false,
-      color: '#a855f7',
+      color: '#a78bfa',
       permissions: DEFAULT_AGENT_PERMISSIONS,
     })
   }
@@ -1461,9 +1446,11 @@ export function createCatalogRoutes(shared: DshAdapterSharedContext): RouteHandl
         : (rawCatalog && typeof rawCatalog === 'object' && Array.isArray((rawCatalog as { presets?: unknown[] }).presets)
           ? (rawCatalog as { presets: unknown[] }).presets
           : [
-              { name: 'workspace-write', description: '读写模式 (workspace-write)', color: '#5b9bd5' },
-              { name: 'read-only', description: '只读模式 (read-only)', color: '#38bdf8' },
-              { name: 'danger-full-access', description: '完全模式 (danger-full-access)', color: '#ef4444' },
+              { name: 'workspace-write', description: '工作区写入', color: '#5b9bd5' },
+              { name: 'plan', description: '计划模式', color: '#f5a742' },
+              { name: 'read-only', description: '只读', color: '#38bdf8' },
+              { name: 'danger-full-access', description: '完全访问', color: '#ef5350' },
+              { name: 'auto', description: '自动', color: '#a78bfa' },
             ])
       return jsonResponse({
         presets,

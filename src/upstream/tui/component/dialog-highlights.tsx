@@ -21,6 +21,7 @@ export function DialogHighlights(props: { version: string; items: ReadonlyArray<
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: dialog.isTopFrame(),
     commands: [
       { bind: "return", title: "关闭版本更新亮点", group: "弹窗", run: () => dialog.clear() },
       ...["up", "k"].map((bind) => ({ bind, title: "向上滚动", group: "弹窗", run: () => scroll?.scrollBy(-1) })),

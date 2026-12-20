@@ -60,7 +60,7 @@
     {
       "path": "src/upstream/tui/component/tips.ts",
       "reason": "zh-CN 原生中文化与 DEEPSEEK 提示词",
-      "sha256": "8def4c20573c5857f3ec116ee0443e16f4579d608484752e4d00dee61af5e3a7"
+      "sha256": "2be3f33de89b167764ace2f201c67a74f63532ac5a423a273b3125a918d9456e"
     },
     {
       "path": "src/upstream/tui/theme/assets/v2/deepseek.json",
@@ -70,7 +70,7 @@
     {
       "path": "src/upstream/tui/util/media.ts",
       "reason": "二进制魔数与 EXIF 5..8 方向修正媒体管线",
-      "sha256": "6f5da8efcf60d728cccae85999a9405199a7ae6bc1f9cb9d6f46d4c98f4d0013"
+      "sha256": "095bfd62ccd2aebd318537731a4de42e151ba870efc0d3e83f4379fd7ef92db0"
     },
     {
       "path": "src/upstream/tui/component/media/model.ts",
@@ -100,12 +100,12 @@
     {
       "path": "src/upstream/tui/config/keybind.ts",
       "reason": "zh-CN 快捷键描述与 v2.6.4 辅助快捷键",
-      "sha256": "620c8dbb2a258d50863c46bc59d20ae18931b328ed1ffa79f87446b2e394725c"
+      "sha256": "02da28fbcabc4207b563ba28804a7db2715726b6d5e01c448785e30e0f20ee28"
     },
     {
       "path": "src/upstream/tui/component/prompt/index.tsx",
       "reason": "zh-CN 提示词输入、低延迟回车与 v2.6.4 ! 空输入守卫",
-      "sha256": "c871617198cfed0acabb94ab3993b1b9d3b6939e293655eea6fa62543f295575"
+      "sha256": "673239b42a5a5bbe9cad314878f83a967e820bd234bc17818737362bef258a0f"
     }
   ],
   "hygieneGates": {

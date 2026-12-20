@@ -170,7 +170,7 @@ export const settings: Setting[] = [
     title: "权限审批策略",
     category: "会话视图",
     path: ["session", "permissions"],
-    description: "配置工具执行与文件修改的四级权限审批模式（默认 / 自动批准编辑 / 仅规划 / 完全放行）",
+    description: "配置工具执行与文件修改的权限预设（工作区写入 / 自动 / 计划模式 / 完全访问 / 只读）",
     default: "prompt",
     values: ["prompt", "autoaccept"],
     labels: ["配置审批模式 →", "自动允许"],

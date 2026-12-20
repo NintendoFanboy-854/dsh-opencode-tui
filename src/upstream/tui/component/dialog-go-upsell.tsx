@@ -75,7 +75,10 @@ export function DialogGoUpsell(props: {
   const run = (action: Action) => {
     if (action === "subscribe") {
       Open.openUrl(GO_URL).catch(() => {})
-      dialog.replace(() => <DialogGoUpsellConnect canContinue={props.canContinue} onSubscribed={props.onSubscribe} />)
+      dialog.push(
+        () => <DialogGoUpsellConnect canContinue={props.canContinue} onSubscribed={props.onSubscribe} />,
+        { nodeId: "dialog:go-upsell-connect", title: "连接 DeepSeek 账号" },
+      )
       return
     }
     if (action === "don't show again") props.onDontShowAgain()
@@ -86,6 +89,7 @@ export function DialogGoUpsell(props: {
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: dialog.isTopFrame(),
     commands: [
       { bind: "return", title: "确认选项", group: "弹窗", run: () => run(selected()) },
       { bind: "left", title: "上一个选项", group: "弹窗", run: () => step(-1) },
@@ -149,9 +153,17 @@ export function DialogGoUpsell(props: {
           <text attributes={TextAttributes.BOLD} fg={theme.text.base} bg={textBg()}>
             免费额度已用尽
           </text>
-          <text fg={theme.text.muted} bg={textBg()} onMouseUp={() => dialog.clear()}>
-            关闭 (Esc)
-          </text>
+          <box
+            flexShrink={0}
+            onMouseUp={(e: { stopPropagation(): void }) => {
+              e.stopPropagation()
+              dialog.clear()
+            }}
+          >
+            <text fg={theme.text.muted} bg={textBg()} wrapMode="none">
+              关闭 (Esc)
+            </text>
+          </box>
         </box>
         <Show
           when={!compact()}
@@ -249,7 +261,7 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
       props.onSubscribed()
       return
     }
-    dialog.replace(() => <DialogModel />)
+    dialog.push(() => <DialogModel />, { nodeId: "dialog:model", title: "切换模型" })
   }
 
   const sync = async (announce: boolean) => {
@@ -404,7 +416,7 @@ function DialogGoUpsellConnect(props: { canContinue?: () => boolean; onSubscribe
 
   Keymap.createLayer(() => ({
     mode: "modal",
-    enabled: () => Boolean(attempt()),
+    enabled: () => dialog.isTopFrame() && Boolean(attempt()),
     commands: [
       { bind: newDesigns() ? "return" : "o", title: "打开授权链接", group: "弹窗", run: open },
       { bind: "c", title: "复制授权信息", group: "弹窗", run: copy },

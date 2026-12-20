@@ -5,7 +5,7 @@
  */
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, rmSync, statSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -29,6 +29,7 @@ import {
   classifyToolSemantics,
   normalizeSlashCommandName,
   resolveTurnEndForkSeq,
+  rewindSessionAction,
 } from '../bridge/fleet-bridge.ts'
 import type {
   NormalizedToolCard,
@@ -51,6 +52,7 @@ import {
   type DshAdapterSharedContext,
   type RouteHandler,
 } from './shared-types.ts'
+import { DSH_TUI_VERSION } from './version.ts'
 
 export interface SessionRoutesController {
   readonly handler: RouteHandler
@@ -217,24 +219,7 @@ const ZERO_TOKENS: TokenUsageWire = {
 
 const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/iu
 
-const PACKAGE_RUNTIME_VERSION: string = (() => {
-  for (const relPath of ['../package.json', '../../package.json']) {
-    try {
-      const raw = readFileSync(new URL(relPath, import.meta.url), 'utf8')
-      const parsed = JSON.parse(raw) as { name?: unknown; version?: unknown }
-      if (
-        parsed.name === '@local/dsh-opencode-tui' &&
-        typeof parsed.version === 'string' &&
-        parsed.version.trim().length > 0
-      ) {
-        return parsed.version.trim()
-      }
-    } catch {
-      // Try next candidate path across bundled dist/index.js and source tree.
-    }
-  }
-  return '0.9.6'
-})()
+const PACKAGE_RUNTIME_VERSION: string = DSH_TUI_VERSION
 
 interface ToolPresentationClassification {
   readonly category: string
@@ -492,47 +477,17 @@ function extractToolMetadata(
     isInspection,
     mutatesFiles,
   }
+  const rawCardResultMeta = (card as unknown as { readonly resultMeta?: unknown }).resultMeta
+  populatePatchDiffMetadata(meta, {
+    toolName: normalizedToolName,
+    resultMeta: rawCardResultMeta,
+    resultView: card.resultView,
+    input: parsedArgs,
+    outputText: card.fallbackText,
+    fallbackPath: inferredTarget,
+  })
   const rv = card.resultView as unknown as Record<string, unknown> | undefined
   if (rv && isPlainRecord(rv)) {
-    if (typeof rv.diff === 'string' && rv.diff.length > 0) {
-      meta.diff = rv.diff
-    } else if (rv.card === 'diff' && Array.isArray(rv.diffs)) {
-      meta.card = 'diff'
-      meta.diffs = rv.diffs
-      const patches: string[] = []
-      for (const entry of rv.diffs) {
-        if (!isPlainRecord(entry)) continue
-        if (typeof entry.patch === 'string' && entry.patch.trim().length > 0) {
-          patches.push(entry.patch)
-          continue
-        }
-        const file = typeof entry.path === 'string' ? entry.path : (typeof rv.path === 'string' ? rv.path : 'file')
-        if (Array.isArray(entry.hunks)) {
-          const hunks = (entry.hunks as Array<Record<string, unknown>>)
-            .map((h) => {
-              const lines = Array.isArray(h.lines) ? h.lines.map(String).join('\n') : ''
-              return `@@ -${Number(h.oldStart ?? 1)},${Number(h.oldLines ?? 0)} +${Number(h.newStart ?? 1)},${Number(h.newLines ?? 0)} @@\n${lines}`
-            })
-            .join('\n')
-          patches.push(`--- a/${file}\n+++ b/${file}\n${hunks}`)
-        } else {
-          const oldText = typeof entry.oldText === 'string' ? entry.oldText : (typeof entry.before === 'string' ? entry.before : undefined)
-          const newText = typeof entry.newText === 'string' ? entry.newText : (typeof entry.after === 'string' ? entry.after : undefined)
-          if (oldText !== undefined && newText !== undefined) {
-            const oldLines = oldText.split('\n')
-            const newLines = newText.split('\n')
-            patches.push(
-              `--- a/${file}\n+++ b/${file}\n@@ -1,${oldLines.length} +1,${newLines.length} @@\n`
-              + `${oldLines.map(l => `-${l}`).join('\n')}\n`
-              + `${newLines.map(l => `+${l}`).join('\n')}`,
-            )
-          }
-        }
-      }
-      if (patches.length > 0) {
-        meta.diff = `${patches.join('\n')}\n`
-      }
-    }
     if (Array.isArray(rv.nestedCalls) || Array.isArray(rv.toolCalls)) {
       const rawCalls = (rv.toolCalls ?? rv.nestedCalls) as Array<Record<string, unknown>>
       meta.toolCalls = rawCalls.map(c => ({
@@ -553,6 +508,221 @@ function extractToolMetadata(
  * NEVER reads session-cumulative `meter.usage` (`projections.tokenUsage`), and sets `output: 0, reasoning: 0`
  * so fallback steps never inflate `SessionTurn.tokensPerSecond` or exceed single-step context occupancy.
  */
+
+interface NormalizedPatchFileEntry {
+  readonly type: 'update' | 'add' | 'delete' | 'move'
+  readonly status: 'modified' | 'added' | 'deleted'
+  readonly file: string
+  readonly relativePath: string
+  readonly filePath: string
+  readonly patch: string
+  readonly additions: number
+  readonly deletions: number
+  readonly movePath?: string
+}
+
+function countUnifiedDiffLines(patchText: string): { additions: number; deletions: number } {
+  let additions = 0
+  let deletions = 0
+  for (const line of patchText.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue
+    if (line.startsWith('+')) additions += 1
+    else if (line.startsWith('-')) deletions += 1
+  }
+  return { additions, deletions }
+}
+
+function extractPatchFilePathFromDiff(patchText: string): string | undefined {
+  for (const line of patchText.split('\n')) {
+    if (line.startsWith('+++ b/')) return line.slice(6).trim()
+    if (line.startsWith('+++ ') && line.slice(4).trim() !== '/dev/null') return line.slice(4).trim()
+    if (line.startsWith('--- a/')) return line.slice(6).trim()
+  }
+  return undefined
+}
+
+function synthesizeUnifiedPatch(filePath: string, oldText: string, newText: string): string {
+  const oldLines = oldText.split('\n')
+  const newLines = newText.split('\n')
+  return (
+    `--- a/${filePath}\n+++ b/${filePath}\n@@ -1,${oldLines.length} +1,${newLines.length} @@\n`
+    + `${oldLines.map((l) => `-${l}`).join('\n')}\n`
+    + `${newLines.map((l) => `+${l}`).join('\n')}`
+  )
+}
+
+function normalizePatchFileEntry(raw: unknown, fallbackPath?: string): NormalizedPatchFileEntry | undefined {
+  if (!isPlainRecord(raw)) return undefined
+  const rawType = typeof raw.type === 'string' ? raw.type : undefined
+  const rawStatus = typeof raw.status === 'string' ? raw.status : undefined
+  const type: NormalizedPatchFileEntry['type'] =
+    rawType === 'add' || rawType === 'delete' || rawType === 'move' || rawType === 'update'
+      ? rawType
+      : rawStatus === 'added'
+        ? 'add'
+        : rawStatus === 'deleted'
+          ? 'delete'
+          : 'update'
+  const status: NormalizedPatchFileEntry['status'] =
+    rawStatus === 'added' || rawStatus === 'deleted' || rawStatus === 'modified'
+      ? rawStatus
+      : type === 'add'
+        ? 'added'
+        : type === 'delete'
+          ? 'deleted'
+          : 'modified'
+  const patch = typeof raw.patch === 'string'
+    ? raw.patch
+    : (typeof raw.diff === 'string' ? raw.diff : undefined)
+  const filePath =
+    (typeof raw.filePath === 'string' && raw.filePath.trim() ? raw.filePath.trim() : undefined)
+    ?? (typeof raw.relativePath === 'string' && raw.relativePath.trim() ? raw.relativePath.trim() : undefined)
+    ?? (typeof raw.file === 'string' && raw.file.trim() ? raw.file.trim() : undefined)
+    ?? (typeof raw.path === 'string' && raw.path.trim() ? raw.path.trim() : undefined)
+    ?? (patch ? extractPatchFilePathFromDiff(patch) : undefined)
+    ?? fallbackPath
+  if (!filePath || patch === undefined || patch.length === 0) return undefined
+  const relativePath =
+    (typeof raw.relativePath === 'string' && raw.relativePath.trim() ? raw.relativePath.trim() : undefined)
+    ?? (typeof raw.file === 'string' && raw.file.trim() ? raw.file.trim() : undefined)
+    ?? filePath
+  const counted = countUnifiedDiffLines(patch)
+  const additions = typeof raw.additions === 'number' && Number.isFinite(raw.additions) ? raw.additions : counted.additions
+  const deletions = typeof raw.deletions === 'number' && Number.isFinite(raw.deletions) ? raw.deletions : counted.deletions
+  const movePath = typeof raw.movePath === 'string' && raw.movePath.trim() ? raw.movePath.trim() : undefined
+  return {
+    type,
+    status,
+    file: relativePath,
+    relativePath,
+    filePath,
+    patch,
+    additions,
+    deletions,
+    ...(movePath ? { movePath } : {}),
+  }
+}
+
+function populatePatchDiffMetadata(
+  meta: Record<string, unknown>,
+  opts: {
+    readonly toolName: string
+    readonly resultMeta?: unknown
+    readonly resultView?: unknown
+    readonly input?: unknown
+    readonly outputText?: string
+    readonly fallbackPath?: string
+  },
+): void {
+  const files: NormalizedPatchFileEntry[] = []
+  const inputRec = isPlainRecord(opts.input) ? opts.input : undefined
+  const inferredPath =
+    opts.fallbackPath
+    ?? (inputRec && typeof inputRec.filePath === 'string' && inputRec.filePath.trim() ? inputRec.filePath.trim() : undefined)
+    ?? (inputRec && typeof inputRec.path === 'string' && inputRec.path.trim() ? inputRec.path.trim() : undefined)
+    ?? (inputRec && typeof inputRec.file === 'string' && inputRec.file.trim() ? inputRec.file.trim() : undefined)
+
+  // Source A: tool/result event.data.meta (files / diff)
+  if (isPlainRecord(opts.resultMeta)) {
+    if (Array.isArray(opts.resultMeta.files)) {
+      for (const item of opts.resultMeta.files) {
+        const entry = normalizePatchFileEntry(item, inferredPath)
+        if (entry) files.push(entry)
+      }
+    }
+    if (typeof opts.resultMeta.diff === 'string' && opts.resultMeta.diff.trim().length > 0 && typeof meta.diff !== 'string') {
+      meta.diff = opts.resultMeta.diff
+    }
+    if (files.length === 0 && typeof opts.resultMeta.diff === 'string' && opts.resultMeta.diff.trim().length > 0) {
+      const entry = normalizePatchFileEntry({ patch: opts.resultMeta.diff, filePath: inferredPath }, inferredPath)
+      if (entry) files.push(entry)
+    }
+  }
+
+  // Source B: host resultView (card === 'diff' / diffs / diff)
+  const rv = isPlainRecord(opts.resultView) ? opts.resultView : undefined
+  if (rv) {
+    if (typeof rv.diff === 'string' && rv.diff.trim().length > 0) {
+      if (typeof meta.diff !== 'string') meta.diff = rv.diff
+      if (files.length === 0) {
+        const entry = normalizePatchFileEntry({ patch: rv.diff, filePath: inferredPath }, inferredPath)
+        if (entry) files.push(entry)
+      }
+    } else if (rv.card === 'diff' && Array.isArray(rv.diffs)) {
+      meta.card = 'diff'
+      meta.diffs = rv.diffs
+      const patches: string[] = []
+      for (const entry of rv.diffs) {
+        if (!isPlainRecord(entry)) continue
+        const file = typeof entry.path === 'string' ? entry.path : (typeof rv.path === 'string' ? rv.path : (inferredPath ?? 'file'))
+        let patchStr: string | undefined
+        if (typeof entry.patch === 'string' && entry.patch.trim().length > 0) {
+          patchStr = entry.patch
+        } else if (Array.isArray(entry.hunks)) {
+          const hunks = (entry.hunks as Array<Record<string, unknown>>)
+            .map((h) => {
+              const lines = Array.isArray(h.lines) ? h.lines.map(String).join('\n') : ''
+              return `@@ -${Number(h.oldStart ?? 1)},${Number(h.oldLines ?? 0)} +${Number(h.newStart ?? 1)},${Number(h.newLines ?? 0)} @@\n${lines}`
+            })
+            .join('\n')
+          patchStr = `--- a/${file}\n+++ b/${file}\n${hunks}`
+        } else {
+          const oldText = typeof entry.oldText === 'string' ? entry.oldText : (typeof entry.before === 'string' ? entry.before : undefined)
+          const newText = typeof entry.newText === 'string' ? entry.newText : (typeof entry.after === 'string' ? entry.after : undefined)
+          if (oldText !== undefined && newText !== undefined) {
+            patchStr = synthesizeUnifiedPatch(file, oldText, newText)
+          }
+        }
+        if (patchStr) {
+          patches.push(patchStr)
+          const normalized = normalizePatchFileEntry({ ...entry, filePath: file, patch: patchStr }, file)
+          if (normalized) files.push(normalized)
+        }
+      }
+      if (patches.length > 0 && typeof meta.diff !== 'string') {
+        meta.diff = `${patches.join('\n')}\n`
+      }
+    }
+  }
+
+  // Source C: synthesize from unified diff output or edit input oldString/newString
+  const lowerTool = opts.toolName.trim().toLowerCase()
+  const isPatchLikeTool =
+    lowerTool === 'edit' || lowerTool === 'apply_patch' || lowerTool === 'write' || lowerTool.includes('edit') || lowerTool.includes('patch')
+  if (files.length === 0 && isPatchLikeTool) {
+    const outText = opts.outputText ?? ''
+    if (/^(?:--- |@@ )/mu.test(outText.trim())) {
+      const entry = normalizePatchFileEntry({ patch: outText, filePath: inferredPath }, inferredPath)
+      if (entry) {
+        files.push(entry)
+        if (typeof meta.diff !== 'string') meta.diff = outText
+      }
+    } else if (inputRec) {
+      const oldStr = typeof inputRec.oldString === 'string'
+        ? inputRec.oldString
+        : (typeof inputRec.old_string === 'string' ? inputRec.old_string : undefined)
+      const newStr = typeof inputRec.newString === 'string'
+        ? inputRec.newString
+        : (typeof inputRec.new_string === 'string' ? inputRec.new_string : undefined)
+      if (oldStr !== undefined && newStr !== undefined && inferredPath) {
+        const patchStr = synthesizeUnifiedPatch(inferredPath, oldStr, newStr)
+        const entry = normalizePatchFileEntry({ type: 'update', filePath: inferredPath, patch: patchStr }, inferredPath)
+        if (entry) {
+          files.push(entry)
+          if (typeof meta.diff !== 'string') meta.diff = patchStr
+        }
+      }
+    }
+  }
+
+  if (files.length > 0) {
+    meta.files = files
+    if (typeof meta.diff !== 'string') {
+      meta.diff = `${files.map((f) => f.patch).join('\n')}\n`
+    }
+  }
+}
+
 function buildTokensFromBridge(shared: DshAdapterSharedContext, stepTokenTotal?: number): TokenUsageWire {
   const meter = shared.bridge.state.contextMeter
   if (meter && meter.totalTokens > 0 && meter.pressureSource !== 'usage') {
@@ -616,43 +786,47 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     }
   }
 
+  const normalizeCanonicalModeId = (raw: string | undefined): string => {
+    const clean = (raw ?? '').trim()
+    if (!clean || clean === 'default' || clean === 'build') return 'workspace-write'
+    return clean
+  }
+
   const currentBridgeAgentId = (): string => {
     const st = shared.bridge.state
     if (st.collaborationMode === 'plan') return 'plan'
-    if (st.activePreset && st.activePreset !== 'default' && st.activePreset !== 'build' && st.activePreset !== 'workspace-write') {
-      return st.activePreset
-    }
-    return 'build'
+    const candidate = st.permissionPreset && st.permissionPreset !== 'workspace-write'
+      ? st.permissionPreset
+      : st.activePreset
+    return normalizeCanonicalModeId(candidate)
   }
 
   const resolveModeSnapshot = (
     effectiveModeInput?: string,
     permissionPresetInput?: string,
     planModeInput?: boolean,
-  ): { effectiveMode: string; permissionPreset: string; planMode: boolean; color: string } => {
+  ): { agent: string; effectiveMode: string; permissionPreset: string; planMode: boolean; color: string } => {
     const st = shared.bridge.state
     const planMode = planModeInput ?? (st.collaborationMode === 'plan')
-    const rawPreset = (permissionPresetInput ?? st.activePreset ?? 'workspace-write').trim() || 'workspace-write'
-    const permissionPreset = rawPreset === 'default' || rawPreset === 'build' ? 'workspace-write' : rawPreset
-    const effectiveMode = effectiveModeInput
-      ?? (planMode
-        ? 'plan'
-        : (permissionPreset === 'danger-full-access'
-          ? 'danger-full-access'
-          : (permissionPreset === 'read-only'
-            ? 'read-only'
-            : (permissionPreset === 'auto' ? 'auto' : 'build'))))
+    const permissionPreset = normalizeCanonicalModeId(
+      permissionPresetInput ?? st.permissionPreset ?? st.activePreset ?? 'workspace-write',
+    )
+    const rawEffective = effectiveModeInput ? normalizeCanonicalModeId(effectiveModeInput) : undefined
+    const effectiveMode = rawEffective
+      ?? (planMode ? 'plan' : permissionPreset)
     const color =
       effectiveMode === 'plan'
         ? '#f5a742'
         : effectiveMode === 'danger-full-access'
-          ? '#ef4444'
+          ? '#ef5350'
           : effectiveMode === 'read-only'
             ? '#38bdf8'
             : effectiveMode === 'auto'
-              ? '#a855f7'
-              : '#5b9bd5'
-    return { effectiveMode, permissionPreset, planMode, color }
+              ? '#a78bfa'
+              : effectiveMode === 'custom'
+                ? '#c084fc'
+                : '#5b9bd5'
+    return { agent: effectiveMode, effectiveMode, permissionPreset, planMode, color }
   }
 
   const buildInboxUpdatedItems = (ledger: SessionLedger): Array<{
@@ -1243,7 +1417,17 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       ledger.title = st.sessionTitle
       ledger.updatedAt = Date.now()
     }
-    ledger.agent = currentBridgeAgentId()
+    const previousBridgeAgent = ledger.agent
+    const nextBridgeAgent = currentBridgeAgentId()
+    ledger.agent = nextBridgeAgent
+    if (emitEvents && nextBridgeAgent !== previousBridgeAgent) {
+      ledger.updatedAt = Date.now()
+      emitSse('session.agent.selected', {
+        sessionID: wireSessionId,
+        agent: nextBridgeAgent,
+        previous: previousBridgeAgent,
+      })
+    }
     const liveBridgeModel = currentBridgeModelRef()
     if (
       ledger.explicitVariant === null
@@ -1438,22 +1622,38 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
               ledger.inbox.delete(matchedAdmission.inboxID)
               if (!ledger.messageById.has(matchedAdmission.inboxID)) {
                 const pendingPayload = isPlainRecord(pendingItem?.payload) ? pendingItem.payload : {}
-                const modeSnap = resolveModeSnapshot()
-                upsertLedgerMessage(
-                  ledger,
-                  {
-                    id: matchedAdmission.inboxID,
-                    type: 'user',
-                    agent: modeSnap.effectiveMode,
-                    text: item.text || (typeof pendingPayload.text === 'string' ? pendingPayload.text : ''),
-                    metadata: {
-                      ...(isPlainRecord(pendingPayload.metadata) ? pendingPayload.metadata : {}),
-                      modeSnapshot: modeSnap,
-                    },
-                    time: { created: item.timestamp || Date.now() },
+                const pendingMeta = isPlainRecord(pendingPayload.metadata) ? pendingPayload.metadata : {}
+                const pendingSnap = isPlainRecord(pendingMeta.modeSnapshot) ? pendingMeta.modeSnapshot : undefined
+                const modeSnap = pendingSnap
+                  ? {
+                    agent: typeof pendingSnap.agent === 'string' ? pendingSnap.agent : (typeof pendingSnap.effectiveMode === 'string' ? pendingSnap.effectiveMode : resolveModeSnapshot().effectiveMode),
+                    effectiveMode: typeof pendingSnap.effectiveMode === 'string' ? pendingSnap.effectiveMode : (typeof pendingSnap.agent === 'string' ? pendingSnap.agent : resolveModeSnapshot().effectiveMode),
+                    permissionPreset: typeof pendingSnap.permissionPreset === 'string' ? pendingSnap.permissionPreset : 'workspace-write',
+                    planMode: Boolean(pendingSnap.planMode),
+                    color: typeof pendingSnap.color === 'string' ? pendingSnap.color : resolveModeSnapshot().color,
+                  }
+                  : resolveModeSnapshot(
+                    typeof pendingItem?.agent === 'string' ? pendingItem.agent : undefined,
+                  )
+                const claimedUserMsg: Record<string, unknown> = {
+                  id: matchedAdmission.inboxID,
+                  type: 'user',
+                  agent: modeSnap.effectiveMode,
+                  text: item.text || (typeof pendingPayload.text === 'string' ? pendingPayload.text : ''),
+                  metadata: {
+                    ...pendingMeta,
+                    modeSnapshot: modeSnap,
                   },
-                  item.seq,
-                )
+                  time: { created: item.timestamp || Date.now() },
+                }
+                upsertLedgerMessage(ledger, claimedUserMsg, item.seq)
+                if (emitEvents) {
+                  emitSse('message.updated', {
+                    sessionID: wireSessionId,
+                    messageID: matchedAdmission.inboxID,
+                    info: claimedUserMsg,
+                  })
+                }
               }
               if (emitEvents) {
                 emitSse('session.inbox.delivered', {
@@ -1869,12 +2069,27 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
       if (item.kind === 'system-notice') {
         if (ledger.noticeItemToMsgId.has(item.id)) continue
+        const isModeSwitchNotice =
+          item.text === 'The user switched this session to plan mode.'
+          || item.text === 'The user switched this session back to the default mode.'
+          || /^The user switched this session (?:to|back to) /u.test(item.text)
         const localizedNoticeText =
           item.text === 'The user switched this session to plan mode.'
-            ? '已将当前会话切换至规划模式。'
+            ? '已将当前会话切换至计划模式。'
             : item.text === 'The user switched this session back to the default mode.'
-              ? '已将当前会话切回默认构建模式。'
+              ? '已将当前会话切回工作区写入。'
               : item.text
+        if (isModeSwitchNotice) {
+          const prevMsg = ledger.messages[ledger.messages.length - 1]
+          if (
+            prevMsg
+            && (prevMsg.type === 'system' || prevMsg.type === 'notice')
+            && (prevMsg.text === localizedNoticeText || prevMsg.text === item.text)
+          ) {
+            ledger.noticeItemToMsgId.set(item.id, String(prevMsg.id ?? 'suppressed-mode-notice'))
+            continue
+          }
+        }
         const isCompactionBanner = /compaction checkpoint|会话历史已压缩/iu.test(localizedNoticeText)
         if (isCompactionBanner) {
           // Handled via dedicated compaction messages when `/compact` runs; hydrate on cold boot if needed
@@ -2401,11 +2616,25 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     }
 
     if (!rawEvents) {
-      const persistence = safeCtxGet<{ readEvents?: (id: string) => Promise<unknown[]> }>(
+      const persistence = safeCtxGet<{
+        open?: (id: string, mode: 'read') => Promise<{ read: (start: number, count: number) => Promise<unknown[]>; close?: () => Promise<void> | void }>
+        readEvents?: (id: string) => Promise<unknown[]>
+      }>(
         shared.ctx,
         'sessionPersistence',
       )
-      if (persistence?.readEvents) {
+      if (persistence?.open) {
+        let handle: { read: (start: number, count: number) => Promise<unknown[]>; close?: () => Promise<void> | void } | undefined
+        try {
+          handle = await persistence.open(ledger.dshId, 'read')
+          const evs = await handle.read(0, Number.MAX_SAFE_INTEGER)
+          if (Array.isArray(evs)) rawEvents = evs as ReadonlyArray<Record<string, unknown>>
+        } catch {
+          // Ignore unavailable cold persistence handle
+        } finally {
+          await Promise.resolve(handle?.close?.()).catch(() => undefined)
+        }
+      } else if (persistence?.readEvents) {
         const evs = await persistence.readEvents(ledger.dshId).catch(() => undefined)
         if (Array.isArray(evs)) rawEvents = evs as ReadonlyArray<Record<string, unknown>>
       }
@@ -2415,6 +2644,49 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
     let replayPlanMode = false
     let replayPermissionPreset = 'workspace-write'
+    let lastAssistantMsg: Record<string, unknown> | undefined
+    const toolPartByCallId = new Map<string, { msg: Record<string, unknown>; part: Record<string, unknown> }>()
+
+    const extractEventTokens = (raw: unknown): TokenUsageWire | undefined => {
+      if (!isPlainRecord(raw)) return undefined
+      const input = typeof raw.inputTokens === 'number' ? raw.inputTokens : (typeof raw.input === 'number' ? raw.input : 0)
+      const output = typeof raw.outputTokens === 'number' ? raw.outputTokens : (typeof raw.output === 'number' ? raw.output : 0)
+      const reasoning = typeof raw.reasoningTokens === 'number' ? raw.reasoningTokens : (typeof raw.reasoning === 'number' ? raw.reasoning : 0)
+      const cacheObj = isPlainRecord(raw.cache) ? raw.cache : undefined
+      const cacheRead = typeof raw.cacheReadTokens === 'number'
+        ? raw.cacheReadTokens
+        : (typeof cacheObj?.read === 'number' ? cacheObj.read : 0)
+      const cacheWrite = typeof raw.cacheWriteTokens === 'number'
+        ? raw.cacheWriteTokens
+        : (typeof cacheObj?.write === 'number' ? cacheObj.write : 0)
+      if (input === 0 && output === 0 && reasoning === 0 && cacheRead === 0 && cacheWrite === 0) return undefined
+      return { input, output, reasoning, cache: { read: cacheRead, write: cacheWrite } }
+    }
+
+    const extractUserAttachments = (blocks: readonly unknown[]): Array<Record<string, unknown>> => {
+      const files: Array<Record<string, unknown>> = []
+      for (const block of blocks) {
+        if (!isPlainRecord(block)) continue
+        const bType = typeof block.type === 'string' ? block.type : ''
+        if (bType === 'image' || bType === 'file') {
+          const uri = typeof block.uri === 'string'
+            ? block.uri
+            : (typeof block.url === 'string'
+              ? block.url
+              : (typeof block.path === 'string' ? block.path : ''))
+          const mime = typeof block.mime === 'string'
+            ? block.mime
+            : (typeof block.mediaType === 'string' ? block.mediaType : (bType === 'image' ? 'image/png' : 'application/octet-stream'))
+          const name = typeof block.name === 'string' && block.name.trim().length > 0
+            ? block.name.trim()
+            : (bType === 'image' ? 'image.png' : 'attachment')
+          if (uri) {
+            files.push({ type: 'file', uri, mime, name, source: { type: 'inline' } })
+          }
+        }
+      }
+      return files
+    }
 
     for (const ev of rawEvents) {
       const type = typeof ev.type === 'string' ? ev.type : ''
@@ -2427,7 +2699,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         continue
       }
       if (type === 'permission/preset' && typeof data.preset === 'string' && data.preset.trim().length > 0) {
-        replayPermissionPreset = data.preset.trim()
+        replayPermissionPreset = normalizeCanonicalModeId(data.preset)
         continue
       }
       if (type === 'sandbox/mode' && typeof data.mode === 'string' && data.mode.trim().length > 0) {
@@ -2441,6 +2713,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         const source = isPlainRecord(data.source) ? data.source : {}
         if (source.kind === 'user' && Array.isArray(data.content)) {
           const text = extractContentBlocksText(data.content as never[])
+          const files = extractUserAttachments(data.content)
           const msgId = mintMessageId()
           const snap = resolveModeSnapshot(undefined, replayPermissionPreset, replayPlanMode)
           upsertLedgerMessage(
@@ -2450,11 +2723,13 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
               type: 'user',
               agent: snap.effectiveMode,
               text,
+              ...(files.length > 0 ? { files } : {}),
               metadata: { modeSnapshot: snap },
               time: { created: time },
             },
             seq,
           )
+          lastAssistantMsg = undefined
         }
       } else if (type === 'assistant/message') {
         const messageObj = isPlainRecord(data.message) ? data.message : {}
@@ -2468,25 +2743,159 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         if (text) {
           content.push({ type: 'text', text })
         }
+        const usageTokens = extractEventTokens(data.usage ?? messageObj.usage) ?? ZERO_TOKENS
         if (content.length > 0) {
           const msgId = mintMessageId()
           const snap = resolveModeSnapshot(undefined, replayPermissionPreset, replayPlanMode)
-          upsertLedgerMessage(
-            ledger,
-            {
+          const assistantMsg: Record<string, unknown> = {
+            id: msgId,
+            type: 'assistant',
+            agent: snap.effectiveMode,
+            model: ledger.model,
+            content,
+            finish: typeof data.finish === 'string' ? data.finish : 'stop',
+            cost: 0,
+            tokens: usageTokens,
+            metadata: { modeSnapshot: snap },
+            time: { created: time, firstToken: time, streamed: time, completed: time },
+          }
+          upsertLedgerMessage(ledger, assistantMsg, seq)
+          lastAssistantMsg = assistantMsg
+          if (usageTokens !== ZERO_TOKENS) {
+            ledger.tokens = {
+              input: ledger.tokens.input + usageTokens.input,
+              output: ledger.tokens.output + usageTokens.output,
+              reasoning: ledger.tokens.reasoning + usageTokens.reasoning,
+              cache: {
+                read: ledger.tokens.cache.read + usageTokens.cache.read,
+                write: ledger.tokens.cache.write + usageTokens.cache.write,
+              },
+            }
+          }
+        }
+      } else if (type === 'tool/call') {
+        const callId = typeof data.callId === 'string'
+          ? data.callId
+          : (typeof data.id === 'string' ? data.id : mintEventId())
+        const toolName = typeof data.name === 'string'
+          ? data.name
+          : (typeof data.tool === 'string' ? data.tool : 'tool')
+        const rawInput = isPlainRecord(data.input)
+          ? data.input
+          : (isPlainRecord(data.args)
+            ? data.args
+            : (typeof data.args === 'string' ? (tryParseRawArgs(data.args) ?? {}) : {}))
+        const snap = resolveModeSnapshot(undefined, replayPermissionPreset, replayPlanMode)
+        if (!lastAssistantMsg) {
+          const msgId = mintMessageId()
+          const shellMsg: Record<string, unknown> = {
+            id: msgId,
+            type: 'assistant',
+            agent: snap.effectiveMode,
+            model: ledger.model,
+            content: [],
+            finish: 'tool-calls',
+            cost: 0,
+            tokens: ZERO_TOKENS,
+            metadata: { modeSnapshot: snap },
+            time: { created: time, firstToken: time, streamed: time, completed: time },
+          }
+          upsertLedgerMessage(ledger, shellMsg, seq)
+          lastAssistantMsg = shellMsg
+        }
+        const toolPart: Record<string, unknown> = {
+          type: 'tool',
+          id: callId,
+          callID: callId,
+          tool: toolName,
+          state: {
+            status: 'running',
+            input: rawInput,
+            metadata: {},
+            time: { start: time },
+          },
+          input: rawInput,
+        }
+        if (Array.isArray(lastAssistantMsg.content)) {
+          ;(lastAssistantMsg.content as Array<Record<string, unknown>>).push(toolPart)
+        }
+        toolPartByCallId.set(callId, { msg: lastAssistantMsg, part: toolPart })
+      } else if (type === 'tool/result') {
+        const callId = typeof data.callId === 'string'
+          ? data.callId
+          : (typeof data.id === 'string' ? data.id : '')
+        const matched = callId ? toolPartByCallId.get(callId) : undefined
+        const isError = data.isError === true || data.status === 'error'
+        const outputText = typeof data.output === 'string'
+          ? data.output
+          : (typeof data.result === 'string'
+            ? data.result
+            : (Array.isArray(data.content)
+              ? extractContentBlocksText(data.content as never[])
+              : (data.result !== undefined ? JSON.stringify(data.result) : '')))
+        const rawColdMeta = isPlainRecord(data.metadata)
+          ? { ...data.metadata }
+          : (isPlainRecord(data.meta) ? { ...data.meta } : {})
+        const resultMeta: Record<string, unknown> = { ...rawColdMeta }
+        if (matched) {
+          const prevState = isPlainRecord(matched.part.state) ? matched.part.state : {}
+          const prevTime = isPlainRecord(prevState.time) ? prevState.time : { start: time }
+          populatePatchDiffMetadata(resultMeta, {
+            toolName: typeof matched.part.tool === 'string' ? matched.part.tool : (typeof data.name === 'string' ? data.name : 'tool'),
+            resultMeta: data.meta ?? data.metadata,
+            resultView: data.resultView,
+            input: matched.part.input ?? prevState.input,
+            outputText,
+          })
+          matched.part.state = {
+            ...prevState,
+            status: isError ? 'error' : 'completed',
+            output: outputText,
+            metadata: resultMeta,
+            ...(isError ? { error: outputText || '工具执行失败' } : {}),
+            time: { ...prevTime, end: time },
+          }
+          matched.part.output = outputText
+          matched.part.metadata = resultMeta
+        } else if (callId) {
+          const snap = resolveModeSnapshot(undefined, replayPermissionPreset, replayPlanMode)
+          if (!lastAssistantMsg) {
+            const msgId = mintMessageId()
+            const shellMsg: Record<string, unknown> = {
               id: msgId,
               type: 'assistant',
               agent: snap.effectiveMode,
               model: ledger.model,
-              content,
-              finish: 'stop',
+              content: [],
+              finish: 'tool-calls',
               cost: 0,
               tokens: ZERO_TOKENS,
               metadata: { modeSnapshot: snap },
               time: { created: time, firstToken: time, streamed: time, completed: time },
+            }
+            upsertLedgerMessage(ledger, shellMsg, seq)
+            lastAssistantMsg = shellMsg
+          }
+          const orphanToolPart: Record<string, unknown> = {
+            type: 'tool',
+            id: callId,
+            callID: callId,
+            tool: typeof data.name === 'string' ? data.name : 'tool',
+            state: {
+              status: isError ? 'error' : 'completed',
+              input: {},
+              output: outputText,
+              metadata: resultMeta,
+              ...(isError ? { error: outputText || '工具执行失败' } : {}),
+              time: { start: time, end: time },
             },
-            seq,
-          )
+            input: {},
+            output: outputText,
+            metadata: resultMeta,
+          }
+          if (Array.isArray(lastAssistantMsg.content)) {
+            ;(lastAssistantMsg.content as Array<Record<string, unknown>>).push(orphanToolPart)
+          }
         }
       } else if (type === 'compaction/summary' || type === 'compaction/checkpoint') {
         const summary = typeof data.summary === 'string' ? data.summary : '会话上下文已压缩'
@@ -2506,11 +2915,26 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           },
           seq,
         )
+        lastAssistantMsg = undefined
+      }
+    }
+
+    // Safely close any interrupted reasoning blocks that were hydrated without a completed timestamp
+    for (const msg of ledger.messages) {
+      if (msg.type === 'assistant' && Array.isArray(msg.content)) {
+        for (const part of msg.content as Array<Record<string, unknown>>) {
+          if (part?.type === 'reasoning') {
+            const t = isPlainRecord(part.time) ? part.time : {}
+            if (typeof t.completed !== 'number') {
+              part.time = { created: typeof t.created === 'number' ? t.created : Date.now(), completed: Date.now() }
+            }
+          }
+        }
       }
     }
   }
 
-  const collectSessionListItems = async (url: URL): Promise<Array<Record<string, unknown>>> => {
+  const collectSessionListPage = async (url: URL): Promise<{ items: Array<Record<string, unknown>>; nextCursor: string | null }> => {
     const search = (url.searchParams.get('search') ?? '').trim()
     const parentFilter = url.searchParams.get('parentID')
     const rootsParam = url.searchParams.get('roots')
@@ -2580,11 +3004,42 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     })
 
     const order = url.searchParams.get('order') === 'asc' ? 'asc' : 'desc'
-    matchingLedgers.sort((a, b) => (order === 'asc' ? a.updatedAt - b.updatedAt : b.updatedAt - a.updatedAt))
+    matchingLedgers.sort((a, b) => {
+      const diff = order === 'asc' ? a.updatedAt - b.updatedAt : b.updatedAt - a.updatedAt
+      return diff !== 0 ? diff : a.wireId.localeCompare(b.wireId)
+    })
 
-    const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit') || 100) || 100))
-    return matchingLedgers.slice(0, limit).map(toSessionInfoWire)
+    const rawLimit = Number(url.searchParams.get('limit'))
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : undefined
+    const rawCursor = (url.searchParams.get('cursor') ?? '').trim()
+    let offset = 0
+    if (rawCursor.length > 0) {
+      const numericOffset = Number(rawCursor)
+      if (Number.isInteger(numericOffset) && numericOffset >= 0) {
+        offset = numericOffset
+      } else {
+        const idx = matchingLedgers.findIndex(l => l.wireId === rawCursor)
+        if (idx !== -1) offset = idx + 1
+      }
+    }
+
+    if (limit === undefined) {
+      return {
+        items: matchingLedgers.slice(offset).map(toSessionInfoWire),
+        nextCursor: null,
+      }
+    }
+    const page = matchingLedgers.slice(offset, offset + limit)
+    const nextOffset = offset + page.length
+    const nextCursor = nextOffset < matchingLedgers.length ? String(nextOffset) : null
+    return {
+      items: page.map(toSessionInfoWire),
+      nextCursor,
+    }
   }
+
+  const collectSessionListItems = async (url: URL): Promise<Array<Record<string, unknown>>> =>
+    (await collectSessionListPage(url)).items
 
   const decodeFileUriToPath = (rawUri: string): string | undefined => {
     const trimmed = rawUri.trim()
@@ -3572,11 +4027,11 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     // 2. Collection & active endpoints (`/api/session`, `/api/session/active`)
     if (pathname === '/api/session' || pathname === '/session') {
       if (method === 'GET') {
-        const list = await collectSessionListItems(url)
-        if (pathname === '/session') return jsonResponse(list)
+        const page = await collectSessionListPage(url)
+        if (pathname === '/session') return jsonResponse(page.items)
         return jsonResponse({
-          data: list,
-          cursor: { next: null },
+          data: page.items,
+          cursor: { next: page.nextCursor },
         })
       }
 
@@ -3606,12 +4061,11 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         }
 
         if (typeof body.agent === 'string' && body.agent.trim().length > 0) {
-          const requestedAgent = body.agent.trim()
+          const requestedAgent = normalizeCanonicalModeId(body.agent)
           if (requestedAgent === 'plan') {
             await shared.bridge.setCollaborationMode?.('plan')
-          } else if (requestedAgent === 'build') {
-            await shared.bridge.setCollaborationMode?.('followup')
           } else {
+            await shared.bridge.setCollaborationMode?.('followup')
             await shared.bridge.setAgentPreset?.(requestedAgent)
           }
         }
@@ -3765,12 +4219,28 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
         if (typeof body.title === 'string') {
           const nextTitle = body.title.trim()
+          try {
+            await shared.bridge.renameSession?.(dshSessionId, nextTitle)
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error)
+            return jsonResponse(
+              { error: { type: 'session_rename_error', message: `重命名会话失败：${msg}` } },
+              { status: 500 },
+            )
+          }
           ledger.title = nextTitle
-          await shared.bridge.renameSession?.(dshSessionId, nextTitle).catch(() => undefined)
           emitSse('session.renamed', { sessionID: wireSessionId, title: nextTitle })
         }
         if (typeof body.archived === 'boolean') {
-          await shared.bridge.archiveSession?.(dshSessionId, body.archived).catch(() => undefined)
+          try {
+            await shared.bridge.archiveSession?.(dshSessionId, body.archived)
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error)
+            return jsonResponse(
+              { error: { type: 'session_archive_error', message: `${body.archived ? '归档' : '取消归档'}会话失败：${msg}` } },
+              { status: 500 },
+            )
+          }
           if (body.archived) {
             ledger.archivedAt = Date.now()
             emitSse('session.archived', { sessionID: wireSessionId })
@@ -3792,8 +4262,16 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
       if (method === 'DELETE') {
         const ledger = ensureLedger(wireSessionId, dshSessionId)
+        try {
+          await shared.bridge.archiveSession?.(dshSessionId, true)
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error)
+          return jsonResponse(
+            { error: { type: 'session_archive_error', message: `归档会话失败：${msg}` } },
+            { status: 500 },
+          )
+        }
         ledger.deleted = true
-        await shared.bridge.archiveSession?.(dshSessionId, true).catch(() => undefined)
         emitSse('session.deleted', { sessionID: wireSessionId })
         return empty204()
       }
@@ -3802,17 +4280,18 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     // `POST /api/session/:id/agent`
     if (method === 'POST' && subRoute === 'agent') {
       const body = await readJsonBody(request)
-      const nextAgent = typeof body.agent === 'string' && body.agent.trim().length > 0
-        ? body.agent.trim()
-        : 'build'
+      const nextAgent = normalizeCanonicalModeId(
+        typeof body.agent === 'string' && body.agent.trim().length > 0
+          ? body.agent.trim()
+          : 'workspace-write',
+      )
       const ledger = ensureLedger(wireSessionId, dshSessionId)
       const previous = ledger.agent
       const bridgeCollab = shared.bridge.state.collaborationMode
-      const bridgePreset = shared.bridge.state.activePreset || 'default'
+      const bridgePreset = normalizeCanonicalModeId(shared.bridge.state.permissionPreset ?? shared.bridge.state.activePreset ?? 'workspace-write')
       const bridgeAgentMatches =
         (nextAgent === 'plan' && bridgeCollab === 'plan')
-        || (nextAgent === 'build' && bridgeCollab !== 'plan' && (bridgePreset === 'default' || bridgePreset === 'build'))
-        || (nextAgent !== 'plan' && nextAgent !== 'build' && bridgeCollab !== 'plan' && bridgePreset === nextAgent)
+        || (nextAgent !== 'plan' && bridgeCollab !== 'plan' && bridgePreset === nextAgent)
       if (previous === nextAgent && bridgeAgentMatches) {
         return empty204()
       }
@@ -3821,29 +4300,19 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
       if (nextAgent === 'plan') {
         await shared.bridge.setCollaborationMode?.('plan')
-      } else if (nextAgent === 'build') {
-        await shared.bridge.setCollaborationMode?.('followup')
       } else {
         await shared.bridge.setCollaborationMode?.('followup')
         await shared.bridge.setAgentPreset?.(nextAgent)
       }
 
-      const hasConversationHistory = ledger.messages.some(m => m.type === 'user' || m.type === 'assistant')
-      if (!hasConversationHistory || previous === nextAgent) {
+      if (previous === nextAgent) {
         return empty204()
       }
 
-      const { id: evtId, created } = emitSse('session.agent.selected', {
+      emitSse('session.agent.selected', {
         sessionID: wireSessionId,
         agent: nextAgent,
         ...(previous ? { previous } : {}),
-      })
-      upsertLedgerMessage(ledger, {
-        id: messageIdFromEventId(evtId),
-        type: 'agent-switched',
-        agent: nextAgent,
-        ...(previous ? { previous } : {}),
-        time: { created },
       })
       return empty204()
     }
@@ -4137,13 +4606,22 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           : '')
 
       if (typeof body.agent === 'string' && body.agent.trim().length > 0) {
-        const requestedAgent = body.agent.trim()
+        const requestedAgent = normalizeCanonicalModeId(body.agent)
         ledger.agent = requestedAgent
-        if (requestedAgent === 'plan' || requestedAgent === 'build') {
-          const wantsPlan = requestedAgent === 'plan'
-          const currentlyPlan = shared.bridge.state.collaborationMode === 'plan'
-          if (wantsPlan !== currentlyPlan) {
-            await shared.bridge.setCollaborationMode?.(wantsPlan ? 'plan' : 'followup')
+        const currentlyPlan = shared.bridge.state.collaborationMode === 'plan'
+        const currentHostPreset = normalizeCanonicalModeId(
+          shared.bridge.state.permissionPreset ?? shared.bridge.state.activePreset ?? 'workspace-write',
+        )
+        if (requestedAgent === 'plan') {
+          if (!currentlyPlan) {
+            await shared.bridge.setCollaborationMode?.('plan')
+          }
+        } else {
+          if (currentlyPlan) {
+            await shared.bridge.setCollaborationMode?.('followup')
+          }
+          if (currentHostPreset !== requestedAgent) {
+            await shared.bridge.setAgentPreset?.(requestedAgent)
           }
         }
       }
@@ -4193,18 +4671,29 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       const outboundText = prependMissingSkillTokens(textWithMentions, skillNames)
 
       const createdAt = Date.now()
+      const userModeSnap = resolveModeSnapshot(
+        typeof body.agent === 'string' && body.agent.trim().length > 0
+          ? normalizeCanonicalModeId(body.agent)
+          : undefined,
+      )
+      const mergedMetadata: Record<string, unknown> = {
+        ...(isPlainRecord(body.metadata) ? body.metadata : {}),
+        modeSnapshot: userModeSnap,
+      }
       const payload: Record<string, unknown> = {
         text: rawText,
+        agent: userModeSnap.effectiveMode,
         ...(wireFiles.length > 0 ? { files: wireFiles } : {}),
         ...(Array.isArray(body.agents) ? { agents: body.agents } : {}),
         ...(Array.isArray(body.skills) ? { skills: body.skills } : {}),
-        ...(isPlainRecord(body.metadata) ? { metadata: body.metadata } : {}),
+        metadata: mergedMetadata,
       }
 
       const inboxItem: Record<string, unknown> = {
         id: inboxID,
         sessionID: wireSessionId,
         type: 'user',
+        agent: userModeSnap.effectiveMode,
         delivery,
         payload,
         time: { created: createdAt },
@@ -4224,7 +4713,6 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         // Native ReactLoopInbox semantics: while a turn is running, keep the message in `ledger.inbox`
         // until claimed by `preStep` / `user/message` instead of injecting a premature user bubble.
         if (!isRunningNow) {
-          const userModeSnap = resolveModeSnapshot()
           upsertLedgerMessage(ledger, {
             id: inboxID,
             type: 'user',
@@ -4233,10 +4721,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             ...(wireFiles.length > 0 ? { files: wireFiles } : {}),
             ...(Array.isArray(body.agents) ? { agents: body.agents } : {}),
             ...(Array.isArray(body.skills) ? { skills: body.skills } : {}),
-            metadata: {
-              ...(isPlainRecord(body.metadata) ? body.metadata : {}),
-              modeSnapshot: userModeSnap,
-            },
+            metadata: mergedMetadata,
             time: { created: createdAt },
           })
         }
@@ -4244,8 +4729,11 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         emitSse('session.inbox.enqueued', {
           sessionID: wireSessionId,
           inboxID,
+          agent: userModeSnap.effectiveMode,
+          modeSnapshot: userModeSnap,
           item: {
             type: 'user',
+            agent: userModeSnap.effectiveMode,
             delivery,
             payload,
           },
@@ -4418,17 +4906,10 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           await shared.bridge.setCollaborationMode?.('plan')
           const previous = ledger.agent
           ledger.agent = 'plan'
-          const { id: evtId, created } = emitSse('session.agent.selected', {
+          emitSse('session.agent.selected', {
             sessionID: wireSessionId,
             agent: 'plan',
             previous,
-          })
-          upsertLedgerMessage(ledger, {
-            id: messageIdFromEventId(evtId),
-            type: 'agent-switched',
-            agent: 'plan',
-            previous,
-            time: { created },
           })
         }
 
@@ -4517,20 +4998,15 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
       const nowPlan = shared.bridge.state.collaborationMode === 'plan'
       if (nowPlan !== prevPlan) {
-        const nextAgent = nowPlan ? 'plan' : 'build'
+        const nextAgent = nowPlan
+          ? 'plan'
+          : normalizeCanonicalModeId(shared.bridge.state.permissionPreset ?? shared.bridge.state.activePreset ?? 'workspace-write')
         const previous = ledger.agent
         ledger.agent = nextAgent
-        const { id: evtId, created } = emitSse('session.agent.selected', {
+        emitSse('session.agent.selected', {
           sessionID: wireSessionId,
           agent: nextAgent,
           previous,
-        })
-        upsertLedgerMessage(ledger, {
-          id: messageIdFromEventId(evtId),
-          type: 'agent-switched',
-          agent: nextAgent,
-          previous,
-          time: { created },
         })
       }
 
@@ -4605,8 +5081,23 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         }
       }
 
-      const forkedDshId = await shared.bridge.forkSession?.(dshSessionId, atSeq).catch(() => null)
-      const resolvedForkDshId = forkedDshId || `${dshSessionId}-fork-${Date.now()}`
+      let forkedDshId: string | null | undefined
+      try {
+        forkedDshId = await shared.bridge.forkSession?.(dshSessionId, atSeq)
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        return jsonResponse(
+          { error: { type: 'session_fork_error', message: `分叉会话失败：${msg}` } },
+          { status: 500 },
+        )
+      }
+      if (!forkedDshId) {
+        return jsonResponse(
+          { error: { type: 'session_fork_error', message: '宿主未能创建持久化分叉会话。' } },
+          { status: 500 },
+        )
+      }
+      const resolvedForkDshId = forkedDshId
       const forkedWireId = resolveWireSessionId(resolvedForkDshId)
       const boundaryObj = boundaryMsgId
         ? {
@@ -4793,11 +5284,155 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       ledger.revert = undefined
       if (targetMsgId) {
         const cutIdx = ledger.messages.findIndex(m => m.id === targetMsgId)
+        const recordedSeq = ledger.messageSeqById.get(targetMsgId)
+        let cutSeq = recordedSeq !== undefined ? Math.max(0, recordedSeq - 1) : undefined
+        const hasPersistentHost = Boolean(
+          safeCtxGet(shared.ctx, 'sessionQuery')
+          || (safeCtxGet<{ get?: (id: string) => { data?: { fork?: unknown } } | undefined }>(shared.ctx, 'sessions')?.get?.(dshSessionId)?.data?.fork),
+        )
+
+        if (hasPersistentHost && cutSeq === undefined && cutIdx !== -1) {
+          const targetMsg = ledger.messages[cutIdx]
+          if (targetMsg && (targetMsg.type === 'user' || targetMsg.role === 'user')) {
+            const targetUserOrdinal = ledger.messages
+              .slice(0, cutIdx)
+              .filter(m => m.type === 'user' || m.role === 'user')
+              .length
+            let hostEvents: ReadonlyArray<Record<string, unknown>> | undefined
+            const liveAgent = safeTry(
+              () => safeCtxGet<{ get?: (id: string) => { session?: { readEvents?: () => Promise<unknown[]> } } | undefined }>(shared.ctx, 'agents')?.get?.(dshSessionId),
+              undefined,
+            )
+            if (liveAgent?.session?.readEvents) {
+              const evs = await liveAgent.session.readEvents().catch(() => undefined)
+              if (Array.isArray(evs)) hostEvents = evs as ReadonlyArray<Record<string, unknown>>
+            }
+            if (!hostEvents) {
+              const liveSess = safeTry(
+                () => safeCtxGet<{ get?: (id: string) => { readEvents?: () => Promise<unknown[]> } | undefined }>(shared.ctx, 'sessions')?.get?.(dshSessionId),
+                undefined,
+              )
+              if (liveSess?.readEvents) {
+                const evs = await liveSess.readEvents().catch(() => undefined)
+                if (Array.isArray(evs)) hostEvents = evs as ReadonlyArray<Record<string, unknown>>
+              }
+            }
+            if (!hostEvents) {
+              const sessionQuery = safeCtxGet<{
+                observeSession?: (id: string) => Promise<{ events: unknown[]; [Symbol.dispose]?: () => void }>
+              }>(shared.ctx, 'sessionQuery')
+              if (sessionQuery?.observeSession) {
+                try {
+                  const observed = await sessionQuery.observeSession(dshSessionId)
+                  if (Array.isArray(observed.events)) {
+                    hostEvents = [...observed.events] as ReadonlyArray<Record<string, unknown>>
+                  }
+                  observed[Symbol.dispose]?.()
+                } catch {
+                  // Ignore unavailable sessionQuery
+                }
+              }
+            }
+            if (!hostEvents) {
+              const persistence = safeCtxGet<{
+                open?: (id: string, mode: 'read') => Promise<{ read: (start: number, count: number) => Promise<unknown[]>; close?: () => Promise<void> | void }>
+                readEvents?: (id: string) => Promise<unknown[]>
+              }>(shared.ctx, 'sessionPersistence')
+              if (persistence?.open) {
+                let handle: { read: (start: number, count: number) => Promise<unknown[]>; close?: () => Promise<void> | void } | undefined
+                try {
+                  handle = await persistence.open(dshSessionId, 'read')
+                  const evs = await handle.read(0, Number.MAX_SAFE_INTEGER)
+                  if (Array.isArray(evs)) hostEvents = evs as ReadonlyArray<Record<string, unknown>>
+                } catch {
+                  // Ignore unavailable cold persistence handle
+                } finally {
+                  await Promise.resolve(handle?.close?.()).catch(() => undefined)
+                }
+              } else if (persistence?.readEvents) {
+                const evs = await persistence.readEvents(dshSessionId).catch(() => undefined)
+                if (Array.isArray(evs)) hostEvents = evs as ReadonlyArray<Record<string, unknown>>
+              }
+            }
+            if (hostEvents) {
+              let seenUserCount = 0
+              for (const ev of hostEvents) {
+                if (ev.type !== 'user/message') continue
+                const evData = isPlainRecord(ev.data) ? ev.data : {}
+                const evSource = isPlainRecord(evData.source) ? evData.source : {}
+                if (evSource.kind !== 'user') continue
+                if (seenUserCount === targetUserOrdinal) {
+                  if (typeof ev.seq === 'number' && Number.isFinite(ev.seq)) {
+                    cutSeq = Math.max(0, ev.seq - 1)
+                  }
+                  break
+                }
+                seenUserCount += 1
+              }
+            }
+          }
+        }
+
+        if (hasPersistentHost && cutSeq !== undefined) {
+          const rewindOutcome = await rewindSessionAction(
+            shared.ctx,
+            dshSessionId,
+            cutSeq,
+            shared.bridge.state.locale ?? 'zh-CN',
+          )
+          if (!rewindOutcome.ok) {
+            return jsonResponse(
+              { error: { type: 'session_rewind_error', message: rewindOutcome.error } },
+              { status: 500 },
+            )
+          }
+          const rewoundDshId = rewindOutcome.value.sessionId
+          // Keep the active frontend `wireSessionId` intact by transparently rebinding it to `rewoundDshId`.
+          bindWireAlias(wireSessionId, rewoundDshId)
+          ledger.dshId = rewoundDshId
+          if (shared.bridge.state.sessionId === dshSessionId) {
+            const bridgeSwitch = shared.bridge as unknown as {
+              switchSession?: (id: string) => Promise<void>
+              selectSession?: (id: string) => Promise<void>
+            }
+            if (typeof bridgeSwitch.switchSession === 'function') {
+              await bridgeSwitch.switchSession(rewoundDshId).catch(() => undefined)
+            } else if (typeof bridgeSwitch.selectSession === 'function') {
+              await bridgeSwitch.selectSession(rewoundDshId).catch(() => undefined)
+            }
+          }
+          if (cutIdx !== -1) {
+            const removed = ledger.messages.splice(cutIdx)
+            for (const item of removed) {
+              if (typeof item.id === 'string') {
+                ledger.messageById.delete(item.id)
+                ledger.messageSeqById.delete(item.id)
+              }
+            }
+          }
+          ledger.updatedAt = Date.now()
+          emitSse('session.revert.committed', {
+            sessionID: wireSessionId,
+            rewindDshSessionID: rewoundDshId,
+            to: targetMsgId,
+            cutSeq,
+          })
+          emitSse('session.updated', {
+            sessionID: wireSessionId,
+            time: { updated: ledger.updatedAt },
+          })
+          return empty204()
+        }
+
         if (cutIdx !== -1) {
           const removed = ledger.messages.splice(cutIdx)
           for (const item of removed) {
-            if (typeof item.id === 'string') ledger.messageById.delete(item.id)
+            if (typeof item.id === 'string') {
+              ledger.messageById.delete(item.id)
+              ledger.messageSeqById.delete(item.id)
+            }
           }
+          ledger.updatedAt = Date.now()
         }
         emitSse('session.revert.committed', { sessionID: wireSessionId, to: targetMsgId })
       } else {
@@ -5195,6 +5830,8 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         void st.model
         void st.reasoningEffort
         void st.collaborationMode
+        void st.permissionPreset
+        void st.activePreset
         void st.sessionTitle
         const transcriptLen = st.transcript.length
         void transcriptLen

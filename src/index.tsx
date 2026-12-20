@@ -50,7 +50,9 @@ export {
   type MountedUpstreamOpenCodeTui,
 } from './dsh-adapter/index.ts'
 
-const CLI_VERSION = '0.9.4'
+import { resolveDshTuiVersion } from './upstream/tui/editor.ts'
+
+const CLI_VERSION = resolveDshTuiVersion()
 
 const VALID_THEMES: readonly ConfigThemeName[] = THEME_REGISTRY.map(
   (entry) => entry.id as ConfigThemeName,

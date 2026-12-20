@@ -2,6 +2,7 @@ import type { Plugin } from "@opencode/plugin/tui"
 import { useTerminalDimensions } from "../../../util/terminal-dimensions"
 import { onMount } from "solid-js"
 import { DialogHighlights } from "../../../component/dialog-highlights"
+import { resolveDshTuiVersion } from "../../../editor"
 import type { Story } from "./index"
 import { StoryFooter } from "./footer"
 
@@ -31,7 +32,7 @@ const items = [
 function HighlightsStory(props: { context: Plugin.Context }) {
   const dimensions = useTerminalDimensions()
   const open = (count: number) =>
-    props.context.ui.dialog.show(() => <DialogHighlights version="0.9.0" items={items.slice(0, count)} />)
+    props.context.ui.dialog.show(() => <DialogHighlights version={resolveDshTuiVersion()} items={items.slice(0, count)} />)
 
   props.context.keymap.layer(() => ({
     commands: [

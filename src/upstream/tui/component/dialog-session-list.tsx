@@ -41,6 +41,9 @@ export function DialogSessionList() {
   const shortcuts = Keymap.useShortcuts()
   const [search, setSearch] = createDebouncedSignal("", 150)
   const [toDelete, setToDelete] = createSignal<string>()
+  const [extraSessions, setExtraSessions] = createSignal<SessionInfo[]>([])
+  const [nextCursor, setNextCursor] = createSignal<string | undefined>(undefined)
+  const [loadingMore, setLoadingMore] = createSignal(false)
   const [prefs, updatePrefs] = useStorage().store("session-list", {
     initial: { allProjects: config.tabs?.scope !== "cwd" },
   })
@@ -50,6 +53,28 @@ export function DialogSessionList() {
     activeLocation.ref ??
     data.location.default()
 
+  const buildListParams = (
+    current: NonNullable<ReturnType<typeof data.location.info>>,
+    query: string,
+    allProjectsFlag: boolean,
+    cursor?: string,
+  ) => ({
+    ...(allProjectsFlag
+      ? {}
+      : current.project.id === Project.ID.global
+        ? { directory: current.directory }
+        : {
+            project: current.project.id,
+            subpath: path.relative(current.project.directory, current.directory).replaceAll("\\", "/"),
+          }),
+    ...(query ? { search: query } : {}),
+    ...(cursor ? { cursor } : {}),
+    limit: 50,
+    order: "desc" as const,
+    parentID: null,
+    archived: false,
+  })
+
   const [searchResults, { mutate: setSearchResults }] = createResource(
     () => ({
       query: search().trim(),
@@ -58,26 +83,14 @@ export function DialogSessionList() {
     }),
     async ({ query, allProjects, location }) => {
       try {
+        setExtraSessions([])
+        setNextCursor(undefined)
         if (!data.location.info(location)) await data.location.sync(location)
         const current = data.location.info(location)
         if (!current) throw new Error("工作目录不可用")
         const exactID = parseSessionID(query)
         const [listed, exact] = await Promise.all([
-          client.api.session.list({
-            ...(allProjects
-              ? {}
-              : current.project.id === Project.ID.global
-                ? { directory: current.directory }
-                : {
-                    project: current.project.id,
-                    subpath: path.relative(current.project.directory, current.directory).replaceAll("\\", "/"),
-                  }),
-            ...(query ? { search: query } : {}),
-            limit: 50,
-            order: "desc",
-            parentID: null,
-            archived: false,
-          }),
+          client.api.session.list(buildListParams(current, query, allProjects)),
           exactID
             ? client.api.session
                 .get({ sessionID: exactID })
@@ -85,6 +98,8 @@ export function DialogSessionList() {
                 .catch(() => undefined)
             : Promise.resolve(undefined),
         ])
+        const cursor = (listed as { cursor?: { next?: string } }).cursor?.next
+        setNextCursor(cursor)
         const sessions = exact ? [exact, ...listed.data.filter((session) => session.id !== exact.id)] : listed.data
         return { query, allProjects, sessions, error: undefined }
       } catch (error) {
@@ -92,6 +107,33 @@ export function DialogSessionList() {
       }
     },
   )
+
+  const loadMoreSessions = async () => {
+    const cursor = nextCursor()
+    if (!cursor || loadingMore()) return
+    const current = data.location.info(pickerLocation())
+    if (!current) return
+    setLoadingMore(true)
+    try {
+      const listed = await client.api.session.list(
+        buildListParams(current, search().trim(), allProjects(), cursor),
+      )
+      setExtraSessions((prev) => {
+        const seen = new Set([...(searchResults.latest?.sessions ?? []).map((s) => s.id), ...prev.map((s) => s.id)])
+        const appended = listed.data.filter((session) => !seen.has(session.id))
+        return [...prev, ...appended]
+      })
+      setNextCursor((listed as { cursor?: { next?: string } }).cursor?.next)
+    } catch (error) {
+      toast.show({
+        message: `加载更多历史会话失败: ${errorMessage(error)}`,
+        variant: "error",
+        duration: 5000,
+      })
+    } finally {
+      setLoadingMore(false)
+    }
+  }
 
   const currentSessionID = createMemo(() => (route.data.type === "session" ? route.data.sessionID : undefined))
   const localSessions = createMemo(() => {
@@ -121,11 +163,13 @@ export function DialogSessionList() {
   const sessions = createMemo(() => {
     const query = filter().trim()
     const local = localSessions()
-    if (query !== search().trim()) return searchResults.latest?.sessions ?? local
+    if (query !== search().trim()) return [...(searchResults.latest?.sessions ?? local), ...extraSessions()]
     if (searchResults.loading) return searchResults.latest?.sessions ?? []
     const result = searchResults()
     if (result?.query !== query || result.allProjects !== allProjects() || result.error) return local
-    return result.sessions
+    const base = result.sessions
+    const seen = new Set(base.map((session) => session.id))
+    return [...base, ...extraSessions().filter((session) => !seen.has(session.id))]
   })
   const searchState = createMemo(() => {
     const query = filter().trim()
@@ -185,7 +229,7 @@ export function DialogSessionList() {
       const attention = sessionTabs.status(session.id).attention
       return {
         title: deleting
-          ? `确认删除该会话？再次按 ${shortcuts.get("session.delete") ?? "Ctrl+D"} 确认`
+          ? `确认归档该会话？再次按 ${shortcuts.get("session.delete") ?? "Ctrl+D"} 确认`
           : withTimestampedFallback(session),
         value: session.id,
         category,
@@ -211,7 +255,21 @@ export function DialogSessionList() {
         return option(session, category)
       })
 
-    return [...pinned.map((sessionID) => option(sessionMap.get(sessionID)!, "置顶会话")), ...remaining]
+    const loadMoreOption = nextCursor()
+      ? [
+          {
+            title: loadingMore() ? "正在加载更多历史会话…" : "加载更多历史会话",
+            value: "__load_more__",
+            category: "分页",
+            footer: undefined,
+            bg: undefined,
+            fg: theme.text.muted,
+            gutter: undefined,
+          },
+        ]
+      : []
+
+    return [...pinned.map((sessionID) => option(sessionMap.get(sessionID)!, "置顶会话")), ...remaining, ...loadMoreOption]
   })
 
   onMount(() => dialog.setSize("large"))
@@ -273,6 +331,10 @@ export function DialogSessionList() {
       }
       onMove={() => setToDelete(undefined)}
       onSelect={(option) => {
+        if (option.value === "__load_more__") {
+          void loadMoreSessions()
+          return
+        }
         const selected = sessions().find((session) => session.id === option.value)
         if (selected) activeLocation.set(selected.location)
         route.navigate({ type: "session", sessionID: option.value })
@@ -283,12 +345,16 @@ export function DialogSessionList() {
           command: "session.pin.toggle",
           title: "置顶/取消",
           hidden: sessionTabs.enabled(),
-          onTrigger: (option) => local.session.togglePin(option.value),
+          onTrigger: (option) => {
+            if (option.value === "__load_more__") return
+            local.session.togglePin(option.value)
+          },
         },
         {
           command: "session.delete",
-          title: "删除",
+          title: "归档会话",
           onTrigger: (option: { value: string }) => {
+            if (option.value === "__load_more__") return
             if (toDelete() !== option.value) {
               setToDelete(option.value)
               return
@@ -301,11 +367,13 @@ export function DialogSessionList() {
                     ? { ...result, sessions: result.sessions.filter((session) => session.id !== option.value) }
                     : result,
                 )
+                setExtraSessions((prev) => prev.filter((session) => session.id !== option.value))
+                setToDelete(undefined)
               })
               .catch((error) => {
                 setToDelete(undefined)
                 toast.show({
-                  message: `删除会话失败: ${errorMessage(error)}`,
+                  message: `归档会话失败: ${errorMessage(error)}`,
                   variant: "error",
                   duration: 5000,
                 })
@@ -316,6 +384,7 @@ export function DialogSessionList() {
           command: "session.rename",
           title: "重命名",
           onTrigger: (option: { value: string }) => {
+            if (option.value === "__load_more__") return
             const session = sessions().find((session) => session.id === option.value)
             DialogSessionRename.show(dialog, option.value, session && withTimestampedFallback(session))
           },

@@ -260,8 +260,8 @@ export function createSessionRows(
   const input = (event: SessionInboxEnqueued) => {
     if (
       event.data.sessionID === sessionID() &&
-      (event.data.item.type === "user" ||
-        (event.data.item.type === "synthetic" && event.data.item.payload.description?.trim()))
+      event.data.item.type === "synthetic" &&
+      event.data.item.payload.description?.trim()
     )
       appendMessage(event.data.inboxID)
   }

@@ -75,16 +75,39 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       const visibleAgents = createMemo(() =>
         (data.location.agent.list(location.ref) ?? []).filter((agent) => !agent.hidden),
       )
+      const CYCLE_ORDER = ["workspace-write", "plan", "danger-full-access", "read-only"] as const
+      const MODE_COLORS: Record<string, string> = {
+        build: "#5b9bd5",
+        "workspace-write": "#5b9bd5",
+        plan: "#f5a742",
+        "danger-full-access": "#ef5350",
+        "read-only": "#38bdf8",
+        auto: "#a78bfa",
+        custom: "#c084fc",
+      }
+      const normalizeModeID = (id: string) => (id === "build" ? "workspace-write" : id)
       const [agentStore, setAgentStore] = createStore({
         current: undefined as string | undefined,
         draftBySession: {} as Record<string, { agent?: string } | undefined>,
+        lastPreset: "workspace-write" as string,
       })
       onCleanup(event.on("session.deleted", (evt) => setAgentStore("draftBySession", evt.data.sessionID, undefined)))
       onCleanup(
         event.on("session.agent.selected", (evt) => {
           // Keep an entry after acknowledgment: CLI defaults must not override a user's later choice.
-          if (agentStore.draftBySession[evt.data.sessionID]?.agent === evt.data.agent)
+          const currentDraft = agentStore.draftBySession[evt.data.sessionID]?.agent
+          const normalized = normalizeModeID(evt.data.agent)
+          if (
+            currentDraft === evt.data.agent ||
+            (currentDraft !== undefined && normalizeModeID(currentDraft) === "plan" && normalized !== "plan")
+          ) {
             setAgentStore("draftBySession", evt.data.sessionID, { agent: undefined })
+          }
+          if (normalized !== "plan") setAgentStore("lastPreset", normalized)
+          if (route.data.type === "session" && route.data.sessionID === evt.data.sessionID) {
+            setAgentStore("current", normalized)
+            setAgentStore("draftBySession", evt.data.sessionID, { agent: normalized })
+          }
         }),
       )
       const colors = createMemo(() => {
@@ -95,9 +118,20 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           (first, second) => first.equals(second),
         )
       })
+      const resolveAgent = (id: string | undefined) => {
+        if (!id) return undefined
+        const normalized = normalizeModeID(id)
+        return (
+          primaryAgents().find((agent) => agent.id === id) ??
+          primaryAgents().find((agent) => normalizeModeID(agent.id) === normalized)
+        )
+      }
       return {
         list() {
           return agents()
+        },
+        rememberedPreset() {
+          return agentStore.lastPreset || "workspace-write"
         },
         current() {
           const draft = route.data.type === "session" ? agentStore.draftBySession[route.data.sessionID] : undefined
@@ -109,54 +143,74 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
                 agentStore.current)
               : agentStore.current
           // A command can switch the session to a hidden agent, which stays out of the list but is still in use.
-          return primaryAgents().find((agent) => agent.id === selected) ?? agents().at(0)
+          return resolveAgent(selected) ?? agents().at(0)
         },
         set(id: string) {
-          if (!agents().some((agent) => agent.id === id))
+          const normalized = normalizeModeID(id)
+          const target =
+            agents().find((agent) => agent.id === id) ??
+            agents().find((agent) => normalizeModeID(agent.id) === normalized)
+          const isCanonicalBuiltin =
+            normalized === "workspace-write" ||
+            normalized === "plan" ||
+            normalized === "danger-full-access" ||
+            normalized === "read-only" ||
+            normalized === "auto"
+          if (!target && !isCanonicalBuiltin)
             return toast.show({
               variant: "warning",
               message: `未找到代理模式：${id}`,
               duration: 3000,
             })
+          const targetID = target ? target.id : normalized
           batch(() => {
-            const changed = this.current()?.id !== id
+            const currentID = this.current()?.id
+            const changed = currentID !== targetID
             if (changed) model.remember()
-            setAgentStore("current", id)
-            if (route.data.type === "session") setAgentStore("draftBySession", route.data.sessionID, { agent: id })
+            if (normalizeModeID(targetID) !== "plan") {
+              setAgentStore("lastPreset", normalizeModeID(targetID))
+            } else if (currentID && normalizeModeID(currentID) !== "plan") {
+              setAgentStore("lastPreset", normalizeModeID(currentID))
+            }
+            setAgentStore("current", targetID)
+            if (route.data.type === "session") setAgentStore("draftBySession", route.data.sessionID, { agent: targetID })
             // Retain both selections while agent and model commits arrive separately.
             const selected = changed && route.data.type === "session" ? model.current() : undefined
             if (selected) model.set(selected)
           })
         },
+        exitPlan() {
+          const restore = agentStore.lastPreset || "workspace-write"
+          this.set(restore)
+        },
         move(direction: 1 | -1) {
           batch(() => {
             const current = this.current()
             if (!current) return
-            let next = agents().findIndex((agent) => agent.id === current.id) + direction
-            if (next < 0) next = agents().length - 1
-            if (next >= agents().length) next = 0
-            const value = agents()[next]
-            this.set(value.id)
+            const available = agents()
+            const cycleTargets = CYCLE_ORDER.map((modeID) =>
+              available.find((agent) => normalizeModeID(agent.id) === modeID),
+            ).filter((item): item is NonNullable<typeof item> => Boolean(item))
+            const pool = cycleTargets.length > 0 ? cycleTargets : available
+            const currentNorm = normalizeModeID(current.id)
+            let index = pool.findIndex((agent) => normalizeModeID(agent.id) === currentNorm)
+            if (index === -1) index = 0
+            const next = (index + direction + pool.length) % pool.length
+            const value = pool[next]
+            if (value) this.set(value.id)
           })
         },
         color(id: string) {
-          const modeColors: Record<string, string> = {
-            build: "#5b9bd5",
-            "workspace-write": "#5b9bd5",
-            plan: "#f5a742",
-            "danger-full-access": "#ef4444",
-            "read-only": "#38bdf8",
-            auto: "#a855f7",
-          }
+          const normalized = normalizeModeID(id)
+          const fixed = MODE_COLORS[normalized] ?? MODE_COLORS[id]
+          if (fixed) return RGBA.fromHex(fixed)
           const index = visibleAgents().findIndex((agent) => agent.id === id)
           if (index !== -1) {
             const agent = visibleAgents()[index]
             if (agent?.color) return RGBA.fromHex(agent.color)
+            return colors()[index % colors().length]
           }
-          const fixed = modeColors[id]
-          if (fixed) return RGBA.fromHex(fixed)
-          if (index === -1) return colors()[0]
-          return colors()[index % colors().length]
+          return colors()[0]
         },
       }
     }

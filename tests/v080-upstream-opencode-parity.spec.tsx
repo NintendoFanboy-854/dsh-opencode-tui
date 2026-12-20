@@ -236,7 +236,7 @@ function TestTuiEnvironment(props: ParentProps<{ rootDir?: string }>) {
           worktree: REPO_ROOT,
         }}
       >
-        <TuiAppProvider value={{ name: 'dsh', version: '0.9.4', channel: 'stable' }}>
+        <TuiAppProvider value={{ name: 'dsh', version: '0.9.7', channel: 'stable' }}>
           <TuiTerminalEnvironmentProvider value={{ platform: 'linux' }}>
             <TuiStartupProvider value={{ skipInitialLoading: false }}>
               <ClipboardProvider value={{ read: async () => undefined, write: async () => {} }}>
@@ -1064,7 +1064,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       })
       await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('0.9.6') && f.includes('构建') && f.includes('DeepSeek Reasoner'),
+        (f) => f.includes('0.9.7') && f.includes('工作区写入') && f.includes('DeepSeek Reasoner'),
         12_000,
       )
     }, 20_000)
@@ -1123,13 +1123,13 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       testSetup.resize(100, 30)
       const frame = await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('0.9.6'),
+        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('0.9.7'),
       )
       const sameLine = frame
         .split('\n')
         .some((line) => line.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && line.includes('▄▀▀▀ █▀▀▀ █▀▀▀ █ ▄▀'))
       expect(sameLine).toBe(true)
-      expect(frame).toContain('0.9.6')
+      expect(frame).toContain('0.9.7')
     })
 
     it('1.04 renders <Home /> Prompt placeholder and swaps to Shell mode on leading ! prefix', async () => {
@@ -1159,28 +1159,28 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       expect(restoredFrame).not.toContain('输入终端命令')
     })
 
-    it('1.05 cycles primary agent mode (Build -> Plan -> presets -> Build) on Shift+Tab', async () => {
+    it('1.05 cycles primary agent mode (workspace-write -> plan -> presets -> workspace-write) on Shift+Tab', async () => {
       await resetHomeComposer()
-      await waitForRenderedFrame(testSetup, (f) => f.includes('构建') && f.includes('DeepSeek Reasoner'))
+      await waitForRenderedFrame(testSetup, (f) => f.includes('工作区写入') && f.includes('DeepSeek Reasoner'))
 
       testSetup.mockInput.pressKey('TAB', { shift: true })
-      const planFrame = await waitForRenderedFrame(testSetup, (f) => f.includes('规划'))
-      expect(planFrame).toContain('规划')
+      const planFrame = await waitForRenderedFrame(testSetup, (f) => f.includes('计划模式'))
+      expect(planFrame).toContain('计划模式')
 
-      // Cycle across orthogonal modes ('danger-full-access', 'read-only') and presets back to 'Build' ('构建')
+      // Cycle across orthogonal modes ('danger-full-access', 'read-only') and presets back to 'workspace-write' ('工作区写入')
       let reachedBuild = false
       for (let step = 0; step < 8; step++) {
         testSetup.mockInput.pressKey('TAB', { shift: true })
         await sleep(35)
         await testSetup.renderOnce()
-        if (testSetup.captureCharFrame().includes('构建')) {
+        if (testSetup.captureCharFrame().includes('工作区写入')) {
           reachedBuild = true
           break
         }
       }
       expect(reachedBuild).toBe(true)
-      const buildFrame = await waitForRenderedFrame(testSetup, (f) => f.includes('构建'))
-      expect(buildFrame).toContain('构建')
+      const buildFrame = await waitForRenderedFrame(testSetup, (f) => f.includes('工作区写入'))
+      expect(buildFrame).toContain('工作区写入')
     })
 
     it('1.06 cycles model reasoning effort variant on Ctrl+T', async () => {
@@ -1295,7 +1295,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       )
       expect(sessionsFrame).toContain('Root engineering session')
       testSetup.mockInput.pressEscape()
-      await waitForRenderedFrame(testSetup, (f) => f.includes('0.9.6'))
+      await waitForRenderedFrame(testSetup, (f) => f.includes('0.9.7'))
     })
 
     it('1.11 opens @file mention Autocomplete popup from live filesystem catalog and inserts mention on Enter', async () => {
@@ -1478,7 +1478,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
     }
   })
 
-  it('1.18 submits DialogPrompt on Enter and inserts multiline newline on Alt+Enter', async () => {
+  it('1.18 submits DialogPrompt on Enter and inserts multiline newline on Shift+Enter', async () => {
     const confirmed: string[] = []
     const host = await mountDialogHost(() => (
       <DialogPrompt title="Edit Note" value="line1" onConfirm={(val) => confirmed.push(val)} />
@@ -1487,7 +1487,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       await waitUntil(() => host.setup.renderer.currentFocusedEditor instanceof TextareaRenderable)
       const editor = host.setup.renderer.currentFocusedEditor as TextareaRenderable
       editor.gotoBufferEnd()
-      host.setup.mockInput.pressEnter({ meta: true })
+      host.setup.mockInput.pressEnter({ shift: true })
       await host.setup.mockInput.typeText('line2')
       await waitUntil(() => editor.plainText === 'line1\nline2')
 
@@ -1910,7 +1910,7 @@ describe('2. In-Process src/dsh-adapter/* v2 Wire & Schema Fidelity', () => {
     try {
       const agents = await client.agent.list()
       for (const a of agents.data) Schema.decodeUnknownSync(AgentSchema.Info)(a)
-      expect(agents.data.map((a) => a.name)).toEqual(expect.arrayContaining(['build', 'plan', 'architect']))
+      expect(agents.data.map((a) => a.name)).toEqual(expect.arrayContaining(['workspace-write', 'plan', 'architect']))
 
       const skills = await client.skill.list()
       for (const s of skills.data) Schema.decodeUnknownSync(SkillSchema.Info)(s)
@@ -2952,12 +2952,12 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
 
       const dlgFrame = await waitForRenderedFrame(
         setup,
-        (f) => f.includes('权限审批模式（已加载 5 个工具）') && f.includes('读写模式'),
+        (f) => f.includes('权限审批模式（已加载 5 个工具）') && f.includes('工作区写入'),
       )
       expect(dlgFrame).toContain('已加载 5 个工具')
 
       await setup.mockInput.typeText('default')
-      await waitForRenderedFrame(setup, (f) => f.includes('读写模式') && !f.includes('只读模式'))
+      await waitForRenderedFrame(setup, (f) => f.includes('工作区写入') && !f.includes('只读'))
       setup.mockInput.pressEnter()
 
       await waitUntil(() => h.state.permissionPreset === 'workspace-write')
@@ -2984,9 +2984,9 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     const adapter = createDshOpenCodeAdapter({ bridge: h.bridge, ctx: h.ctx })
     try {
       for (const [filterQuery, expectedTitle, excludedTitle, expectedCordisPreset] of [
-        ['read-only', '只读模式', '完全模式', 'read-only'],
-        ['workspace-write', '读写模式', '只读模式', 'workspace-write'],
-        ['bypass', '完全模式', '只读模式', 'danger-full-access'],
+        ['read-only', '只读', '完全访问', 'read-only'],
+        ['workspace-write', '工作区写入', '只读', 'workspace-write'],
+        ['bypass', '完全访问', '只读', 'danger-full-access'],
       ] as const) {
         const host = await mountDialogHost(() => <DshPermissionDialog customFetch={adapter.fetch} />)
         try {

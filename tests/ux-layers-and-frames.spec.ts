@@ -399,7 +399,7 @@ describe('Authentic Upstream OpenCode TUI UX Layers, Frames & DSH Plugin Surface
     const harness = await createRealBridgeHarness({ locale: 'zh-CN' })
     const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'zh-CN' })
     try {
-      await flushUntil(setup, (f) => f.includes('构建'))
+      await flushUntil(setup, (f) => f.includes('工作区写入'))
       await setup.mockInput.typeText('/themes')
       await flushUntil(setup, (f) => f.includes('/themes') && f.includes('切换主题配色'))
       setup.mockInput.pressEnter()
@@ -438,7 +438,7 @@ describe('Authentic Upstream OpenCode TUI UX Layers, Frames & DSH Plugin Surface
     harness.bridge.setPermissionPreset = permSpy as never
     const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'zh-CN' })
     try {
-      await flushUntil(setup, (f) => f.includes('构建'))
+      await flushUntil(setup, (f) => f.includes('工作区写入'))
       await setup.mockInput.typeText('/permission')
       const acFrame = await flushUntil(
         setup,
@@ -448,12 +448,12 @@ describe('Authentic Upstream OpenCode TUI UX Layers, Frames & DSH Plugin Surface
       setup.mockInput.pressEnter()
       const frame = await flushUntil(
         setup,
-        (f) => f.includes('筛选权限审批模式') && f.includes('读写模式') && f.includes('完全模式') && f.includes('只读模式'),
+        (f) => f.includes('筛选权限审批模式') && f.includes('工作区写入') && f.includes('完全访问') && f.includes('只读'),
       )
       expect(frame).toContain('权限审批模式')
-      expect(frame).toContain('只读模式')
-      expect(frame).toContain('读写模式')
-      expect(frame).toContain('完全模式')
+      expect(frame).toContain('只读')
+      expect(frame).toContain('工作区写入')
+      expect(frame).toContain('完全访问')
       setup.mockInput.pressArrow('down')
       await setup.flush(25)
       setup.mockInput.pressEnter()
@@ -472,7 +472,7 @@ describe('Authentic Upstream OpenCode TUI UX Layers, Frames & DSH Plugin Surface
     })
     const setup = await mountHeadlessApp(bridge, 120, 34, { locale: 'zh-CN' })
     try {
-      await flushUntil(setup, (f) => f.includes('构建'))
+      await flushUntil(setup, (f) => f.includes('工作区写入'))
       await setup.mockInput.typeText('/preset')
       const acFrame = await flushUntil(
         setup,
@@ -497,7 +497,7 @@ describe('Authentic Upstream OpenCode TUI UX Layers, Frames & DSH Plugin Surface
     harness.bridge.submitMessageFeedback = feedbackSpy as never
     const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'zh-CN' })
     try {
-      await flushUntil(setup, (f) => f.includes('构建'))
+      await flushUntil(setup, (f) => f.includes('工作区写入'))
       await setup.mockInput.typeText('/rate')
       const acFrame = await flushUntil(
         setup,
@@ -535,7 +535,7 @@ describe('Authentic Upstream OpenCode TUI UX Layers, Frames & DSH Plugin Surface
     })
     const setup = await mountHeadlessApp(bridge, 120, 34, { locale: 'zh-CN' })
     try {
-      await flushUntil(setup, (f) => f.includes('构建'))
+      await flushUntil(setup, (f) => f.includes('工作区写入'))
       await setup.mockInput.typeText('/skills')
       const acFrame = await flushUntil(setup, (f) => f.includes('/skills') && f.includes('技能目录'))
       expect(acFrame).toContain('技能目录')
@@ -552,7 +552,7 @@ describe('Authentic Upstream OpenCode TUI UX Layers, Frames & DSH Plugin Surface
     const cancelSpy = vi.spyOn(harness.bridge, 'cancelActiveTurn')
     const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'zh-CN' })
     try {
-      await flushUntil(setup, (f) => f.includes('构建'))
+      await flushUntil(setup, (f) => f.includes('工作区写入'))
       harness.setAgentStatus('running')
       await setup.flush(40)
       await setup.mockInput.typeText('/co')
@@ -567,15 +567,15 @@ describe('Authentic Upstream OpenCode TUI UX Layers, Frames & DSH Plugin Surface
     }
   }, 20000)
 
-  it('L2-19: cycles primary agent between Build (构建) and Plan (规划) via Shift+Tab', async () => {
+  it('L2-19: cycles primary agent between 工作区写入 and 计划模式 via Shift+Tab', async () => {
     const harness = await createRealBridgeHarness({ locale: 'zh-CN' })
     const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'zh-CN' })
     try {
-      const initialFrame = await flushUntil(setup, (f) => f.includes('构建'))
-      expect(initialFrame).toContain('构建')
+      const initialFrame = await flushUntil(setup, (f) => f.includes('工作区写入'))
+      expect(initialFrame).toContain('工作区写入')
       setup.mockInput.pressTab({ shift: true })
-      const planFrame = await flushUntil(setup, (f) => f.includes('规划'))
-      expect(planFrame).toContain('规划')
+      const planFrame = await flushUntil(setup, (f) => f.includes('计划模式'))
+      expect(planFrame).toContain('计划模式')
     } finally {
       await setup.dispose()
     }
@@ -585,7 +585,7 @@ describe('Authentic Upstream OpenCode TUI UX Layers, Frames & DSH Plugin Surface
     const harness = await createRealBridgeHarness({ locale: 'zh-CN' })
     const setup = await mountHeadlessApp(harness.bridge, 120, 34, { locale: 'zh-CN' })
     try {
-      await flushUntil(setup, (f) => f.includes('构建'))
+      await flushUntil(setup, (f) => f.includes('工作区写入'))
       await setup.mockInput.typeText('/account')
       const acFrame = await flushUntil(setup, (f) => f.includes('/account') && f.includes('账号登录与 API 密钥'))
       expect(acFrame).toContain('账号登录与 API 密钥')
@@ -613,7 +613,7 @@ describe('Authentic Upstream OpenCode TUI UX Layers, Frames & DSH Plugin Surface
     })
     const setup = await mountHeadlessApp(bridge, 120, 34, { locale: 'zh-CN' })
     try {
-      await flushUntil(setup, (f) => f.includes('构建'))
+      await flushUntil(setup, (f) => f.includes('工作区写入'))
       await setup.mockInput.typeText('/mcps')
       const acFrame = await flushUntil(setup, (f) => f.includes('/mcps') && f.includes('MCP 服务管理'))
       expect(acFrame).toContain('MCP 服务管理')

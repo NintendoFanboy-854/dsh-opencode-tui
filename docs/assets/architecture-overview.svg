@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-label="DeepSeek CLI TUI v0.9.6 系统分层架构总览">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-label="DeepSeek CLI TUI v0.9.7 系统分层架构总览">
   <defs>
     <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
       <path d="M0,1 L8,5 L0,9 Z" fill="#5b9bd5"/>
@@ -16,87 +16,79 @@
     </style>
   </defs>
 
-  <!-- Embedded dark background for crisp rendering on both light and dark themes -->
   <rect x="0" y="0" width="1200" height="680" rx="16" fill="#0d1117"/>
   <rect x="16" y="16" width="1168" height="648" rx="12" fill="#121822" stroke="#30425e" stroke-width="2"/>
 
-  <!-- Header -->
-  <text x="48" y="60" class="sans" font-size="24" font-weight="700" fill="#e6edf3">DeepSeek CLI TUI v0.9.6 系统分层架构与原生宿主事件流</text>
-  <text x="48" y="88" class="sans" font-size="14" fill="#8b949e">三层职责分离 · 宿主服务原生同构 · 时序 modeSnapshot 不可变回放 · 保活语义导航有向图</text>
+  <text x="48" y="60" class="sans" font-size="24" font-weight="700" fill="#e6edf3">DeepSeek CLI TUI v0.9.7 系统分层架构与原生宿主事件流</text>
+  <text x="48" y="88" class="sans" font-size="14" fill="#8b949e">三层职责分离 · 原生 dsh 词表同构 · 全量 JSONL 冷水合 · 原生持久化 rewind · 五层真实验证网关</text>
   <line x1="48" y1="104" x2="1152" y2="104" stroke="#243044" stroke-width="1.5"/>
 
-  <!-- Layer 1: Cordis Host -->
   <rect x="48" y="124" width="1104" height="132" rx="10" fill="#161f2c" stroke="#5b9bd5" stroke-width="1.8"/>
   <text x="68" y="152" class="sans" font-size="16" font-weight="700" fill="#5b9bd5">第 1 层 · DeepSeek dsh Cordis 宿主层</text>
 
   <g transform="translate(68,168)">
     <rect x="0" y="0" width="198" height="70" rx="8" fill="#1b2636" stroke="#30425e" stroke-width="1.2"/>
-    <text x="99" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#e6edf3">permissionPresets</text>
-    <text x="99" y="52" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">读写 · 只读 · 完全 · 自动</text>
+    <text x="99" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#e6edf3">权限预设矩阵</text>
+    <text x="99" y="52" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">工作区写入 · 只读 · 完全访问 · 自动</text>
 
     <rect x="216" y="0" width="198" height="70" rx="8" fill="#1b2636" stroke="#f5a742" stroke-width="1.2"/>
-    <text x="315" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#f5a742">planMode</text>
-    <text x="315" y="52" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">正交规划态开关</text>
+    <text x="315" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#f5a742">计划模式开关</text>
+    <text x="315" y="52" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">正交态 · 退出恢复原预设</text>
 
     <rect x="432" y="0" width="198" height="70" rx="8" fill="#1b2636" stroke="#34d399" stroke-width="1.2"/>
-    <text x="531" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#34d399">ReactLoopInbox</text>
-    <text x="531" y="52" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">steering / queued 双队列</text>
+    <text x="531" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#34d399">待发插话队列</text>
+    <text x="531" y="52" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">steer / queue 双位队列</text>
 
     <rect x="648" y="0" width="198" height="70" rx="8" fill="#1b2636" stroke="#30425e" stroke-width="1.2"/>
-    <text x="747" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#e6edf3">terminals</text>
-    <text x="747" y="52" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">受管终端与命令执行</text>
+    <text x="747" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#e6edf3">持久化日志与回退</text>
+    <text x="747" y="52" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">JSONL 冷水合 · 原生 rewind</text>
 
     <rect x="864" y="0" width="200" height="70" rx="8" fill="#1b2636" stroke="#38bdf8" stroke-width="1.2"/>
-    <text x="964" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#38bdf8">SessionEventMap</text>
-    <text x="964" y="52" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">全量会话事件日志流</text>
+    <text x="964" y="29" text-anchor="middle" class="mono" font-size="13" font-weight="700" fill="#38bdf8">受管终端与事件流</text>
+    <text x="964" y="52" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">倒序游标分页 · 无百条上限</text>
   </g>
 
-  <!-- Arrows Layer 1 -> Layer 2 -->
   <line x1="250" y1="256" x2="250" y2="294" stroke="#5b9bd5" stroke-width="2.2" marker-end="url(#arrowBlue)"/>
   <line x1="600" y1="256" x2="600" y2="294" stroke="#f5a742" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
   <line x1="950" y1="256" x2="950" y2="294" stroke="#34d399" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
 
-  <!-- Layer 2: In-Process Bridge & REST/SSE Adapter -->
   <rect x="48" y="298" width="1104" height="128" rx="10" fill="#161f2c" stroke="#f5a742" stroke-width="1.8"/>
   <text x="68" y="326" class="sans" font-size="16" font-weight="700" fill="#f5a742">第 2 层 · 进程内桥接与 REST / SSE 适配层</text>
 
   <g transform="translate(68,342)">
     <rect x="0" y="0" width="336" height="66" rx="8" fill="#1b2636" stroke="#30425e" stroke-width="1.2"/>
-    <text x="168" y="27" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#e6edf3">时序 modeSnapshot 不可变回放</text>
-    <text x="168" y="49" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">历史回合锁定原模式颜色，切换不溯及既往</text>
+    <text x="168" y="27" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#e6edf3">不可变模式快照与延迟提交</text>
+    <text x="168" y="49" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">浏览切换零刷屏，提交时执行单次净状态转换</text>
 
     <rect x="364" y="0" width="336" height="66" rx="8" fill="#1b2636" stroke="#30425e" stroke-width="1.2"/>
-    <text x="532" y="27" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#e6edf3">Diff 工具卡元数据与遥测分离</text>
-    <text x="532" y="49" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">单步上下文占用、缓存命中率与增删行统计</text>
+    <text x="532" y="27" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#e6edf3">全量冷水合与工具卡还原</text>
+    <text x="532" y="49" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">无 500 条截断 · 还原 Diff / 图片 / 闭合思考块</text>
 
     <rect x="728" y="0" width="336" height="66" rx="8" fill="#1b2636" stroke="#30425e" stroke-width="1.2"/>
-    <text x="896" y="27" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#e6edf3">零假气泡 Inbox 实时投影</text>
-    <text x="896" y="49" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">preStep 认领前仅驻留停靠栏，认领后入流</text>
+    <text x="896" y="27" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#e6edf3">零假气泡实时待发投影</text>
+    <text x="896" y="49" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">认领前仅驻留停靠栏 · 支持切换与撤回合并草稿</text>
   </g>
 
-  <!-- Arrows Layer 2 -> Layer 3 -->
   <line x1="250" y1="426" x2="250" y2="464" stroke="#5b9bd5" stroke-width="2.2" marker-end="url(#arrowBlue)"/>
   <line x1="600" y1="426" x2="600" y2="464" stroke="#f5a742" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
   <line x1="950" y1="426" x2="950" y2="464" stroke="#34d399" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
 
-  <!-- Layer 3: OpenTUI SolidJS Client -->
   <rect x="48" y="468" width="1104" height="128" rx="10" fill="#161f2c" stroke="#34d399" stroke-width="1.8"/>
-  <text x="68" y="496" class="sans" font-size="16" font-weight="700" fill="#34d399">第 3 层 · OpenTUI SolidJS 终端客户端层</text>
+  <text x="68" y="496" class="sans" font-size="16" font-weight="700" fill="#34d399">第 3 层 · 终端交互客户端层</text>
 
   <g transform="translate(68,512)">
     <rect x="0" y="0" width="336" height="66" rx="8" fill="#1b2636" stroke="#38bdf8" stroke-width="1.2"/>
-    <text x="168" y="27" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#38bdf8">保活语义导航有向图（14 面板）</text>
-    <text x="168" y="49" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">Esc 返回保留光标与筛选 · 0 次重复网络请求</text>
+    <text x="168" y="27" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#38bdf8">保活导航栈与三层多题提问面板</text>
+    <text x="168" y="49" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">14 面板 0 次重抓 · 滑动短标题 · 完整题干折行</text>
 
     <rect x="364" y="0" width="336" height="66" rx="8" fill="#1b2636" stroke="#f5a742" stroke-width="1.2"/>
-    <text x="532" y="27" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#f5a742">三段式限高滚动审批坞</text>
-    <text x="532" y="49" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">计划 42% · 命令 38% 限高 · 底部决策栏常驻</text>
+    <text x="532" y="27" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#f5a742">限高滚动审批坞与零冲突快捷键</text>
+    <text x="532" y="49" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">计划 42% · 命令 38% · $EDITOR 重推 Kitty 握手</text>
 
     <rect x="728" y="0" width="336" height="66" rx="8" fill="#1b2636" stroke="#34d399" stroke-width="1.2"/>
     <text x="896" y="27" text-anchor="middle" class="sans" font-size="14" font-weight="700" fill="#34d399">多协议终端图像渲染器</text>
     <text x="896" y="49" text-anchor="middle" class="sans" font-size="12" fill="#8b949e">Kitty · iTerm2 · Sixel 不透明预合成 · 半块回退</text>
   </g>
 
-  <!-- Footer legend & reconciled metrics -->
-  <text x="48" y="634" class="sans" font-size="13" fill="#8b949e">v0.9.6 实测基准：22 个测试套件 / 314 项用例通过（100%） · 12 项 PTY 压测场景 · 回车阻塞 3.056 ms · 发送延迟 P95 10.843 ms · 3 种原始长宽比图块</text>
+  <text x="48" y="634" class="sans" font-size="13" fill="#8b949e">v0.9.7 五层真实验证：25/25 套测试 · 333/333 用例 100% 通过 · 回车卡顿 2.718 ms · 发送延迟 P95 13.045 ms · 260 轮冷水合无截断</text>
 </svg>

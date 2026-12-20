@@ -18,14 +18,19 @@ import { stringWidth } from "../util/string-width"
 import { describeOS, describeTerminal } from "../util/system"
 
 const AGENT_MODE_LABELS: Record<string, string> = {
-  build: "构建模式",
-  plan: "规划模式（只读）",
+  "workspace-write": "工作区写入",
+  build: "工作区写入",
+  plan: "计划模式",
+  "danger-full-access": "完全访问",
+  "read-only": "只读",
+  auto: "自动",
+  custom: "自定义",
   general: "通用执行子代理",
   explore: "代码探索子代理",
 }
 
 function formatAgentMode(id: string | undefined): string {
-  if (!id) return "构建模式"
+  if (!id) return "工作区写入"
   return AGENT_MODE_LABELS[id] ?? id
 }
 
@@ -181,6 +186,7 @@ export function DialogStatus() {
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: dialog.isTopFrame(),
     commands: [
       { bind: "c", title: "复制诊断信息", group: "弹窗", run: copy },
       { bind: "return", title: "复制诊断信息", group: "弹窗", run: copy },

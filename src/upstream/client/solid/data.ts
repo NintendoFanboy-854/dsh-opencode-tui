@@ -579,7 +579,9 @@ export function createData(config: CreateDataInput) {
         item.sessionID,
         at < 0 ? [...pending, item] : pending.map((entry, index) => (index === at ? item : entry)),
       )
-      if (item.type === "compaction") return
+      // Pending user prompts live exclusively in store.session.pending (rendered in QueuedPromptDock)
+      // until claimed/delivered or confirmed via message.created, preventing duplicate transcript bubbles.
+      if (item.type === "compaction" || item.type === "user") return
       materializeInboxMessage(item)
     })
   }
@@ -587,9 +589,36 @@ export function createData(config: CreateDataInput) {
   function materializeInboxMessage(item: SessionInboxInfo) {
     if (item.type !== "user" && item.type !== "synthetic") return
     message.update(item.sessionID, (draft, index) => {
+      const rawPayload = item.payload as Record<string, unknown>
+      const rawItem = item as Record<string, unknown>
+      const payloadMeta =
+        rawPayload.metadata && typeof rawPayload.metadata === "object"
+          ? (rawPayload.metadata as Record<string, unknown>)
+          : undefined
+      const modeSnapshot = payloadMeta?.modeSnapshot ?? rawItem.modeSnapshot
+      const agent =
+        typeof rawPayload.agent === "string"
+          ? rawPayload.agent
+          : typeof rawItem.agent === "string"
+            ? rawItem.agent
+            : modeSnapshot && typeof modeSnapshot === "object" && typeof (modeSnapshot as { agent?: unknown }).agent === "string"
+              ? (modeSnapshot as { agent: string }).agent
+              : undefined
+      type UserMeta = Extract<SessionMessageInfo, { type: "user" }>["metadata"]
+      const metadata =
+        payloadMeta || modeSnapshot
+          ? ({ ...(payloadMeta ?? {}), ...(modeSnapshot ? { modeSnapshot } : {}) } as UserMeta)
+          : undefined
       const row =
         item.type === "user"
-          ? { id: item.id, type: "user" as const, ...item.payload, time: { created: item.time.created } }
+          ? {
+              id: item.id,
+              type: "user" as const,
+              ...item.payload,
+              ...(agent ? { agent } : {}),
+              ...(metadata ? { metadata } : {}),
+              time: { created: item.time.created },
+            }
           : { id: item.id, type: "synthetic" as const, ...item.payload, time: { created: item.time.created } }
       const position = index.get(item.id)
       if (position === undefined) return message.append(draft, index, row)
@@ -1063,7 +1092,11 @@ export function createData(config: CreateDataInput) {
       }
       case "session.inbox.delivered": {
         const admitted = result.session.input.has(event.data.sessionID, event.data.inboxID)
+        const pendingItem = store.session.pending[event.data.sessionID]?.find((item) => item.id === event.data.inboxID)
         removePending(event.data.sessionID, event.data.inboxID)
+        if (pendingItem && (pendingItem.type === "user" || pendingItem.type === "synthetic") && !messageIndex.get(event.data.sessionID)?.has(event.data.inboxID)) {
+          materializeInboxMessage({ ...pendingItem, time: { created: event.created } })
+        }
         message.update(event.data.sessionID, (draft, index) => {
           const position = index.get(event.data.inboxID)
           if (position === undefined) return
@@ -1936,7 +1969,10 @@ export function createData(config: CreateDataInput) {
               if (dropped.length > 0) stranded.set(sessionID, new Set([...(stranded.get(sessionID) ?? []), ...dropped]))
               batch(() => {
                 setStore("session", "pending", sessionID, reconcile(merged))
-                merged.forEach(materializeInboxMessage)
+                merged.forEach((item) => {
+                  if (item.type === "compaction" || item.type === "user") return
+                  materializeInboxMessage(item)
+                })
               })
             } finally {
               if (pendingUpdates.get(sessionID) === updates) pendingUpdates.delete(sessionID)
@@ -2206,7 +2242,11 @@ export function createData(config: CreateDataInput) {
             for (const limit of bridgePageLimits) {
               const next = pages.at(-1)?.cursor.next
               if (!next || !apart(history(), read())) break
-              pages.push(await api().message.list({ sessionID, limit, cursor: next }).catch(evictMissing))
+              pages.push(
+                await api()
+                  .message.list({ sessionID, limit, cursor: next, order: "desc" })
+                  .catch(evictMissing),
+              )
               if ((deletedAt.get(sessionID) ?? 0) > started) return
             }
             const fetched = read().map(stored)
@@ -2302,6 +2342,7 @@ export function createData(config: CreateDataInput) {
                   sessionID,
                   limit: options?.all ? 200 : messagePageLimit,
                   cursor: next,
+                  order: "desc",
                 },
                 { signal },
               )

@@ -6,7 +6,7 @@
  * via in-process HTTP/SSE transport (`http://dsh.local`), isolated sandbox paths, and live `.volatile()` config sync.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -44,6 +44,7 @@ import type {
   DshLocationEnvelope,
   RouteHandler,
 } from './shared-types.ts'
+import { DSH_TUI_VERSION } from './version.ts'
 
 export * from './shared-types.ts'
 export * from './id-codec.ts'
@@ -92,24 +93,7 @@ const MODULE_ORIGINAL_FETCH: typeof globalThis.fetch | undefined =
   typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : undefined
 ;(globalThis as Record<string, unknown>).__dshOriginalFetch = MODULE_ORIGINAL_FETCH
 
-const PACKAGE_RUNTIME_VERSION: string = (() => {
-  for (const relPath of ['../package.json', '../../package.json']) {
-    try {
-      const raw = readFileSync(new URL(relPath, import.meta.url), 'utf8')
-      const parsed = JSON.parse(raw) as { name?: unknown; version?: unknown }
-      if (
-        parsed.name === '@local/dsh-opencode-tui' &&
-        typeof parsed.version === 'string' &&
-        parsed.version.trim().length > 0
-      ) {
-        return parsed.version.trim()
-      }
-    } catch {
-      // Try next candidate path across bundled dist/index.js and source tree.
-    }
-  }
-  return '0.9.4'
-})()
+const PACKAGE_RUNTIME_VERSION: string = DSH_TUI_VERSION
 
 function createFallbackCordisContext(): Context {
   const noopUnsub = () => {}

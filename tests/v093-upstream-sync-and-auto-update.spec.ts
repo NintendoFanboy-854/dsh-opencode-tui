@@ -64,7 +64,7 @@ describe('v0.9.3 Suite 1 — @opentui 0.9.18 Alignment & Static Hygiene Gates', 
       version: string
       dependencies: Record<string, string>
     }
-    expect(pkg.version).toBe('0.9.6')
+    expect(pkg.version).toBe('0.9.7')
 
     const expectedPackages = [
       '@opentui/core',

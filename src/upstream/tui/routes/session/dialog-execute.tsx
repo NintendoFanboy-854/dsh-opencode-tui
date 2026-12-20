@@ -81,6 +81,7 @@ export function DialogExecute(props: { part: SessionMessageAssistantTool }) {
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: () => dialog.isTopFrame(),
     commands: [
       { bind: "up", title: "向上滚动", group: "代码执行", run: () => scroll?.scrollBy(-1) },
       { bind: "down", title: "向下滚动", group: "代码执行", run: () => scroll?.scrollBy(1) },

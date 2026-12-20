@@ -55,6 +55,7 @@ export function DialogErrorDetails(props: {
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: dialog.isTopFrame(),
     commands: [
       { bind: "escape", title: "返回", group: "弹窗", run: props.onBack },
       { bind: "c", title: "复制错误详情", group: "弹窗", run: copy },
@@ -70,6 +71,7 @@ export function DialogErrorDetails(props: {
   ]
 
   useKeyboard((event) => {
+    if (!dialog.isTopFrame()) return
     if (event.name === "up") return scroll?.scrollBy(-1)
     if (event.name === "down") return scroll?.scrollBy(1)
     if (event.name === "pageup") return scroll?.scrollBy(-20)

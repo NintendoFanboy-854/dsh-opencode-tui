@@ -9,7 +9,7 @@ import { useClipboard } from "../../context/clipboard"
 import { Keymap } from "../../context/keymap"
 import { useTheme, useThemes } from "../../context/theme"
 import { usePlugin } from "../../plugin/context"
-import { DIALOG_INSET, DialogBleed, DialogFooter, DialogHeader, DialogLayout } from "../../ui/dialog"
+import { DIALOG_INSET, DialogBleed, DialogFooter, DialogHeader, DialogLayout, useDialog } from "../../ui/dialog"
 import { useSessionLinks } from "../../ui/session-link"
 import { useToast } from "../../ui/toast"
 import { getScrollAcceleration } from "../../util/scroll"
@@ -93,6 +93,7 @@ export function Answer(props: {
   answer: string
   markdown: ReturnType<typeof usePlugin>["markdown"]
 }) {
+  const dialog = useDialog()
   const toast = useToast()
   const clipboard = useClipboard()
   const theme = useTheme().surface("dialog")
@@ -113,10 +114,12 @@ export function Answer(props: {
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: dialog.isTopFrame(),
     commands: [{ bind: "c", title: "复制回答", group: "对话框", run: copy }],
   }))
 
   useKeyboard((event) => {
+    if (!dialog.isTopFrame()) return
     if (!scroll) return
     if (event.name === "up" || event.name === "k") return scroll.scrollBy(-1)
     if (event.name === "down" || event.name === "j") return scroll.scrollBy(1)

@@ -228,6 +228,7 @@ function buildPlanReviewForm(
   planItem: PendingPlanReviewItem,
   sessionID: string,
 ): FormInfo {
+  const normalizeLineEndings = (value: string): string => value.replace(/\r\n?/gu, '\n')
   const formId = ensurePrefix(shared.idCodec.toFormId(planItem.id), 'frm_')
   const rawPlan = planItem as unknown as {
     readonly options?: ReadonlyArray<{
@@ -241,14 +242,14 @@ function buildPlanReviewForm(
   const dynamicOptions = Array.isArray(rawPlan.options) && rawPlan.options.length > 0
     ? rawPlan.options
       .map((opt) => {
-        const value = (opt.value ?? opt.id ?? opt.label ?? '').trim()
-        const label = (opt.label ?? opt.value ?? opt.id ?? '').trim()
+        const value = normalizeLineEndings(opt.value ?? opt.id ?? opt.label ?? '').trim()
+        const label = normalizeLineEndings(opt.label ?? opt.value ?? opt.id ?? '').trim()
         if (!value || !label) return null
         return {
           value,
           label,
           ...(typeof opt.description === 'string' && opt.description.trim().length > 0
-            ? { description: opt.description.trim() }
+            ? { description: normalizeLineEndings(opt.description).trim() }
             : {}),
         }
       })
@@ -261,21 +262,22 @@ function buildPlanReviewForm(
       {
         value: 'approve',
         label: '批准并执行',
-        description: '退出只读规划模式并开始执行代码实现',
+        description: '退出计划模式并恢复原权限预设开始执行',
       },
       {
         value: 'revise',
         label: '退回修改',
-        description: '保持规划模式并发送补充修改意见',
+        description: '保持计划模式并发送补充修改意见',
       },
     ]
 
   const approveValue = rawPlan.approveValue ?? options[0]?.value ?? 'approve'
+  const cleanPlanTitle = planItem.title ? normalizeLineEndings(planItem.title).trim() : ''
   const fields: [FormField, ...FormField[]] = [
     {
       key: 'decision',
       type: 'string',
-      title: planItem.title ? `是否批准规划方案：${planItem.title}？` : '是否批准当前规划方案？',
+      title: cleanPlanTitle ? `是否批准计划方案：${cleanPlanTitle}？` : '是否批准当前计划方案？',
       required: true,
       options,
     },
@@ -283,49 +285,63 @@ function buildPlanReviewForm(
       key: 'feedback',
       type: 'string',
       title: '修改意见（可选）',
-      placeholder: '请描述下一轮规划需要调整的内容或约束条件',
+      placeholder: '请描述下一轮计划需要调整的内容或约束条件',
       when: [{ key: 'decision', op: 'neq', value: approveValue }],
     },
   ]
   return {
     id: formId,
     sessionID,
-    title: planItem.title ? `计划审批：${planItem.title}` : '计划审批',
+    title: cleanPlanTitle ? `计划审批：${cleanPlanTitle}` : '计划审批',
     metadata: {
       kind: 'plan-review',
-      message: planItem.planMarkdown,
+      message: normalizeLineEndings(planItem.planMarkdown ?? ''),
+      approveValue,
       ...(dynamicOptions.length > 0 ? { optionCount: dynamicOptions.length } : {}),
     },
     fields,
   }
 }
 
-function mapQuestionItemToFormField(q: AskUserQuestionItem, locale: string): FormField {
+function normalizeQuestionText(raw: string | undefined): string {
+  return typeof raw === 'string' ? raw.replace(/\r\n?/gu, '\n') : ''
+}
+
+function mapQuestionItemToFormField(q: AskUserQuestionItem, locale: string, idx: number): FormField {
   const isEn = locale === 'en-US'
   const qRec = q as unknown as { readonly custom?: boolean }
+  const cleanHeader = normalizeQuestionText(q.header).trim()
+  const cleanQuestion = normalizeQuestionText(q.question).trim()
+  const cleanDetail = normalizeQuestionText(q.detail).trim()
+  const shortHeader = cleanHeader || (isEn ? `Q${idx + 1}` : `问题 ${idx + 1}`)
+  const fullStem = [cleanQuestion, cleanDetail].filter(part => part.length > 0).join('\n\n')
+
   if (q.intent?.kind === 'approval') {
     const intent = q.intent
-    const questionText = intent.display?.question
+    const rawQuestionText = intent.display?.question
       ? (isEn ? intent.display.question.en : (intent.display.question['zh-CN'] ?? intent.display.question.zh ?? intent.display.question.en))
       : q.question
-    const approveLabel = intent.display?.approve
+    const questionText = normalizeQuestionText(rawQuestionText).trim()
+    const rawApproveLabel = intent.display?.approve
       ? (isEn ? intent.display.approve.en : (intent.display.approve['zh-CN'] ?? intent.display.approve.zh ?? intent.display.approve.en))
       : intent.approve
+    const approveLabel = normalizeQuestionText(rawApproveLabel).trim()
     const options = [
       { value: intent.approve, label: approveLabel },
       ...(intent.remember?.approve !== undefined
         ? [{ value: intent.remember.approve, label: isEn ? 'Always allow' : '始终允许' }]
         : []),
-      { value: intent.reject, label: intent.reject },
+      { value: intent.reject, label: normalizeQuestionText(intent.reject).trim() },
       ...(intent.remember?.reject !== undefined
         ? [{ value: intent.remember.reject, label: isEn ? 'Always deny' : '始终拒绝' }]
         : []),
     ]
+    const approvalDesc = [questionText, cleanDetail].filter(part => part.length > 0).join('\n\n')
     return {
       key: q.id,
       type: 'string',
-      title: questionText,
-      ...(q.detail ? { description: q.detail } : (q.header ? { description: q.header } : {})),
+      title: cleanHeader || questionText || shortHeader,
+      ...(approvalDesc.length > 0 ? { description: approvalDesc } : {}),
       required: true,
       options,
       custom: typeof qRec.custom === 'boolean' ? qRec.custom : false,
@@ -335,24 +351,25 @@ function mapQuestionItemToFormField(q: AskUserQuestionItem, locale: string): For
   const rawOptions = Array.isArray(q.options) ? q.options : []
   const mappedOptions = rawOptions.map((opt) => {
     const optRec = opt as unknown as { readonly id?: string; readonly value?: string; readonly label: string; readonly description?: string }
+    const cleanLabel = normalizeQuestionText(optRec.label)
+    const cleanOptDesc = optRec.description !== undefined ? normalizeQuestionText(optRec.description) : undefined
     const val = typeof optRec.value === 'string' && optRec.value.trim().length > 0
-      ? optRec.value.trim()
-      : (typeof optRec.id === 'string' && optRec.id.trim().length > 0 ? optRec.id.trim() : optRec.label)
+      ? normalizeQuestionText(optRec.value).trim()
+      : (typeof optRec.id === 'string' && optRec.id.trim().length > 0 ? normalizeQuestionText(optRec.id).trim() : cleanLabel)
     return {
       value: val,
-      label: optRec.label,
-      ...(optRec.description !== undefined ? { description: optRec.description } : {}),
+      label: cleanLabel,
+      ...(cleanOptDesc !== undefined ? { description: cleanOptDesc } : {}),
     }
   })
-  const description = q.detail ?? q.header
   const allowCustom = typeof qRec.custom === 'boolean' ? qRec.custom : true
 
   if (q.multiSelect === true && mappedOptions.length > 0) {
     return {
       key: q.id,
       type: 'multiselect',
-      title: q.question,
-      ...(description !== undefined ? { description } : {}),
+      title: shortHeader,
+      ...(fullStem.length > 0 ? { description: fullStem } : {}),
       options: mappedOptions,
       custom: allowCustom,
     }
@@ -362,8 +379,8 @@ function mapQuestionItemToFormField(q: AskUserQuestionItem, locale: string): For
     return {
       key: q.id,
       type: 'string',
-      title: q.question,
-      ...(description !== undefined ? { description } : {}),
+      title: shortHeader,
+      ...(fullStem.length > 0 ? { description: fullStem } : {}),
       options: mappedOptions,
       custom: allowCustom,
     }
@@ -372,8 +389,8 @@ function mapQuestionItemToFormField(q: AskUserQuestionItem, locale: string): For
   return {
     key: q.id,
     type: 'string',
-    title: q.question,
-    ...(description !== undefined ? { description } : {}),
+    title: shortHeader,
+    ...(fullStem.length > 0 ? { description: fullStem } : {}),
     ...(typeof qRec.custom === 'boolean' ? { custom: qRec.custom } : {}),
   }
 }
@@ -385,19 +402,21 @@ function buildQuestionForm(
 ): FormInfo {
   const formId = ensurePrefix(shared.idCodec.toFormId(qItem.id), 'frm_')
   const locale = shared.bridge.state.locale ?? 'zh-CN'
-  const mappedFields = qItem.items.map(q => mapQuestionItemToFormField(q, locale))
+  const mappedFields = qItem.items.map((q, idx) => mapQuestionItemToFormField(q, locale, idx))
   const nonEmptyFields: [FormField, ...FormField[]] = mappedFields.length > 0
     ? [mappedFields[0]!, ...mappedFields.slice(1)]
     : [{ key: 'answer', type: 'string', title: '您的回复' }]
-  const singleHeader = qItem.items.length === 1 ? (qItem.items[0]?.header ?? qItem.items[0]?.question) : undefined
+  const singleHeader = qItem.items.length === 1
+    ? normalizeQuestionText(qItem.items[0]?.header ?? qItem.items[0]?.question).trim()
+    : ''
   const detailMessages = qItem.items
-    .map(q => (typeof q.detail === 'string' && q.detail.trim().length > 0 ? q.detail.trim() : undefined))
+    .map(q => (typeof q.detail === 'string' && q.detail.trim().length > 0 ? normalizeQuestionText(q.detail).trim() : undefined))
     .filter((d): d is string => d !== undefined)
 
   return {
     id: formId,
     sessionID,
-    title: singleHeader && singleHeader.trim().length > 0 ? singleHeader.trim() : '需要确认的问题',
+    title: singleHeader.length > 0 ? singleHeader : '需要确认的问题',
     metadata: {
       kind: 'question',
       ...(detailMessages.length > 0 ? { message: detailMessages.join('\n\n') } : {}),
@@ -1006,20 +1025,48 @@ export function createInteractionRoutes(shared: DshAdapterSharedContext): {
     }
 
     if (matched.kind === 'plan-review') {
-      const decisionVal = String(answerRaw.decision ?? 'approve').toLowerCase()
-      const approved = decisionVal === 'approve' || decisionVal === 'yes' || decisionVal === 'true'
+      const formMeta = isPlainRecord(matched.form.metadata) ? matched.form.metadata : {}
+      const expectedApprove = typeof formMeta.approveValue === 'string' && formMeta.approveValue.trim().length > 0
+        ? formMeta.approveValue.trim().toLowerCase()
+        : 'approve'
+      const rawDecision = String(answerRaw.decision ?? expectedApprove).trim()
+      const decisionVal = rawDecision.toLowerCase()
+      const approved = decisionVal === expectedApprove || decisionVal === 'approve' || decisionVal === 'yes' || decisionVal === 'true'
       const feedback = typeof answerRaw.feedback === 'string' && answerRaw.feedback.trim().length > 0
         ? answerRaw.feedback.trim()
         : undefined
+      const isSynthetic = Boolean((matched as unknown as { readonly isSynthetic?: boolean }).isSynthetic)
+      let consumedByItem = false
       if (approved) {
-        matched.item.approve()
+        if (typeof matched.item.approve === 'function') {
+          matched.item.approve()
+          consumedByItem = true
+        }
       } else {
-        matched.item.keepPlanning(feedback)
+        if (typeof matched.item.keepPlanning === 'function') {
+          matched.item.keepPlanning(feedback)
+          consumedByItem = true
+        }
       }
-      bridgeExt.resolvePlanReview?.(matched.dshId, {
-        approved,
-        ...(feedback !== undefined ? { feedback } : {}),
-      })
+      if (!isSynthetic && !consumedByItem) {
+        bridgeExt.resolvePlanReview?.(matched.dshId, {
+          approved,
+          ...(feedback !== undefined ? { feedback } : {}),
+        })
+      }
+      if (approved) {
+        const rawPreset = (shared.bridge.state.permissionPreset ?? shared.bridge.state.activePreset ?? 'workspace-write').trim()
+        const restoredPreset = rawPreset === 'default' || rawPreset === 'build' || !rawPreset ? 'workspace-write' : rawPreset
+        emitSse('session.agent.selected', {
+          sessionID: effectiveSessionID,
+          agent: restoredPreset,
+          previous: 'plan',
+        })
+        emitSse('session.updated', {
+          sessionID: effectiveSessionID,
+          agent: restoredPreset,
+        })
+      }
     } else {
       const dshAnswer = convertFormAnswerToDsh(matched.item, answerRaw)
       shared.bridge.resolveUserQuestion(matched.dshId, dshAnswer)

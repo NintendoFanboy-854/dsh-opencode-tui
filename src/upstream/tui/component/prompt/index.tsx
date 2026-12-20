@@ -362,7 +362,7 @@ export function Prompt(props: PromptProps) {
       duration: 3000,
     })
     if (!connected()) {
-      dialog.replace(() => <DialogIntegration />)
+      dialog.push(() => <DialogIntegration />, { nodeId: "prompt:integration" })
     }
   }
 
@@ -467,7 +467,7 @@ export function Prompt(props: PromptProps) {
   function openImagePreview(initial: number) {
     const images = imageAttachments()
     if (images.length === 0) return
-    dialog.replace(() => <DialogImagePreview images={images} initial={initial} />)
+    dialog.push(() => <DialogImagePreview images={images} initial={initial} />, { nodeId: "prompt:image-preview" })
   }
 
   const draftMedia = createMemo<readonly MediaItem[]>(
@@ -642,36 +642,39 @@ export function Prompt(props: PromptProps) {
         category: "输入",
         slash: { name: "skills" },
         run: () => {
-          dialog.replace(() => (
-            <DialogSkill
-              location={currentLocation.ref}
-              onSelect={(skill) => {
-                if (store.prompt.skills?.some((item) => item.id === skill)) return
-                const text = `@${skill}`
-                const start = input.cursorOffset
-                const end = start + measure(text)
-                input.insertText(text + " ")
-                const part = { id: Skill.ID.make(skill), mention: { start, end, text } }
-                const extmarkId = input.extmarks.create({
-                  start,
-                  end,
-                  virtual: true,
-                  styleId: skillStyleId,
-                  typeId: promptPartTypeId,
-                  data: { skill: part } satisfies ChipData,
-                })
-                setStore(
-                  produce((draft) => {
-                    draft.prompt.text = input.plainText
-                    const skills = (draft.prompt.skills ??= [])
-                    const index = skills.length
-                    skills.push(part)
-                    draft.extmarkToPart.set(extmarkId, { type: "skill", index })
-                  }),
-                )
-              }}
-            />
-          ))
+          dialog.push(
+            () => (
+              <DialogSkill
+                location={currentLocation.ref}
+                onSelect={(skill) => {
+                  if (store.prompt.skills?.some((item) => item.id === skill)) return
+                  const text = `@${skill}`
+                  const start = input.cursorOffset
+                  const end = start + measure(text)
+                  input.insertText(text + " ")
+                  const part = { id: Skill.ID.make(skill), mention: { start, end, text } }
+                  const extmarkId = input.extmarks.create({
+                    start,
+                    end,
+                    virtual: true,
+                    styleId: skillStyleId,
+                    typeId: promptPartTypeId,
+                    data: { skill: part } satisfies ChipData,
+                  })
+                  setStore(
+                    produce((draft) => {
+                      draft.prompt.text = input.plainText
+                      const skills = (draft.prompt.skills ??= [])
+                      const index = skills.length
+                      skills.push(part)
+                      draft.extmarkToPart.set(extmarkId, { type: "skill", index })
+                    }),
+                  )
+                }}
+              />
+            ),
+            { nodeId: "prompt:skills" },
+          )
         },
       },
     ].map(
@@ -1011,7 +1014,9 @@ export function Prompt(props: PromptProps) {
         category: "输入",
         enabled: stash.list().length > 0,
         run: () => {
-          dialog.replace(() => <DialogStash onSelect={(entry) => restoreStash(entry.prompt)} />)
+          dialog.push(() => <DialogStash onSelect={(entry) => restoreStash(entry.prompt)} />, {
+            nodeId: "prompt:stash",
+          })
         },
       },
     ].map(
@@ -1197,6 +1202,7 @@ export function Prompt(props: PromptProps) {
   }))
 
   let submitting = false
+  let lastPasteTs = 0
   async function submit(delivery: SessionInbox.Delivery = "steer") {
     if (disabled()) return false
     if (submitting) return false
@@ -1511,6 +1517,7 @@ export function Prompt(props: PromptProps) {
   }
 
   async function pasteInputText(text: string, changed: () => boolean) {
+    lastPasteTs = Date.now()
     const normalizedText = stripAnsiSequences(text).replace(/\r\n?/g, "\n")
     const pastedContent = normalizedText.trim()
     const attachments = await resolvePastedAttachments(pastedContent, terminalEnvironment.platform, richMedia())
@@ -1862,14 +1869,23 @@ export function Prompt(props: PromptProps) {
                 setCursorVersion((value) => value + 1)
               }}
               onCursorChange={() => setCursorVersion((value) => value + 1)}
-              onKeyDown={(e: { preventDefault(): void }) => {
+              onKeyDown={(e: { preventDefault(): void; sequence?: string }) => {
                 if (disabled()) {
                   e.preventDefault()
+                  return
+                }
+                if (e.sequence === "\x1bOZ") {
+                  e.preventDefault()
+                  local.agent.move(1)
                   return
                 }
               }}
               onSubmit={() => {
                 if (disabled()) return
+                if (Date.now() - lastPasteTs < 120) {
+                  input?.insertText("\n")
+                  return
+                }
                 setTimeout(() => setTimeout(() => submit(), 0), 0)
               }}
               onPaste={(event: PasteEvent) => {
@@ -1877,8 +1893,8 @@ export function Prompt(props: PromptProps) {
                   event.preventDefault()
                   return
                 }
-
-                const normalizedText = decodePasteBytes(event.bytes).replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+                lastPasteTs = Date.now()
+                const normalizedText = decodePasteBytes(event.bytes).replace(/\r\n?/g, "\n")
 
                 if (event.bytes.byteLength === 0) {
                   keymap.dispatch("prompt.paste")

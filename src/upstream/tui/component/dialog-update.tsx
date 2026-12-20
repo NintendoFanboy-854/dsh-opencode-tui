@@ -70,6 +70,7 @@ export function DialogUpdate(props: {
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: dialog.isTopFrame(),
     commands: [
       { bind: "return", title: "确认更新操作", group: "弹窗", run: () => void buttons()[active()]?.run() },
       { bind: "left", title: "上一个操作", group: "弹窗", run: () => move(-1) },

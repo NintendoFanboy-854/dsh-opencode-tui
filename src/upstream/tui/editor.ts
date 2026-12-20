@@ -3,11 +3,38 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { fileURLToPath } from "node:url"
 import { spawn } from "node:child_process"
 import type { Stream } from "node:stream"
 import { resolveZedDbPath, resolveZedSelection } from "./editor-zed"
 
 export { normalizePromptContent } from "./prompt/content"
+
+let cachedDshTuiVersion: string | undefined
+
+export function resolveDshTuiVersion(fallback = "0.9.7"): string {
+  if (cachedDshTuiVersion) return cachedDshTuiVersion
+  let dir = path.dirname(fileURLToPath(import.meta.url))
+  for (let depth = 0; depth < 6; depth += 1) {
+    const candidate = path.join(dir, "package.json")
+    try {
+      if (existsSync(candidate)) {
+        const parsed = JSON.parse(readFileSync(candidate, "utf8")) as { name?: unknown; version?: unknown }
+        if (parsed.name === "@local/dsh-opencode-tui" && typeof parsed.version === "string" && parsed.version.trim()) {
+          cachedDshTuiVersion = parsed.version.trim()
+          return cachedDshTuiVersion
+        }
+      }
+    } catch {
+      // Continue walking up to locate package metadata.
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  cachedDshTuiVersion = fallback
+  return cachedDshTuiVersion
+}
 
 type EditorStdio = "inherit" | "pipe" | "ignore" | number | Stream
 
@@ -35,6 +62,15 @@ export async function openEditor(input: { value: string; renderer: CliRenderer; 
   } finally {
     await rm(file, { force: true }).catch(() => {})
     await input.renderer.resume()
+    const shouldReassertKitty =
+      Boolean((input.renderer as { useKittyKeyboard?: unknown }).useKittyKeyboard) || Boolean(process.stdout?.isTTY)
+    if (shouldReassertKitty && process.stdout?.isTTY && typeof process.stdout.write === "function") {
+      try {
+        process.stdout.write("\x1b[>5u")
+      } catch {
+        // Ignore broken pipe or closed TTY streams during teardown.
+      }
+    }
   }
 }
 

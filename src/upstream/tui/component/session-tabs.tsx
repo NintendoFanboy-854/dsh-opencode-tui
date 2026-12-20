@@ -1204,14 +1204,13 @@ function VerticalSessionTabs(props: {
                 </text>
               </Show>
               <Show when={newTab() && !compact()}>
-                <text
+                <box
                   position="absolute"
                   right={1}
                   zIndex={2}
                   width={1}
-                  fg={theme.text.muted}
-                  selectable={false}
-                  onMouseUp={(event) => {
+                  flexShrink={0}
+                  onMouseUp={(event: { button: number; stopPropagation(): void }) => {
                     if (event.button === RIGHT_MOUSE_BUTTON) return
                     if (suppressClick) return
                     if (!addHovered()) return
@@ -1219,8 +1218,10 @@ function VerticalSessionTabs(props: {
                     tabs.close()
                   }}
                 >
-                  {addHovered() ? "×" : ""}
-                </text>
+                  <text fg={theme.text.muted} wrapMode="none" selectable={false}>
+                    {addHovered() ? "×" : ""}
+                  </text>
+                </box>
               </Show>
             </box>
           </Show>

@@ -93,21 +93,36 @@ export function Composer(props: ComposerProps) {
                     {(t) => {
                       const isActive = createMemo(() => tabs.active() === t.id)
                       return (
-                        <text
-                          fg={isActive() ? theme.text.base : theme.text.muted}
-                          attributes={isActive() ? TextAttributes.BOLD : undefined}
-                          onMouseUp={() => tabs.setActive(t.id)}
+                        <box
+                          paddingLeft={1}
+                          paddingRight={1}
+                          onMouseUp={(event) => {
+                            event.stopPropagation()
+                            tabs.setActive(t.id)
+                          }}
                         >
-                          {t.label}
-                        </text>
+                          <text
+                            fg={isActive() ? theme.text.base : theme.text.muted}
+                            attributes={isActive() ? TextAttributes.BOLD : undefined}
+                          >
+                            {t.label}
+                          </text>
+                        </box>
                       )
                     }}
                   </For>
                 </box>
               </Show>
-              <text fg={theme.text.muted} onMouseUp={close}>
-                esc 退出
-              </text>
+              <box
+                paddingLeft={1}
+                paddingRight={1}
+                onMouseUp={(event) => {
+                  event.stopPropagation()
+                  close()
+                }}
+              >
+                <text fg={theme.text.muted}>esc 退出</text>
+              </box>
             </box>
             <SubagentsTab sessionID={props.sessionID} />
             <ShellTab sessionID={props.sessionID} />

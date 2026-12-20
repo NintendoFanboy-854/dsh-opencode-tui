@@ -1,6 +1,6 @@
 export const TIPS: readonly string[] = [
   "输入 @ 快速引用工作区代码文件或图片附件",
-  "按 Shift+Tab 在构建模式与只读规划模式之间切换",
+  "按 Shift+Tab 或 F10 在工作区写入、计划模式、完全访问与只读之间切换",
   "按 Ctrl+P 打开全局命令面板，快速搜索所有功能",
   "输入 /account 配置 DeepSeek 账号授权或第三方 API 密钥",
   "输入 /team 开启多代理任务看板与写范围冲突检测",
