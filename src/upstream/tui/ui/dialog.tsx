@@ -88,7 +88,7 @@ export function Dialog(
         paddingTop={topGap()}
         left={0}
         top={0}
-        backgroundColor={RGBA.fromInts(0, 0, 0, 150)}
+        backgroundColor={RGBA.fromInts(0, 0, 0, 0)}
       >
         <box
           ref={(value: BoxRenderable) => {
@@ -103,6 +103,8 @@ export function Dialog(
           width={dialogWidth(props.size ?? "medium")}
           maxWidth={dimensions().width - 2}
           backgroundColor={theme.background.base}
+          border={["top", "bottom", "left", "right"]}
+          borderColor={theme.border.base}
           paddingTop={dialog.tight ? 0 : 1}
         >
           {props.children}

@@ -7,6 +7,12 @@ const money = new Intl.NumberFormat("en-US", {
   currency: "USD",
 })
 
+function formatCompactTokens(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`
+  return value.toLocaleString()
+}
+
 export function SidebarContext(props: { context: Plugin.Context; sessionID: string }) {
   const theme = props.context.theme
   const msg = createMemo(() => props.context.data.session.message.list(props.sessionID))
@@ -29,6 +35,11 @@ export function SidebarContext(props: { context: Plugin.Context; sessionID: stri
               <text fg={theme.text.muted}>{value().tokens.toLocaleString()} Token</text>
               <Show when={value().percent !== undefined}>
                 <text fg={theme.text.muted}>已使用 {value().percent}%</text>
+              </Show>
+              <Show when={value().promptTotal > 0}>
+                <text fg={theme.text.muted}>
+                  缓存命中 {value().cacheHitPercent ?? 0}%（{formatCompactTokens(value().cacheRead)}）
+                </text>
               </Show>
             </>
           )}

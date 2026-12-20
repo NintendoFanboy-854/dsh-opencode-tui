@@ -663,6 +663,15 @@ export function createInteractionRoutes(shared: DshAdapterSharedContext): {
       ...(item.reason !== undefined ? { description: item.reason } : {}),
     }
 
+    const rawDshSessionId =
+      typeof raw.sessionId === 'string' && raw.sessionId.length > 0
+        ? raw.sessionId
+        : (shared.bridge.state.sessionId || 'default')
+    const callId = item.callId ?? card?.callId
+    const sourceMessageID = callId !== undefined && typeof shared.resolveToolStepMessageId === 'function'
+      ? shared.resolveToolStepMessageId(rawDshSessionId, callId, card?.turn, card?.step)
+      : undefined
+
     return {
       id: requestID,
       sessionID,
@@ -671,6 +680,9 @@ export function createInteractionRoutes(shared: DshAdapterSharedContext): {
       save,
       metadata: metadata as PermissionRequest['metadata'],
       ...(item.reason !== undefined ? { message: item.reason } : {}),
+      ...(callId !== undefined && sourceMessageID !== undefined
+        ? { source: { type: 'tool', messageID: sourceMessageID, id: callId } }
+        : {}),
     }
   }
 
@@ -933,9 +945,7 @@ export function createInteractionRoutes(shared: DshAdapterSharedContext): {
       }
     }
 
-    const dshOutcome = (decision === 'reject'
-      ? 'rejected'
-      : (decision === 'always' ? 'allowed-always' : 'allowed-once')) as ApprovalOutcome
+    const dshOutcome: ApprovalOutcome = decision === 'reject' ? 'rejected' : 'allowed-once'
     repliedApprovalIds.add(targetDshId)
     knownApprovalIds.delete(targetDshId)
 

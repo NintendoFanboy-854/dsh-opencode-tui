@@ -105,7 +105,7 @@
     {
       "path": "src/upstream/tui/component/prompt/index.tsx",
       "reason": "zh-CN 提示词输入、低延迟回车与 v2.6.4 ! 空输入守卫",
-      "sha256": "b0b82ded05cb509b46d3c601a2937c6eb364d19194c94f54f54768d54b290fc8"
+      "sha256": "c871617198cfed0acabb94ab3993b1b9d3b6939e293655eea6fa62543f295575"
     }
   ],
   "hygieneGates": {

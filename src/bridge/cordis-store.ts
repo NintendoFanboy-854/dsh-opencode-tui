@@ -83,11 +83,32 @@ export interface BridgeStepUsage {
   readonly cacheWrite: number
 }
 
+export interface BridgeStepRetryTelemetry {
+  readonly attempt: number
+  readonly at: number
+  readonly message: string
+  readonly type: string
+}
+
+export interface BridgeErrorTelemetry {
+  readonly turn: number
+  readonly step?: number
+  readonly code?: string
+  readonly status?: number
+  readonly type: string
+  readonly message: string
+  readonly retryAfterMs?: number
+  readonly timestamp: number
+}
+
 export interface BridgeStepTelemetry {
   readonly startedAt?: number
   readonly firstTokenAt?: number
   readonly streamedAt?: number
   readonly usage?: BridgeStepUsage
+  readonly retry?: BridgeStepRetryTelemetry
+  readonly error?: BridgeErrorTelemetry
+  readonly abandoned?: boolean
 }
 
 interface MutableStepTelemetry {
@@ -95,15 +116,104 @@ interface MutableStepTelemetry {
   firstTokenAt?: number
   streamedAt?: number
   usage?: BridgeStepUsage
+  retry?: BridgeStepRetryTelemetry
+  error?: BridgeErrorTelemetry
+  abandoned?: boolean
 }
 
 interface BridgeInternalTelemetry {
   readonly getSessionId: () => string
   readonly getMutationSeq: () => number
   readonly stepTelemetryByKey: Map<string, MutableStepTelemetry>
+  readonly getLastTurnError: () => BridgeErrorTelemetry | undefined
+  readonly isMessageClaimed: (dshMessageId: string) => boolean
+  readonly getClaimedMessageIds: () => ReadonlySet<string>
 }
 
 const BRIDGE_TELEMETRY = new WeakMap<CordisTuiBridge, BridgeInternalTelemetry>()
+const MAX_STEP_TELEMETRY_ENTRIES = 1024
+
+export function formatFriendlyBridgeError(
+  rawMessage: string,
+  extra?: { readonly code?: string; readonly status?: number; readonly retryAfterMs?: number },
+): { readonly type: string; readonly message: string; readonly status?: number; readonly code?: string; readonly retryAfterMs?: number } {
+  const cleanRaw = rawMessage.trim()
+  const lower = cleanRaw.toLowerCase()
+  const status = extra?.status
+  const code = extra?.code
+  const retryAfterMs = extra?.retryAfterMs
+  const suffix = cleanRaw.length > 0 ? `（原始信息：${cleanRaw}）` : ''
+  const commonExtra = {
+    ...(status !== undefined ? { status } : {}),
+    ...(code !== undefined ? { code } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+  }
+  if (status === 402 || /\b402\b/.test(cleanRaw) || lower.includes('insufficient balance') || lower.includes('insufficient_balance')) {
+    return {
+      type: 'provider.insufficient-balance',
+      message: `余额不足 (HTTP 402)：当前 DeepSeek API 密钥可用余额不足，请输入 /balance 查看余额或前往开放平台充值${suffix}`,
+      ...commonExtra,
+      status: status ?? 402,
+    }
+  }
+  if (status === 401 || /\b401\b/.test(cleanRaw) || lower.includes('invalid api key') || lower.includes('unauthorized') || lower.includes('authentication')) {
+    return {
+      type: 'provider.auth-error',
+      message: `鉴权失败 (HTTP 401)：API 密钥无效或已失效，请输入 /account 检查密钥配置${suffix}`,
+      ...commonExtra,
+      status: status ?? 401,
+    }
+  }
+  if (status === 429 || /\b429\b/.test(cleanRaw) || lower.includes('rate limit') || lower.includes('too many requests')) {
+    return {
+      type: 'provider.rate-limit',
+      message: `请求过于频繁或并发超限 (HTTP 429)，请稍后重试${suffix}`,
+      ...commonExtra,
+      status: status ?? 429,
+    }
+  }
+  if (
+    lower.includes('etimedout')
+    || lower.includes('timeout')
+    || lower.includes('timed out')
+    || code === 'ETIMEDOUT'
+    || code === 'ABORT_ERR'
+    || (lower.includes('aborterror') && !lower.includes('user'))
+  ) {
+    return {
+      type: 'provider.timeout',
+      message: `模型响应或网络连接超时，请重试或检查网络状态${suffix}`,
+      ...commonExtra,
+    }
+  }
+  if (status === 500 || /\b500\b/.test(cleanRaw) || lower.includes('internal server error')) {
+    return {
+      type: 'provider.server-error',
+      message: `服务端内部错误 (HTTP 500)，请稍后重试${suffix}`,
+      ...commonExtra,
+      status: status ?? 500,
+    }
+  }
+  if (
+    status === 503
+    || /\b503\b/.test(cleanRaw)
+    || lower.includes('service unavailable')
+    || lower.includes('overloaded')
+    || lower.includes('server busy')
+  ) {
+    return {
+      type: 'provider.service-unavailable',
+      message: `服务当前繁忙或暂不可用 (HTTP 503)，系统将自动重试或请稍后再试${suffix}`,
+      ...commonExtra,
+      status: status ?? 503,
+    }
+  }
+  return {
+    type: 'provider.error',
+    message: cleanRaw.length > 0 ? cleanRaw : '模型请求失败，请稍后重试',
+    ...commonExtra,
+  }
+}
 
 export function readBridgeStepTelemetry(
   bridge: CordisTuiBridge,
@@ -114,6 +224,18 @@ export function readBridgeStepTelemetry(
   if (entry === undefined) return undefined
   const sid = entry.getSessionId() || bridge.state.sessionId
   return entry.stepTelemetryByKey.get(`${sid}:${String(turn)}:${String(step)}`)
+}
+
+export function readBridgeTurnError(bridge: CordisTuiBridge): BridgeErrorTelemetry | undefined {
+  return BRIDGE_TELEMETRY.get(bridge)?.getLastTurnError()
+}
+
+export function isBridgeMessageClaimed(bridge: CordisTuiBridge, dshMessageId: string): boolean {
+  return BRIDGE_TELEMETRY.get(bridge)?.isMessageClaimed(dshMessageId) ?? false
+}
+
+export function getBridgeClaimedMessageIds(bridge: CordisTuiBridge): ReadonlySet<string> {
+  return BRIDGE_TELEMETRY.get(bridge)?.getClaimedMessageIds() ?? new Set<string>()
 }
 
 export function readBridgeMutationSeq(bridge: CordisTuiBridge): number {
@@ -137,26 +259,49 @@ const VALID_THEME_NAMES: ReadonlySet<string> = new Set<string>(
   THEME_REGISTRY.map(entry => entry.id),
 )
 
+function readFiniteNumberField(rec: Record<string, unknown>, ...keys: string[]): number | undefined {
+  for (const key of keys) {
+    const val = rec[key]
+    if (typeof val === 'number' && Number.isFinite(val)) return val
+  }
+  return undefined
+}
+
 function splitStepUsage(rawUsage: unknown): BridgeStepUsage | undefined {
   if (!isPlainRecord(rawUsage)) return undefined
+  const hasExplicitInput = readFiniteNumberField(rawUsage, 'inputTokens') !== undefined
+  const promptCacheMiss = readFiniteNumberField(rawUsage, 'prompt_cache_miss_tokens')
+  const promptTokens = readFiniteNumberField(rawUsage, 'prompt_tokens')
+  const rawCacheRead = readFiniteNumberField(rawUsage, 'cacheReadTokens', 'prompt_cache_hit_tokens')
+  const rawCacheWrite = readFiniteNumberField(rawUsage, 'cacheWriteTokens', 'cache_creation_input_tokens')
+  const rawOut = readFiniteNumberField(rawUsage, 'outputTokens', 'completion_tokens')
+  const rawReason = readFiniteNumberField(rawUsage, 'reasoningTokens', 'reasoning_tokens')
   const hasAnyField =
-    'inputTokens' in rawUsage ||
-    'outputTokens' in rawUsage ||
-    'reasoningTokens' in rawUsage ||
-    'cacheReadTokens' in rawUsage ||
-    'cacheWriteTokens' in rawUsage
+    hasExplicitInput
+    || promptCacheMiss !== undefined
+    || promptTokens !== undefined
+    || rawOut !== undefined
+    || rawReason !== undefined
+    || rawCacheRead !== undefined
+    || rawCacheWrite !== undefined
   if (!hasAnyField) return undefined
-  const rawIn = typeof rawUsage.inputTokens === 'number' && Number.isFinite(rawUsage.inputTokens) ? rawUsage.inputTokens : 0
-  const rawOut = typeof rawUsage.outputTokens === 'number' && Number.isFinite(rawUsage.outputTokens) ? rawUsage.outputTokens : 0
-  const rawReason = typeof rawUsage.reasoningTokens === 'number' && Number.isFinite(rawUsage.reasoningTokens) ? rawUsage.reasoningTokens : 0
-  const rawCacheRead = typeof rawUsage.cacheReadTokens === 'number' && Number.isFinite(rawUsage.cacheReadTokens) ? rawUsage.cacheReadTokens : 0
-  const rawCacheWrite = typeof rawUsage.cacheWriteTokens === 'number' && Number.isFinite(rawUsage.cacheWriteTokens) ? rawUsage.cacheWriteTokens : 0
+  const cacheRead = Math.max(0, Math.trunc(rawCacheRead ?? 0))
+  const cacheWrite = Math.max(0, Math.trunc(rawCacheWrite ?? 0))
+  let rawIn: number
+  if (hasExplicitInput) {
+    rawIn = readFiniteNumberField(rawUsage, 'inputTokens') ?? 0
+  } else if (promptCacheMiss !== undefined) {
+    rawIn = promptCacheMiss
+  } else if (promptTokens !== undefined) {
+    // Avoid double-counting cached prompt tokens when only prompt_tokens + prompt_cache_hit_tokens are provided
+    rawIn = Math.max(0, promptTokens - (rawCacheRead !== undefined ? cacheRead : 0))
+  } else {
+    rawIn = 0
+  }
   const input = Math.max(0, Math.trunc(rawIn))
-  const totalOut = Math.max(0, Math.trunc(rawOut))
-  const reasoning = rawReason > 0 ? Math.min(totalOut, Math.trunc(rawReason)) : 0
+  const totalOut = Math.max(0, Math.trunc(rawOut ?? 0))
+  const reasoning = (rawReason ?? 0) > 0 ? Math.min(totalOut, Math.trunc(rawReason ?? 0)) : 0
   const output = Math.max(0, totalOut - reasoning)
-  const cacheRead = Math.max(0, Math.trunc(rawCacheRead))
-  const cacheWrite = Math.max(0, Math.trunc(rawCacheWrite))
   return { input, output, reasoning, cacheRead, cacheWrite }
 }
 
@@ -427,6 +572,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
   let projectionSyncTimer: ReturnType<typeof setTimeout> | undefined
   let activeModelContextWindow: number | undefined
   let lastTurnErrorNotice: { readonly turn: number; readonly message: string; readonly timestamp: number } | null = null
+  let lastTurnError: BridgeErrorTelemetry | null = null
   let [activeCommandController, fileQueryController]: Array<AbortController | undefined> = [undefined, undefined]
   let transitionChain: Promise<void> = Promise.resolve()
   let startupPromptDedup: string | undefined
@@ -434,6 +580,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
   const scheduledAgentHandles = new Map<string, AgentHandle>()
   const activeStreams = new Map<string, LiveStreamAccumulator>()
   const stepTelemetryByKey = new Map<string, MutableStepTelemetry>()
+  const claimedMessageIds = new Set<string>()
+  const seenApprovalRequests = new WeakSet<object>()
   const skillScannedSeqBySession = new Map<string, number>()
   const activatedSkillsBySession = new Map<string, Set<string>>()
   const submittedModes = new Map<string, 'followup' | 'steer'>()
@@ -461,6 +609,11 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     if (entry === undefined) {
       entry = {}
       stepTelemetryByKey.set(key, entry)
+      while (stepTelemetryByKey.size > MAX_STEP_TELEMETRY_ENTRIES) {
+        const oldestKey = stepTelemetryByKey.keys().next().value
+        if (oldestKey === undefined) break
+        stepTelemetryByKey.delete(oldestKey)
+      }
     }
     return entry
   }
@@ -1386,21 +1539,89 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     const sanitized = hostServices.redactText(text.trim())
     if (sanitized.length > 0) mutateTranscript(items => [...items, { kind: 'system-notice', id: `notice-${String(++noticeCounter)}`, level, text: sanitized, timestamp }])
   }
-  const recordTurnErrorNotice = (rawMessage: string, timestamp = Date.now()): void => {
+  const extractErrorMeta = (
+    err: unknown,
+  ): { code?: string; status?: number; retryAfterMs?: number; message: string } => {
+    const rec = isPlainRecord(err) ? err : undefined
+    const nested = rec && isPlainRecord(rec.error) ? rec.error : undefined
+    const code = typeof rec?.code === 'string'
+      ? rec.code
+      : (typeof nested?.code === 'string' ? nested.code : undefined)
+    const rawStatus = rec?.status ?? rec?.statusCode ?? nested?.status ?? nested?.statusCode
+    const status = typeof rawStatus === 'number' && Number.isFinite(rawStatus)
+      ? Math.trunc(rawStatus)
+      : undefined
+    const rawRetryAfter = rec?.retryAfterMs ?? nested?.retryAfterMs
+    const retryAfterMs = typeof rawRetryAfter === 'number' && Number.isFinite(rawRetryAfter) && rawRetryAfter > 0
+      ? Math.trunc(rawRetryAfter)
+      : undefined
+    let message = ''
+    if (typeof err === 'string') {
+      message = err
+    } else if (err instanceof Error) {
+      message = errorMessageText(err)
+    } else if (typeof rec?.message === 'string' && rec.message.trim().length > 0) {
+      message = rec.message
+    } else if (typeof nested?.message === 'string' && nested.message.trim().length > 0) {
+      message = nested.message
+    } else if (rec !== undefined) {
+      try {
+        message = JSON.stringify(rec)
+      } catch {
+        message = errorMessageText(err)
+      }
+    } else {
+      message = errorMessageText(err)
+    }
+    return {
+      ...(code !== undefined ? { code } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      message,
+    }
+  }
+  const recordTurnErrorNotice = (
+    rawMessage: string,
+    timestamp = Date.now(),
+    meta?: { readonly turn?: number; readonly step?: number; readonly code?: string; readonly status?: number; readonly retryAfterMs?: number },
+  ): void => {
     const sanitized = hostServices.redactText(rawMessage.trim())
     if (sanitized.length === 0) return
-    setState('statusMessage', sanitized)
+    const curTurn = meta?.turn ?? state.activeTurn
+    const curStep = meta?.step ?? (state.activeStep > 0 ? state.activeStep : undefined)
+    const formatted = formatFriendlyBridgeError(sanitized, {
+      ...(meta?.code !== undefined ? { code: meta.code } : {}),
+      ...(meta?.status !== undefined ? { status: meta.status } : {}),
+      ...(meta?.retryAfterMs !== undefined ? { retryAfterMs: meta.retryAfterMs } : {}),
+    })
+    const structuredError: BridgeErrorTelemetry = {
+      turn: curTurn,
+      ...(curStep !== undefined ? { step: curStep } : {}),
+      ...(formatted.code !== undefined ? { code: formatted.code } : {}),
+      ...(formatted.status !== undefined ? { status: formatted.status } : {}),
+      ...(formatted.retryAfterMs !== undefined ? { retryAfterMs: formatted.retryAfterMs } : {}),
+      type: formatted.type,
+      message: formatted.message,
+      timestamp,
+    }
+    lastTurnError = structuredError
+    const sid = activeHandle?.agent.session.id ?? state.sessionId
+    if (sid && curStep !== undefined && curStep > 0) {
+      const telemetryEntry = getOrCreateStepTelemetry(String(sid), curTurn, curStep)
+      telemetryEntry.error = structuredError
+      telemetryEntry.retry = undefined
+    }
+    setState('statusMessage', formatted.message)
     bumpMutationSeq()
-    const curTurn = state.activeTurn
     if (
       lastTurnErrorNotice !== null
-      && lastTurnErrorNotice.message === sanitized
+      && lastTurnErrorNotice.message === formatted.message
       && (lastTurnErrorNotice.turn === curTurn || Math.abs(timestamp - lastTurnErrorNotice.timestamp) < 2000)
     ) {
       return
     }
-    lastTurnErrorNotice = { turn: curTurn, message: sanitized, timestamp }
-    pushSystemNotice('error', sanitized, timestamp)
+    lastTurnErrorNotice = { turn: curTurn, message: formatted.message, timestamp }
+    pushSystemNotice('error', formatted.message, timestamp)
   }
   const hydrateItemAttachmentsAsync = (
     sessionId: string,
@@ -1544,6 +1765,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       case 'turn/start': {
         hasOpenSessionTurn = true
         lastTurnErrorNotice = null
+        lastTurnError = null
         const boundaryTurn = safeReadLastTurn(ctx, agent.session)
         setState({ activeTurn: boundaryTurn > 0 ? boundaryTurn : event.data.turn, activeStep: 0 })
         bumpMutationSeq()
@@ -1553,6 +1775,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         const ts = typeof event.time === 'number' && event.time > 0 ? event.time : Date.now()
         const entry = getOrCreateStepTelemetry(String(agent.session.id), event.data.turn, event.data.step)
         if (entry.startedAt === undefined) entry.startedAt = ts
+        entry.abandoned = false
         setState({ activeTurn: event.data.turn, activeStep: event.data.step })
         bumpMutationSeq()
         break
@@ -1567,8 +1790,13 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         const boundaryTurn = safeReadLastTurn(ctx, agent.session)
         if (boundaryTurn > 0) setState('activeTurn', boundaryTurn)
         if (event.data?.reason?.kind === 'error') {
-          const errText = event.data.reason.error?.message ?? 'Turn ended with error'
-          recordTurnErrorNotice(errText, event.time)
+          const errMeta = extractErrorMeta(event.data.reason.error)
+          recordTurnErrorNotice(errMeta.message || 'Turn ended with error', event.time, {
+            turn: boundaryTurn > 0 ? boundaryTurn : state.activeTurn,
+            ...(errMeta.code !== undefined ? { code: errMeta.code } : {}),
+            ...(errMeta.status !== undefined ? { status: errMeta.status } : {}),
+            ...(errMeta.retryAfterMs !== undefined ? { retryAfterMs: errMeta.retryAfterMs } : {}),
+          })
         } else if (event.data?.reason?.kind === 'aborted') {
           mutateTranscript(items => items.map(it => (it && it.kind === 'assistant' && it.streaming ? { ...it, streaming: false, interrupted: true } : it)))
         }
@@ -1578,6 +1806,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       case 'user/message': {
         const msg = event.data
         if (msg.source.kind === 'user') {
+          claimedMessageIds.add(String(msg.id))
           const projectedContent = deriveProjectedContent(agent, event, msg.content)
           const [text, targetId, recordedMode] = [hostServices.redactText(extractContentBlocksText(projectedContent)), `user-${msg.id}`, submittedModes.get(msg.id) ?? 'followup']
           const [rawImages, rawFiles] = [
@@ -1671,6 +1900,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         if (telemetryEntry.streamedAt === undefined) {
           telemetryEntry.streamedAt = eventTs
         }
+        telemetryEntry.retry = undefined
+        telemetryEntry.abandoned = false
         if (parsedUsage !== undefined) {
           telemetryEntry.usage = parsedUsage
         }
@@ -1794,17 +2025,55 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       default: {
         const dyn = event as unknown as { readonly type: string; readonly seq: number; readonly time: number; readonly data?: unknown }
         if (dyn.type === 'llm/retry-started' && isPlainRecord(dyn.data) && typeof dyn.data.turn === 'number' && typeof dyn.data.step === 'number') {
-          const retryEntry = getOrCreateStepTelemetry(String(agent.session.id), dyn.data.turn, dyn.data.step)
-          retryEntry.startedAt = typeof dyn.time === 'number' && dyn.time > 0 ? dyn.time : Date.now()
+          const retryTurn = dyn.data.turn
+          const retryStep = dyn.data.step
+          const retryData = dyn.data
+          const nowTs = typeof dyn.time === 'number' && dyn.time > 0 ? dyn.time : Date.now()
+          const retryEntry = getOrCreateStepTelemetry(String(agent.session.id), retryTurn, retryStep)
+          retryEntry.startedAt = nowTs
           retryEntry.firstTokenAt = undefined
           retryEntry.streamedAt = undefined
           retryEntry.usage = undefined
+          retryEntry.error = undefined
+          retryEntry.abandoned = false
+          const attempt = typeof retryData.attempt === 'number' && Number.isFinite(retryData.attempt) && retryData.attempt > 0
+            ? Math.trunc(retryData.attempt)
+            : ((retryEntry.retry?.attempt ?? 0) + 1)
+          const rawAt = readFiniteNumberField(retryData, 'retryAt', 'at')
+          const rawDelay = readFiniteNumberField(retryData, 'delayMs', 'delay', 'backoffMs')
+          const retryAt = rawAt !== undefined && rawAt > 0
+            ? Math.trunc(rawAt)
+            : (nowTs + Math.max(0, Math.trunc(rawDelay ?? 1000)))
+          const rawErr = retryData.error ?? retryData.failure ?? retryData.reason
+          const errMeta = rawErr !== undefined ? extractErrorMeta(rawErr) : undefined
+          const friendly = formatFriendlyBridgeError(errMeta?.message ?? '模型请求失败，正在自动重试', {
+            ...(errMeta?.code !== undefined ? { code: errMeta.code } : {}),
+            ...(errMeta?.status !== undefined ? { status: errMeta.status } : {}),
+          })
+          retryEntry.retry = {
+            attempt,
+            at: retryAt,
+            type: 'retry_error',
+            message: friendly.message,
+          }
           bumpMutationSeq()
         } else if (dyn.type === 'turn/error' && isPlainRecord(dyn.data)) {
-          const errMsg = typeof dyn.data.message === 'string'
+          const errSource = 'error' in dyn.data ? dyn.data.error : dyn.data
+          const errMeta = extractErrorMeta(errSource)
+          const errMsg = typeof dyn.data.message === 'string' && dyn.data.message.length > 0
             ? dyn.data.message
-            : (isPlainRecord(dyn.data.error) && typeof dyn.data.error.message === 'string' ? dyn.data.error.message : '')
-          if (errMsg.length > 0) recordTurnErrorNotice(errMsg, dyn.time)
+            : errMeta.message
+          const errTurn = typeof dyn.data.turn === 'number' && Number.isFinite(dyn.data.turn) ? dyn.data.turn : undefined
+          const errStep = typeof dyn.data.step === 'number' && Number.isFinite(dyn.data.step) ? dyn.data.step : undefined
+          if (errMsg.length > 0) {
+            recordTurnErrorNotice(errMsg, dyn.time, {
+              ...(errTurn !== undefined ? { turn: errTurn } : {}),
+              ...(errStep !== undefined ? { step: errStep } : {}),
+              ...(errMeta.code !== undefined ? { code: errMeta.code } : {}),
+              ...(errMeta.status !== undefined ? { status: errMeta.status } : {}),
+              ...(errMeta.retryAfterMs !== undefined ? { retryAfterMs: errMeta.retryAfterMs } : {}),
+            })
+          }
         } else if ((dyn.type === 'compaction/summary' || dyn.type === 'compaction/checkpoint') && isPlainRecord(dyn.data)) {
           const compKey = typeof dyn.data.compactionId === 'string' && dyn.data.compactionId.length > 0
             ? dyn.data.compactionId
@@ -2042,11 +2311,13 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       if (chunk.type === 'text-delta') {
         if (chunk.text.length > 0 && telemetryEntry.firstTokenAt === undefined) {
           telemetryEntry.firstTokenAt = Date.now()
+          telemetryEntry.retry = undefined
         }
         acc.text += chunk.text
       } else if (chunk.type === 'reasoning-delta') {
         if (chunk.text.length > 0 && telemetryEntry.firstTokenAt === undefined) {
           telemetryEntry.firstTokenAt = Date.now()
+          telemetryEntry.retry = undefined
         }
         acc.reasoning += chunk.text
       } else if (chunk.type === 'usage') {
@@ -2059,6 +2330,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       } else if (chunk.type === 'tool-call-delta') {
         if (telemetryEntry.firstTokenAt === undefined && ((chunk.name && chunk.name.length > 0) || chunk.argumentsDelta.length > 0)) {
           telemetryEntry.firstTokenAt = Date.now()
+          telemetryEntry.retry = undefined
         }
         const existingCall = acc.toolCallsByIndex.get(chunk.index)
         const [nextName, nextRaw] = [chunk.name ?? existingCall?.name ?? 'tool', (existingCall?.rawArgs ?? '') + chunk.argumentsDelta]
@@ -2069,16 +2341,19 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         if (chunk.block.type === 'text' && acc.text.length === 0) {
           if (chunk.block.text.length > 0 && telemetryEntry.firstTokenAt === undefined) {
             telemetryEntry.firstTokenAt = Date.now()
+            telemetryEntry.retry = undefined
           }
           acc.text = chunk.block.text
         } else if (chunk.block.type === 'reasoning' && acc.reasoning.length === 0) {
           if (chunk.block.text.length > 0 && telemetryEntry.firstTokenAt === undefined) {
             telemetryEntry.firstTokenAt = Date.now()
+            telemetryEntry.retry = undefined
           }
           acc.reasoning = chunk.block.text
         } else if (chunk.block.type === 'tool-call') {
           if (telemetryEntry.firstTokenAt === undefined) {
             telemetryEntry.firstTokenAt = Date.now()
+            telemetryEntry.retry = undefined
           }
           const card = buildPendingToolCard(agent, chunk.block.id, chunk.block.name, acc.turn, acc.step, 'streaming-args', chunk.block.arguments)
           upsertToolCardInStore(card)
@@ -2100,15 +2375,31 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     if (frame.type === 'end') {
       const acc = activeStreams.get(frame.attemptId)
       activeStreams.delete(frame.attemptId)
+      const outcomeRec = frame.outcome as unknown as Record<string, unknown>
       const dropTransient = frame.outcome.kind === 'abandoned' || frame.outcome.eventType === 'assistant/attempt'
+      const rawOutcomeErr = 'error' in outcomeRec ? outcomeRec.error : undefined
       if (acc !== undefined) {
         const telemetryEntry = getOrCreateStepTelemetry(String(agent.session.id), acc.turn, acc.step)
+        if (rawOutcomeErr !== undefined) {
+          const errMeta = extractErrorMeta(rawOutcomeErr)
+          if (errMeta.message.length > 0) {
+            recordTurnErrorNotice(errMeta.message, Date.now(), {
+              turn: acc.turn,
+              step: acc.step,
+              ...(errMeta.code !== undefined ? { code: errMeta.code } : {}),
+              ...(errMeta.status !== undefined ? { status: errMeta.status } : {}),
+              ...(errMeta.retryAfterMs !== undefined ? { retryAfterMs: errMeta.retryAfterMs } : {}),
+            })
+          }
+        }
         if (dropTransient) {
           telemetryEntry.firstTokenAt = undefined
           telemetryEntry.streamedAt = undefined
           telemetryEntry.usage = undefined
+          telemetryEntry.abandoned = true
         } else if (telemetryEntry.streamedAt === undefined) {
           telemetryEntry.streamedAt = Date.now()
+          telemetryEntry.retry = undefined
         }
         bumpMutationSeq()
       }
@@ -2138,14 +2429,23 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       req.signal?.addEventListener('abort', onAbort, { once: true })
       const display = req.displayReason as Record<string, string | undefined> | undefined
       const reason = (state.locale === 'zh-CN' ? display?.['zh-CN'] ?? display?.zh : undefined) ?? req.displayReason?.en ?? req.reason
+      const sessionId = String(req.agent?.session?.id ?? state.sessionId)
       const item: PendingApprovalItem = {
         id, toolName: req.toolName, resolve: settle,
+        ...(sessionId.length > 0 ? { sessionId } : {}),
         ...(req.callId !== undefined ? { callId: req.callId } : {}), ...(reason !== undefined ? { reason } : {}),
       }
       approvalMap.set(id, item)
       l1QueueOrder = [...l1QueueOrder, { kind: 'approval', id, item }]
       syncL1QueueState()
     })
+  }
+  const onApprovalRequest = (req: ApprovalRequest, next?: () => Promise<ApprovalOutcome>): Promise<ApprovalOutcome> => {
+    if (seenApprovalRequests.has(req)) {
+      return typeof next === 'function' ? next() : Promise.resolve('unavailable')
+    }
+    seenApprovalRequests.add(req)
+    return handleApprovalRequest(req)
   }
 
   const handleUserQuestionRequest = (req: AskUserQuestionRequest): Promise<AskUserQuestionAnswer> => {
@@ -2193,8 +2493,8 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
   }
   const bindHandle = async (handle: AgentHandle): Promise<void> => {
     clearProjectionSyncTimer()
-    activeHandle = handle; lastAppliedSeq = -1; inspectedChildLastSeq = -1; hasOpenSessionTurn = false; lastTurnErrorNotice = null
-    activeStreams.clear(); submittedModes.clear(); workflowRunsById.clear(); workflowDedupByRunId.clear()
+    activeHandle = handle; lastAppliedSeq = -1; inspectedChildLastSeq = -1; hasOpenSessionTurn = false; lastTurnErrorNotice = null; lastTurnError = null
+    activeStreams.clear(); submittedModes.clear(); claimedMessageIds.clear(); workflowRunsById.clear(); workflowDedupByRunId.clear()
     ownedWorkflowRunIds.clear(); pendingWorkflowRunIds.clear(); foreignWorkflowRunIds.clear()
     seenSkillNotices.clear(); seenCompactionIds.clear(); feedbackByMessageId.clear()
     hostServices.clearStagedAttachments()
@@ -2258,6 +2558,12 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
             flushLiveProjectionSync(agent)
           }
         }),
+        onDynamicCtxEvent('approval/request', (req: unknown, next?: unknown) =>
+          onApprovalRequest(
+            req as ApprovalRequest,
+            typeof next === 'function' ? (next as () => Promise<ApprovalOutcome>) : undefined,
+          ),
+        ),
       )
     }
     if (agent.ctx !== undefined && typeof agent.ctx.on === 'function') {
@@ -2277,17 +2583,66 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         }),
         agent.ctx.on('agent/assistant-stream', ({ frame }) => { if (state.inspectingSubagentId === null) handleStreamFrame(agent, frame) }),
         agent.ctx.on('agent/error', ({ error }) => {
-          recordTurnErrorNotice(errorMessageText(error))
+          const errMeta = extractErrorMeta(error)
+          recordTurnErrorNotice(errMeta.message, Date.now(), {
+            ...(errMeta.code !== undefined ? { code: errMeta.code } : {}),
+            ...(errMeta.status !== undefined ? { status: errMeta.status } : {}),
+            ...(errMeta.retryAfterMs !== undefined ? { retryAfterMs: errMeta.retryAfterMs } : {}),
+          })
         }),
         onDynamicAgentEvent('turn/error', (payload) => {
           const errObj = isPlainRecord(payload) && 'error' in payload ? payload.error : payload
-          recordTurnErrorNotice(errorMessageText(errObj))
+          const errMeta = extractErrorMeta(errObj)
+          const errTurn = isPlainRecord(payload) && typeof payload.turn === 'number' ? payload.turn : undefined
+          const errStep = isPlainRecord(payload) && typeof payload.step === 'number' ? payload.step : undefined
+          recordTurnErrorNotice(errMeta.message, Date.now(), {
+            ...(errTurn !== undefined ? { turn: errTurn } : {}),
+            ...(errStep !== undefined ? { step: errStep } : {}),
+            ...(errMeta.code !== undefined ? { code: errMeta.code } : {}),
+            ...(errMeta.status !== undefined ? { status: errMeta.status } : {}),
+            ...(errMeta.retryAfterMs !== undefined ? { retryAfterMs: errMeta.retryAfterMs } : {}),
+          })
+        }),
+        onDynamicAgentEvent('agent/request-error', (payload) => {
+          if (!isPlainRecord(payload)) return
+          const errTurn = typeof payload.turn === 'number' ? payload.turn : state.activeTurn
+          const errStep = typeof payload.step === 'number' ? payload.step : state.activeStep
+          const errObj = 'error' in payload ? payload.error : payload
+          const errMeta = extractErrorMeta(errObj)
+          const entry = getOrCreateStepTelemetry(String(agent.session.id), errTurn, Math.max(1, errStep))
+          const friendly = formatFriendlyBridgeError(errMeta.message, {
+            ...(errMeta.code !== undefined ? { code: errMeta.code } : {}),
+            ...(errMeta.status !== undefined ? { status: errMeta.status } : {}),
+            ...(errMeta.retryAfterMs !== undefined ? { retryAfterMs: errMeta.retryAfterMs } : {}),
+          })
+          entry.error = {
+            turn: errTurn,
+            step: Math.max(1, errStep),
+            ...(friendly.code !== undefined ? { code: friendly.code } : {}),
+            ...(friendly.status !== undefined ? { status: friendly.status } : {}),
+            ...(friendly.retryAfterMs !== undefined ? { retryAfterMs: friendly.retryAfterMs } : {}),
+            type: friendly.type,
+            message: friendly.message,
+            timestamp: Date.now(),
+          }
+          bumpMutationSeq()
+        }),
+        onDynamicAgentEvent('agent/inbox/claimed', (payload) => {
+          if (isPlainRecord(payload) && isPlainRecord(payload.message) && typeof payload.message.id === 'string') {
+            claimedMessageIds.add(payload.message.id)
+            bumpMutationSeq()
+          }
         }),
         agent.ctx.on('agent/inbox/discarded', ({ message }) => {
           const targetId = `user-${message.id}`
           mutateTranscript(items => items.filter(it => !(it.kind === 'user' && it.id === targetId && it.seq === undefined)))
         }),
-        agent.ctx.on('approval/request', req => handleApprovalRequest(req)),
+        onDynamicAgentEvent('approval/request', (req: unknown, next?: unknown) =>
+          onApprovalRequest(
+            req as ApprovalRequest,
+            typeof next === 'function' ? (next as () => Promise<ApprovalOutcome>) : undefined,
+          ),
+        ),
         agent.ctx.on('user-questions/request', req => handleUserQuestionRequest(req)),
       )
     }
@@ -3157,7 +3512,12 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       }
       bumpMutationSeq()
     } catch (error) {
-      recordTurnErrorNotice(errorMessageText(error))
+      const errMeta = extractErrorMeta(error)
+      recordTurnErrorNotice(errMeta.message, Date.now(), {
+        ...(errMeta.code !== undefined ? { code: errMeta.code } : {}),
+        ...(errMeta.status !== undefined ? { status: errMeta.status } : {}),
+        ...(errMeta.retryAfterMs !== undefined ? { retryAfterMs: errMeta.retryAfterMs } : {}),
+      })
     }
   }
 
@@ -3862,11 +4222,42 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       }
       scheduledAgentHandles.clear()
     },
+    cancelQueuedPrompt(dshMessageId: string): boolean {
+      const inbox = activeHandle?.agent.inbox
+      if (inbox === undefined || dshMessageId.length === 0) return false
+      const removed = safeTry(() => inbox.remove(dshMessageId as UserMessage['id']), false)
+      if (removed) {
+        submittedModes.delete(dshMessageId)
+        const targetId = `user-${dshMessageId}`
+        mutateTranscript(items => items.filter(it => !(it.kind === 'user' && it.id === targetId && it.seq === undefined)))
+        bumpMutationSeq()
+      }
+      return removed
+    },
+    promoteQueuedPromptToSteer(dshMessageId: string): boolean {
+      const inbox = activeHandle?.agent.inbox
+      if (inbox === undefined || dshMessageId.length === 0) return false
+      const match = inbox.nextTurn.find(m => String(m.id) === dshMessageId)
+      if (match === undefined) return false
+      const removed = safeTry(() => inbox.remove(match.id), false)
+      if (!removed) return false
+      safeTry(() => {
+        inbox.prepend('next-step', match)
+      }, undefined)
+      submittedModes.set(match.id, 'steer')
+      const targetId = `user-${match.id}`
+      mutateTranscript(items => items.map(it => (it.kind === 'user' && it.id === targetId ? { ...it, mode: 'steer' } : it)))
+      bumpMutationSeq()
+      return true
+    },
   }
   BRIDGE_TELEMETRY.set(bridgeInstance, {
     getSessionId: () => String(state.inspectingSubagentId ?? activeHandle?.agent.session.id ?? state.sessionId),
     getMutationSeq: () => mutationSeq,
     stepTelemetryByKey,
+    getLastTurnError: () => lastTurnError ?? undefined,
+    isMessageClaimed: (dshMessageId: string) => claimedMessageIds.has(dshMessageId),
+    getClaimedMessageIds: () => claimedMessageIds,
   })
   return bridgeInstance
 }

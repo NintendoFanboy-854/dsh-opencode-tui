@@ -110,9 +110,21 @@ const LOCAL_UI_DIALOG_AND_SYNONYMS: ReadonlySet<string> = new Set([
   'help', 'keybinds', 'shortcuts', '帮助',
   'clear', 'new', '清屏', '新建',
   'exit', 'quit', 'q', '退出',
-  'settings', 'config', '设置',
-  'update', '更新',
+  'settings', 'config', 'dsh-settings', '设置',
+  'plugin-update', '插件更新',
   'upstream-sync', '上游同步',
+  'plugins', 'market', '市场',
+  'permission', '权限',
+  'preset', 'presets', '预设',
+  'team', '团队',
+  'schedule', 'schedules', '定时',
+  'import', '导入',
+  'rate', 'feedback', '反馈',
+  'images', 'media', 'gallery', '图片',
+  'balance', '余额',
+  'files', '文件',
+  'deepseek', '官方工具', 'ocr', '文字识别', 'tts', '语音合成', 'asr', '语音识别', 'fim', '代码补全',
+  'search', '搜索', 'fetch', '抓取',
 ])
 
 const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {

@@ -52,6 +52,7 @@ export interface DshAdapterSharedContext {
     toFormId(dshId: string): string
     fromFormId(openCodeId: string): string
   }
+  resolveToolStepMessageId?: (dshSessionId: string, callId?: string, turn?: number, step?: number) => string | undefined
 }
 
 export function jsonResponse(data: unknown, init?: ResponseInit): Response {

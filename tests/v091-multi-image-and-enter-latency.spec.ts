@@ -1515,10 +1515,11 @@ describe('v0.9.1 Suite 3 — Single-Step Real tok/s & Context Occupancy Regressi
 
         // Assert upstream sidebar contextUsage is exact 68,400 Token (7%, never 1,726,865 / 165%!)
         const measuredContext = contextUsage(wireMessages, wireModels)
-        expect(measuredContext).toEqual({
+        expect(measuredContext).toMatchObject({
           tokens: 68_400,
           percent: 7,
         })
+        expect(typeof measuredContext?.cacheHitPercent).toBe('number')
 
         // Verify fallback buildTokensFromBridge when a step has NO per-step telemetry usage:
         // emits output: 0, reasoning: 0 and single-step context (never cumulative 1,726,865 or 19,554!)

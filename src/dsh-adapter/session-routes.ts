@@ -20,8 +20,10 @@ import {
   tryParseRawArgs,
 } from '../bridge/adaptive-schema.ts'
 import {
+  isBridgeMessageClaimed,
   readBridgeMutationSeq,
   readBridgeStepTelemetry,
+  readBridgeTurnError,
 } from '../bridge/cordis-store.ts'
 import {
   classifyToolSemantics,
@@ -134,6 +136,10 @@ interface StepStreamTracker {
   >
   tokens?: TokenUsageWire
   finish?: string
+  error?: { readonly type: string; readonly message: string; readonly retryAfterMs?: number }
+  retry?: { readonly attempt: number; readonly at: number; readonly error: { readonly type: string; readonly message: string } }
+  retryEmittedAttempt?: number
+  abandoned?: boolean
   dshMessageId?: string
   seq?: number
 }
@@ -148,6 +154,8 @@ interface PendingPromptAdmission {
   readonly metadata?: Record<string, unknown>
   readonly createdAt: number
   matchedDshItemId?: string
+  dshMessageId?: string
+  delivered?: boolean
 }
 
 interface SessionLedger {
@@ -706,6 +714,14 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     const existing = ledger.messageById.get(id)
     if (existing) {
       Object.assign(existing, msg)
+      if (msg.type === 'assistant' || msg.role === 'assistant') {
+        if ('retry' in existing && msg.retry === undefined) {
+          delete existing.retry
+        }
+        if ('error' in existing && msg.error === undefined) {
+          delete existing.error
+        }
+      }
     } else {
       ledger.messages.push(msg)
       ledger.messageById.set(id, msg)
@@ -788,6 +804,8 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       model: step.model,
       content,
       ...(step.finish ? { finish: step.finish } : {}),
+      ...(step.error ? { error: step.error } : {}),
+      ...(step.retry ? { retry: step.retry } : {}),
       cost: 0,
       ...(step.tokens ? { tokens: step.tokens } : {}),
       time: {
@@ -1085,6 +1103,30 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       if (telemetry.streamedAt !== undefined && telemetry.streamedAt > 0 && tracker.streamedAt === undefined) {
         tracker.streamedAt = telemetry.streamedAt
       }
+      if (telemetry.abandoned === true) {
+        tracker.abandoned = true
+      } else if (telemetry.abandoned === false) {
+        tracker.abandoned = false
+      }
+      if (telemetry.error !== undefined && tracker.error === undefined) {
+        tracker.error = {
+          type: telemetry.error.type,
+          message: telemetry.error.message,
+          ...(telemetry.error.retryAfterMs !== undefined ? { retryAfterMs: telemetry.error.retryAfterMs } : {}),
+        }
+      }
+      if (telemetry.retry !== undefined && !tracker.endedEmitted && tracker.firstTokenAt === undefined) {
+        tracker.retry = {
+          attempt: telemetry.retry.attempt,
+          at: telemetry.retry.at,
+          error: {
+            type: telemetry.retry.type,
+            message: telemetry.retry.message,
+          },
+        }
+      } else if (telemetry.retry === undefined || tracker.firstTokenAt !== undefined || tracker.endedEmitted) {
+        tracker.retry = undefined
+      }
       if (telemetry.usage) {
         tracker.tokens = {
           input: telemetry.usage.input,
@@ -1302,10 +1344,23 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
           if (matchedAdmission) {
             matchedAdmission.matchedDshItemId = item.id
+            if (item.messageId) matchedAdmission.dshMessageId = item.messageId
             msgId = matchedAdmission.inboxID
             ledger.userItemToMsgId.set(item.id, msgId)
             if (item.seq !== undefined) {
               ledger.messageSeqById.set(msgId, item.seq)
+            }
+            const dshMsgId = matchedAdmission.dshMessageId ?? item.messageId
+            const claimed = item.seq !== undefined || (dshMsgId !== undefined && isBridgeMessageClaimed(shared.bridge, dshMsgId))
+            if (claimed && !matchedAdmission.delivered && ledger.inbox.has(matchedAdmission.inboxID)) {
+              matchedAdmission.delivered = true
+              ledger.inbox.delete(matchedAdmission.inboxID)
+              if (emitEvents) {
+                emitSse('session.inbox.delivered', {
+                  sessionID: wireSessionId,
+                  inboxID: matchedAdmission.inboxID,
+                })
+              }
             }
           } else {
             if (!emitEvents && item.mode !== 'steer' && ledger.messages.length > 0) {
@@ -1734,11 +1789,17 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         }
         const syntheticEvtId = mintEventId()
         const syntheticMsgId = messageIdFromEventId(syntheticEvtId)
+        const syntheticMetadata = {
+          source: item.level === 'error' ? 'shell' : 'notice',
+          state: item.level === 'error' ? 'error' : 'completed',
+        }
         ledger.noticeItemToMsgId.set(item.id, syntheticMsgId)
         upsertLedgerMessage(ledger, {
           id: syntheticMsgId,
           type: 'synthetic',
           text: item.text,
+          description: item.text,
+          metadata: syntheticMetadata,
           time: { created: item.timestamp || Date.now() },
         })
         if (emitEvents) {
@@ -1747,6 +1808,8 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             {
               sessionID: wireSessionId,
               text: item.text,
+              description: item.text,
+              metadata: syntheticMetadata,
             },
             syntheticEvtId,
           )
@@ -1764,10 +1827,121 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       }
     }
 
-    // Finalize any steps whose assistant message is no longer streaming and whose tools have all settled
+    const turnError = readBridgeTurnError(shared.bridge)
+    const wasActiveTurnInterrupted = st.transcript.some(
+      it => it?.kind === 'assistant' && it.turn === st.activeTurn && it.interrupted === true,
+    )
+
+    // Pre-first-token retry/error projection: synthesize a StepStreamTracker when the active step
+    // enters retry or fails before any assistant/tool item enters the transcript ring buffer.
+    let createdSyntheticTracker = false
+    if (bridgeRunning && st.activeTurn >= 0) {
+      const activeStep = st.activeStep > 0 ? st.activeStep : 1
+      const activeStepKey = `turn:${st.activeTurn}:step:${activeStep}`
+      if (!ledger.stepsByKey.has(activeStepKey)) {
+        const activeTelemetry = readBridgeStepTelemetry(shared.bridge, st.activeTurn, activeStep)
+        if (activeTelemetry?.retry !== undefined || activeTelemetry?.error !== undefined) {
+          ensureStepTracker(st.activeTurn, activeStep)
+          createdSyntheticTracker = true
+        }
+      }
+    } else if (
+      !bridgeRunning
+      && !wasActiveTurnInterrupted
+      && turnError !== undefined
+      && (turnError.turn === st.activeTurn || maxStepTurn < turnError.turn)
+    ) {
+      const errStep = turnError.step !== undefined && turnError.step > 0
+        ? turnError.step
+        : (st.activeStep > 0 ? st.activeStep : 1)
+      const errStepKey = `turn:${turnError.turn}:step:${errStep}`
+      if (!ledger.stepsByKey.has(errStepKey)) {
+        const syntheticTracker = ensureStepTracker(turnError.turn, errStep)
+        if (syntheticTracker.error === undefined) {
+          syntheticTracker.error = {
+            type: turnError.type,
+            message: turnError.message,
+            ...(turnError.retryAfterMs !== undefined ? { retryAfterMs: turnError.retryAfterMs } : {}),
+          }
+        }
+        createdSyntheticTracker = true
+      }
+    }
+    if (createdSyntheticTracker) {
+      maxStepTurn = -1
+      maxStepNum = -1
+      for (const tr of ledger.stepsByKey.values()) {
+        if (tr.turn > maxStepTurn || (tr.turn === maxStepTurn && tr.step > maxStepNum)) {
+          maxStepTurn = tr.turn
+          maxStepNum = tr.step
+        }
+      }
+    }
+
+    const activeTurnMatchesError = turnError !== undefined
+      && (!bridgeRunning || turnError.turn === st.activeTurn || turnError.turn === maxStepTurn)
+    let lastFailedStepError: { readonly type: string; readonly message: string; readonly retryAfterMs?: number } | undefined
+
+    // Emit retry notifications for active unended steps
     for (const tracker of ledger.stepsByKey.values()) {
       if (tracker.endedEmitted) continue
+      syncTrackerTelemetryFromBridge(tracker)
+      if (
+        tracker.retry !== undefined
+        && tracker.retryEmittedAttempt !== tracker.retry.attempt
+        && !tracker.firstTokenEmitted
+      ) {
+        tracker.retryEmittedAttempt = tracker.retry.attempt
+        if (!tracker.startedEmitted) {
+          tracker.startedEmitted = true
+          upsertLedgerMessage(ledger, buildAssistantMessageObject(tracker), tracker.seq)
+          if (emitEvents) {
+            emitSse(
+              'session.step.started',
+              {
+                sessionID: wireSessionId,
+                assistantMessageID: tracker.assistantMessageID,
+                agent: tracker.agent,
+                model: tracker.model,
+                started: tracker.startedAt,
+              },
+              undefined,
+              tracker.startedAt,
+            )
+          }
+        } else {
+          upsertLedgerMessage(ledger, buildAssistantMessageObject(tracker), tracker.seq)
+        }
+        if (emitEvents) {
+          emitSse('session.retry.scheduled', {
+            sessionID: wireSessionId,
+            assistantMessageID: tracker.assistantMessageID,
+            attempt: tracker.retry.attempt,
+            at: tracker.retry.at,
+            error: tracker.retry.error,
+          })
+        }
+      }
+    }
+
+    // Finalize any steps whose assistant message is no longer streaming and whose tools have all settled
+    for (const tracker of ledger.stepsByKey.values()) {
+      if (tracker.endedEmitted) {
+        if (tracker.error && tracker.turn === maxStepTurn && tracker.step === maxStepNum) {
+          lastFailedStepError = tracker.error
+        }
+        continue
+      }
       const assistantStillStreaming = streamingStepKeys.has(tracker.stepKey)
+      // A6: Force-settle stale active tool trackers evicted from the 500-item ring buffer when turn moved on or stopped
+      if (!bridgeRunning || tracker.turn < st.activeTurn) {
+        for (const t of tracker.tools.values()) {
+          if (t.terminalStatus === undefined) {
+            t.terminalStatus = 'completed'
+            t.completedAt = t.completedAt ?? Date.now()
+          }
+        }
+      }
       let toolsStillActive = false
       for (const t of tracker.tools.values()) {
         if (t.terminalStatus === undefined) {
@@ -1781,6 +1955,32 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
       if (!assistantStillStreaming && !toolsStillActive && (!bridgeRunning || newerStepExists)) {
         syncTrackerTelemetryFromBridge(tracker)
+        const isLatestStep = tracker.turn === maxStepTurn && tracker.step === maxStepNum
+        const stepError = tracker.error ?? (
+          !bridgeRunning
+          && activeTurnMatchesError
+          && turnError !== undefined
+          && isLatestStep
+          && (tracker.abandoned || (tracker.textContent.length === 0 && tracker.tools.size === 0))
+            ? {
+              type: turnError.type,
+              message: turnError.message,
+              ...(turnError.retryAfterMs !== undefined ? { retryAfterMs: turnError.retryAfterMs } : {}),
+            }
+            : undefined
+        )
+        const isEmptyAbandoned = tracker.abandoned === true
+          && !tracker.textStarted
+          && !tracker.reasoningStarted
+          && tracker.tools.size === 0
+          && stepError === undefined
+
+        if (isEmptyAbandoned) {
+          tracker.endedEmitted = true
+          tracker.retry = undefined
+          continue
+        }
+
         if (!tracker.firstTokenEmitted && tracker.firstTokenAt !== undefined) {
           tracker.firstTokenEmitted = true
           if (emitEvents) {
@@ -1818,7 +2018,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             })
           }
         }
-        if (!tracker.streamedEmitted) {
+        if (!tracker.streamedEmitted && stepError === undefined) {
           tracker.streamedAt = tracker.streamedAt ?? Date.now()
           tracker.streamedEmitted = true
           if (emitEvents) {
@@ -1841,31 +2041,71 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         }
         tracker.completedAt = tracker.completedAt ?? (emitEvents ? Date.now() : latestToolCompletedAt)
         tracker.endedEmitted = true
-        tracker.finish = tracker.tools.size > 0 && !tracker.textStarted ? 'tool-calls' : 'stop'
+        tracker.retry = undefined
         const stepTokens = tracker.tokens ?? buildTokensFromBridge(shared)
         tracker.tokens = stepTokens
         ledger.tokens = stepTokens
         ledger.updatedAt = tracker.completedAt
-        upsertLedgerMessage(ledger, buildAssistantMessageObject(tracker), tracker.seq)
 
-        if (emitEvents) {
-          emitSse(
-            'session.step.ended',
-            {
+        if (stepError !== undefined) {
+          tracker.error = stepError
+          tracker.finish = 'error'
+          if (isLatestStep) lastFailedStepError = stepError
+          upsertLedgerMessage(ledger, buildAssistantMessageObject(tracker), tracker.seq)
+          if (emitEvents) {
+            emitSse(
+              'session.step.failed',
+              {
+                sessionID: wireSessionId,
+                assistantMessageID: tracker.assistantMessageID,
+                finish: 'error',
+                error: stepError,
+                cost: 0,
+                tokens: stepTokens,
+              },
+              undefined,
+              tracker.completedAt,
+            )
+          }
+        } else {
+          tracker.finish = tracker.tools.size > 0 && !tracker.textStarted ? 'tool-calls' : 'stop'
+          upsertLedgerMessage(ledger, buildAssistantMessageObject(tracker), tracker.seq)
+          if (emitEvents) {
+            emitSse(
+              'session.step.ended',
+              {
+                sessionID: wireSessionId,
+                assistantMessageID: tracker.assistantMessageID,
+                finish: tracker.finish,
+                cost: 0,
+                tokens: stepTokens,
+              },
+              undefined,
+              tracker.completedAt,
+            )
+            emitSse('session.usage.updated', {
               sessionID: wireSessionId,
-              assistantMessageID: tracker.assistantMessageID,
-              finish: tracker.finish,
               cost: 0,
               tokens: stepTokens,
-            },
-            undefined,
-            tracker.completedAt,
-          )
-          emitSse('session.usage.updated', {
-            sessionID: wireSessionId,
-            cost: 0,
-            tokens: stepTokens,
-          })
+            })
+          }
+        }
+      }
+    }
+
+    if (!bridgeRunning) {
+      // Drain any remaining pending inbox items when the turn finishes and agent returns idle
+      if (ledger.inbox.size > 0) {
+        for (const [pendingId] of [...ledger.inbox.entries()]) {
+          ledger.inbox.delete(pendingId)
+          const adm = ledger.pendingAdmissions.find(a => a.inboxID === pendingId)
+          if (adm) adm.delivered = true
+          if (emitEvents) {
+            emitSse('session.inbox.delivered', {
+              sessionID: wireSessionId,
+              inboxID: pendingId,
+            })
+          }
         }
       }
     }
@@ -1877,7 +2117,14 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       const wasInterrupted = st.transcript.some(
         it => it?.kind === 'assistant' && it.turn === st.activeTurn && it.interrupted === true,
       )
-      ledger.outcome = wasInterrupted ? 'interrupted' : 'succeeded'
+      const effectiveTurnError = !wasInterrupted && activeTurnMatchesError && turnError !== undefined
+        ? (lastFailedStepError ?? {
+          type: turnError.type,
+          message: turnError.message,
+          ...(turnError.retryAfterMs !== undefined ? { retryAfterMs: turnError.retryAfterMs } : {}),
+        })
+        : undefined
+      ledger.outcome = wasInterrupted ? 'interrupted' : (effectiveTurnError !== undefined ? 'failed' : 'succeeded')
       if (emitEvents) {
         if (wasInterrupted) {
           const { id: evtId, created } = emitSse('session.execution.interrupted', {
@@ -1888,6 +2135,18 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             id: messageIdFromEventId(evtId),
             type: 'idle',
             outcome: 'interrupted',
+            time: { created },
+          })
+        } else if (effectiveTurnError !== undefined) {
+          const { id: evtId, created } = emitSse('session.execution.failed', {
+            sessionID: wireSessionId,
+            error: effectiveTurnError,
+          })
+          upsertLedgerMessage(ledger, {
+            id: messageIdFromEventId(evtId),
+            type: 'idle',
+            outcome: 'failed',
+            error: effectiveTurnError,
             time: { created },
           })
         } else {
@@ -1914,11 +2173,12 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           : (typeof tailTime.streamed === 'number'
             ? tailTime.streamed
             : (typeof tailTime.created === 'number' ? tailTime.created : Date.now()))
-        ledger.outcome = wasInterrupted ? 'interrupted' : 'succeeded'
+        ledger.outcome = wasInterrupted ? 'interrupted' : (lastFailedStepError !== undefined ? 'failed' : 'succeeded')
         upsertLedgerMessage(ledger, {
           id: messageIdFromEventId(mintEventId()),
           type: 'idle',
           outcome: ledger.outcome,
+          ...(lastFailedStepError !== undefined ? { error: lastFailedStepError } : {}),
           time: { created: idleTs },
         })
       }
@@ -2460,7 +2720,31 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           cacheRead: Math.max(0, Math.trunc(meter?.usage?.cacheReadTokens ?? ledger.tokens.cache.read)),
           cacheWrite: Math.max(0, Math.trunc(meter?.usage?.cacheWriteTokens ?? ledger.tokens.cache.write)),
         },
-        misses: 0,
+        misses: (() => {
+          let misses = 0
+          let prevCacheRead: number | undefined
+          let prevModelKey: string | undefined
+          for (const msg of ledger.messages) {
+            if (msg.type !== 'assistant') continue
+            const toks = isPlainRecord(msg.tokens) ? msg.tokens : undefined
+            if (!toks) continue
+            const inp = typeof toks.input === 'number' && Number.isFinite(toks.input) ? toks.input : 0
+            const cache = isPlainRecord(toks.cache) ? toks.cache : undefined
+            const read = typeof cache?.read === 'number' && Number.isFinite(cache.read) ? cache.read : 0
+            const modelRec = isPlainRecord(msg.model) ? msg.model : undefined
+            const modelKey = `${String(modelRec?.providerID ?? '')}:${String(modelRec?.id ?? '')}`
+            if (inp > 0 && read === 0) {
+              misses += 1
+            } else if (prevCacheRead !== undefined && prevModelKey === modelKey && read < prevCacheRead) {
+              misses += 1
+            }
+            if (inp > 0 || read > 0) {
+              prevCacheRead = read
+              prevModelKey = modelKey
+            }
+          }
+          return misses
+        })(),
       },
       media: { count: 0, bytes: 0 },
       prompt: {
@@ -3812,11 +4096,16 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         })
       }
 
-      ledger.inbox.delete(inboxID)
-      emitSse('session.inbox.delivered', {
-        sessionID: wireSessionId,
-        inboxID,
-      })
+      const isBusyQueue = shared.bridge.state.agentStatus === 'running' && delivery === 'queue'
+      if (!isBusyQueue) {
+        ledger.inbox.delete(inboxID)
+        const adm = ledger.pendingAdmissions.find(a => a.inboxID === inboxID)
+        if (adm) adm.delivered = true
+        emitSse('session.inbox.delivered', {
+          sessionID: wireSessionId,
+          inboxID,
+        })
+      }
 
       const dshMode: 'followup' | 'steer' = delivery === 'steer' && shared.bridge.state.agentStatus === 'running'
         ? 'steer'
@@ -4397,12 +4686,18 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     if (segments[1] === 'inbox' && segments.length === 3) {
       const inboxID = segments[2] ?? ''
       const ledger = ensureLedger(wireSessionId, dshSessionId)
+      const matchedAdm = ledger.pendingAdmissions.find(a => a.inboxID === inboxID)
+      const dshMsgId = matchedAdm?.dshMessageId
+        ?? (matchedAdm?.matchedDshItemId?.startsWith('user-') ? matchedAdm.matchedDshItemId.slice(5) : undefined)
       if (method === 'PATCH') {
         const body = await readJsonBody(request)
         const delivery: 'steer' | 'queue' = body.delivery === 'queue' ? 'queue' : 'steer'
         const existing = ledger.inbox.get(inboxID)
         if (existing) {
           ledger.inbox.set(inboxID, { ...existing, delivery })
+        }
+        if (delivery === 'steer' && dshMsgId !== undefined) {
+          shared.bridge.promoteQueuedPromptToSteer?.(dshMsgId)
         }
         emitSse('session.inbox.delivery.changed', {
           sessionID: wireSessionId,
@@ -4412,6 +4707,9 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         return empty204()
       }
       if (method === 'DELETE') {
+        if (dshMsgId !== undefined) {
+          shared.bridge.cancelQueuedPrompt?.(dshMsgId)
+        }
         ledger.inbox.delete(inboxID)
         emitSse('session.inbox.cancelled', {
           sessionID: wireSessionId,
@@ -4687,8 +4985,11 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         void st.reasoningEffort
         void st.collaborationMode
         void st.sessionTitle
-        void st.transcript.length
-        for (const item of st.transcript) {
+        const transcriptLen = st.transcript.length
+        void transcriptLen
+        const scanStart = transcriptLen > 64 ? transcriptLen - 64 : 0
+        for (let i = scanStart; i < transcriptLen; i += 1) {
+          const item = st.transcript[i]
           if (!item) continue
           if (item.kind === 'user') {
             void item.text
@@ -4701,12 +5002,15 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             void item.tokenTotal
             void item.images?.length
           } else if (item.kind === 'tool') {
-            void item.card.status
-            void item.card.rawArguments
+            const status = item.card.status
+            void status
+            if (status !== 'completed' && status !== 'error') {
+              void item.card.rawArguments
+            }
             void item.card.fallbackText
             void item.card.errorReason
             void item.card.images?.length
-            if (item.card.images) {
+            if (item.card.images && item.card.images.length > 0 && i >= transcriptLen - 16) {
               for (const im of item.card.images) {
                 void im.hostPath
                 void im.pngBytes
@@ -4715,6 +5019,8 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             }
           } else if (item.kind === 'deliverables') {
             void item.files.length
+          } else if (item.kind === 'system-notice') {
+            void item.text
           }
         }
         void st.fleet?.subagents.length
@@ -4764,6 +5070,34 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       }
       stagedInlineFiles.clear()
     }
+  }
+
+  shared.resolveToolStepMessageId = (
+    dshSessionId: string,
+    callId?: string,
+    turn?: number,
+    step?: number,
+  ): string | undefined => {
+    const wireId = resolveWireSessionId(dshSessionId || shared.bridge.state.sessionId || 'default')
+    const ledger = ledgersByWireId.get(wireId)
+      ?? [...ledgersByWireId.values()].find(l => l.dshId === dshSessionId)
+    if (!ledger) return undefined
+    if (callId !== undefined && callId.length > 0) {
+      for (const tracker of ledger.stepsByKey.values()) {
+        if (tracker.tools.has(callId)) return tracker.assistantMessageID
+      }
+    }
+    if (turn !== undefined && step !== undefined) {
+      const exact = ledger.stepsByKey.get(`turn:${turn}:step:${step}`)
+      if (exact) return exact.assistantMessageID
+    }
+    let latest: StepStreamTracker | undefined
+    for (const tracker of ledger.stepsByKey.values()) {
+      if (!latest || tracker.turn > latest.turn || (tracker.turn === latest.turn && tracker.step >= latest.step)) {
+        latest = tracker
+      }
+    }
+    return latest?.assistantMessageID
   }
 
   return {

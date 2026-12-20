@@ -26,6 +26,7 @@ import { run as runUpstreamTui } from '../upstream/tui/app.tsx'
 import type * as UpstreamConfig from '../upstream/tui/config/index.tsx'
 import { createAuthRoutes } from './auth-routes.ts'
 import { createCatalogRoutes } from './catalog-routes.ts'
+import { createDeepSeekApiRoutes } from './deepseek-api-routes.ts'
 import { createDshSseBus, type ExtendedDshSseBus } from './event-bus.ts'
 import { createFleetRoutes } from './fleet-routes.ts'
 import { createDshIdCodec } from './id-codec.ts'
@@ -49,6 +50,7 @@ export * from './id-codec.ts'
 export * from './event-bus.ts'
 export * from './media-store.ts'
 export * from './router.ts'
+export * from './deepseek-api-routes.ts'
 export * from './plugins/index.ts'
 
 export interface CreateDshOpenCodeAdapterOptions {
@@ -106,7 +108,7 @@ const PACKAGE_RUNTIME_VERSION: string = (() => {
       // Try next candidate path across bundled dist/index.js and source tree.
     }
   }
-  return '0.9.3'
+  return '0.9.4'
 })()
 
 function createFallbackCordisContext(): Context {
@@ -379,11 +381,13 @@ export function createDshOpenCodeAdapter(options: CreateDshOpenCodeAdapterOption
   const session = createSessionRoutes(shared)
   const interaction = createInteractionRoutes(shared)
   const fleet = createFleetRoutes(shared)
+  const deepseek = createDeepSeekApiRoutes(shared)
   const auth = createAuthRoutes(shared)
 
   const handlers: readonly RouteHandler[] = [
     interaction.handler,
     fleet.handler,
+    deepseek.handler,
     auth.handler,
     catalog,
     session.handler,
@@ -395,6 +399,7 @@ export function createDshOpenCodeAdapter(options: CreateDshOpenCodeAdapterOption
   const unsubSession = session.attachBridgeSync()
   const unsubInteraction = interaction.attachInteractionSync()
   const unsubFleet = fleet.attachFleetSync()
+  const unsubDeepSeekTools = deepseek.attachDeepSeekTools()
   const unsubAuth = auth.attachAuthSync()
 
   // Keep DshFeaturesPlugin (`DshSidebarSection` + live dialogs) reactively synchronized whenever DSH fleet/state updates.
@@ -428,7 +433,7 @@ export function createDshOpenCodeAdapter(options: CreateDshOpenCodeAdapterOption
   const dispose = (): Promise<void> => {
     if (disposePromise) return disposePromise
     disposePromise = (async () => {
-      for (const unsub of [unsubPluginRefresh, unsubInteraction, unsubFleet, unsubAuth, unsubSession]) {
+      for (const unsub of [unsubPluginRefresh, unsubInteraction, unsubFleet, unsubDeepSeekTools, unsubAuth, unsubSession]) {
         try {
           unsub()
         } catch {
@@ -512,10 +517,20 @@ export async function mountUpstreamOpenCodeTui(
     ?? bridge.state.showReasoning
     ?? true
 
+  const rawPlainConfigRecord = plainConfig as Record<string, unknown>
+  const rawPlainDebug = isPlainRecord(rawPlainConfigRecord.debug) ? rawPlainConfigRecord.debug : undefined
+  const initialTurnTokens: boolean | 'verbose' =
+    rawPlainDebug?.turn_tokens === false || rawPlainConfigRecord.turn_tokens === false
+      ? false
+      : (rawPlainDebug?.turn_tokens === 'verbose' ? 'verbose' : true)
+
   let currentConfigInfo: UpstreamConfig.Info = {
     highlights: false,
     experimental: {
       rich_media: true,
+    },
+    debug: {
+      turn_tokens: initialTurnTokens,
     },
     theme: {
       name: initialThemeName,

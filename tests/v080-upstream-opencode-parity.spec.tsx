@@ -236,7 +236,7 @@ function TestTuiEnvironment(props: ParentProps<{ rootDir?: string }>) {
           worktree: REPO_ROOT,
         }}
       >
-        <TuiAppProvider value={{ name: 'dsh', version: '0.9.3', channel: 'stable' }}>
+        <TuiAppProvider value={{ name: 'dsh', version: '0.9.4', channel: 'stable' }}>
           <TuiTerminalEnvironmentProvider value={{ platform: 'linux' }}>
             <TuiStartupProvider value={{ skipInitialLoading: false }}>
               <ClipboardProvider value={{ read: async () => undefined, write: async () => {} }}>
@@ -1064,7 +1064,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       })
       await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('0.9.3') && f.includes('构建') && f.includes('DeepSeek Reasoner'),
+        (f) => f.includes('0.9.4') && f.includes('构建') && f.includes('DeepSeek Reasoner'),
         12_000,
       )
     }, 20_000)
@@ -1123,13 +1123,13 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       testSetup.resize(100, 30)
       const frame = await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('0.9.3'),
+        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('0.9.4'),
       )
       const sameLine = frame
         .split('\n')
         .some((line) => line.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && line.includes('▄▀▀▀ █▀▀▀ █▀▀▀ █ ▄▀'))
       expect(sameLine).toBe(true)
-      expect(frame).toContain('0.9.3')
+      expect(frame).toContain('0.9.4')
     })
 
     it('1.04 renders <Home /> Prompt placeholder and swaps to Shell mode on leading ! prefix', async () => {
@@ -1138,7 +1138,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
         testSetup,
         (f) =>
           f.includes('命令面板')
-          && f.includes('输入问题，@ 引用文件/图片，/ 调用命令'),
+          && f.includes('输入消息，@ 引用文件或图片，/ 调用命令'),
       )
       expect(initialFrame).not.toContain('输入终端命令')
       expect(initialFrame).toContain('DeepSeek Reasoner')
@@ -1288,7 +1288,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       )
       expect(sessionsFrame).toContain('Root engineering session')
       testSetup.mockInput.pressEscape()
-      await waitForRenderedFrame(testSetup, (f) => f.includes('0.9.3'))
+      await waitForRenderedFrame(testSetup, (f) => f.includes('0.9.4'))
     })
 
     it('1.11 opens @file mention Autocomplete popup from live filesystem catalog and inserts mention on Enter', async () => {

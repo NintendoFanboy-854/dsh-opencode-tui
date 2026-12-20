@@ -480,9 +480,9 @@ describe('v0.9.2 Suite 3 — DeepSeek Harness Dynamic Introspection (8+ Capabili
       expect(customSem.mutatesFiles).toBe(true)
       expect(customSem.isInspection).toBe(false)
 
-      // 9. Package version bumped cleanly to 0.9.3
+      // 9. Package version bumped cleanly to 0.9.4
       const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as { version: string }
-      expect(pkg.version).toBe('0.9.3')
+      expect(pkg.version).toBe('0.9.4')
     } finally {
       await adapter.dispose()
       await bridge.dispose()

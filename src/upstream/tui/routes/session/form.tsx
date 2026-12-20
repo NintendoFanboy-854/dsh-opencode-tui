@@ -190,8 +190,8 @@ export function FormPrompt(props: { form: FormWithLocation }) {
     const current = answerField()
     if (current?.type === "string") {
       if (current.placeholder) return current.placeholder
-      if (current.format === "email") return "name@example.com"
-      if (current.format === "uri") return "https://example.com"
+      if (current.format === "email") return "输入邮箱地址"
+      if (current.format === "uri") return "输入网址链接"
       if (current.format === "date") return "YYYY-MM-DD"
       if (current.format === "date-time") return "YYYY-MM-DDTHH:MM:SSZ"
     }

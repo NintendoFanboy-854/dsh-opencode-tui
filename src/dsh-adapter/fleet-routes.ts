@@ -1915,26 +1915,207 @@ export function createFleetRoutes(shared: DshAdapterSharedContext): {
     if (method === 'POST' && pathname === '/api/dsh/action') {
       return handleDshAction(request)
     }
+    type NormalizedSettingField = {
+      readonly key: string
+      readonly path: string[]
+      readonly type: 'boolean' | 'string' | 'number' | 'integer' | 'enum' | 'json'
+      readonly enum?: unknown[]
+      readonly description?: string
+      readonly default?: unknown
+      readonly current?: unknown
+      readonly isSecret?: boolean
+    }
+    const extractDescription = (meta: unknown): string | undefined => {
+      if (!isPlainRecord(meta)) return undefined
+      const desc = meta.description
+      if (typeof desc === 'string' && desc.trim().length > 0) return desc.trim()
+      if (isPlainRecord(desc)) {
+        const zh = desc['zh-CN'] ?? desc.zh ?? desc['zh-cn']
+        if (typeof zh === 'string' && zh.trim().length > 0) return zh.trim()
+        const en = desc.en ?? desc['en-US']
+        if (typeof en === 'string' && en.trim().length > 0) return en.trim()
+      }
+      return undefined
+    }
+    const classifySchemaNode = (
+      node: unknown,
+    ): { type: NormalizedSettingField['type']; enumVals?: unknown[]; description?: string; defaultVal?: unknown; jsonSchema: Record<string, unknown> } => {
+      if (!isPlainRecord(node)) return { type: 'json', jsonSchema: {} }
+      const rawType = typeof node.type === 'string' ? node.type : ''
+      const meta = isPlainRecord(node.meta) ? node.meta : undefined
+      const description = extractDescription(meta) ?? (typeof node.description === 'string' ? node.description : undefined)
+      const defaultVal = meta !== undefined && 'default' in meta ? meta.default : node.default
+
+      if (rawType === 'boolean') {
+        return { type: 'boolean', description, defaultVal, jsonSchema: { type: 'boolean', ...(description ? { description } : {}), ...(defaultVal !== undefined ? { default: defaultVal } : {}) } }
+      }
+      if (rawType === 'natural') {
+        return { type: 'integer', description, defaultVal, jsonSchema: { type: 'integer', ...(description ? { description } : {}), ...(defaultVal !== undefined ? { default: defaultVal } : {}) } }
+      }
+      if (rawType === 'number' || rawType === 'percent' || rawType === 'integer') {
+        const t = rawType === 'integer' ? 'integer' : 'number'
+        return { type: t, description, defaultVal, jsonSchema: { type: t, ...(description ? { description } : {}), ...(defaultVal !== undefined ? { default: defaultVal } : {}) } }
+      }
+      if (rawType === 'string') {
+        const enumVals = Array.isArray(node.enum) ? node.enum : undefined
+        return {
+          type: enumVals && enumVals.length > 0 ? 'enum' : 'string',
+          enumVals,
+          description,
+          defaultVal,
+          jsonSchema: { type: 'string', ...(enumVals ? { enum: enumVals } : {}), ...(description ? { description } : {}), ...(defaultVal !== undefined ? { default: defaultVal } : {}) },
+        }
+      }
+      if (rawType === 'union' && Array.isArray(node.list)) {
+        const constVals: unknown[] = []
+        let allConst = node.list.length > 0
+        for (const item of node.list) {
+          if (isPlainRecord(item) && item.type === 'const' && 'value' in item) {
+            constVals.push(item.value)
+          } else {
+            allConst = false
+          }
+        }
+        if (allConst) {
+          return {
+            type: 'enum',
+            enumVals: constVals,
+            description,
+            defaultVal,
+            jsonSchema: { enum: constVals, ...(description ? { description } : {}), ...(defaultVal !== undefined ? { default: defaultVal } : {}) },
+          }
+        }
+        const nonNull = node.list.find(item => isPlainRecord(item) && item.type !== 'const' && item.type !== 'never')
+        if (nonNull !== undefined) {
+          const inner = classifySchemaNode(nonNull)
+          return {
+            ...inner,
+            description: description ?? inner.description,
+            defaultVal: defaultVal !== undefined ? defaultVal : inner.defaultVal,
+          }
+        }
+      }
+      if (rawType === 'const' && 'value' in node) {
+        return { type: 'enum', enumVals: [node.value], description, defaultVal: defaultVal ?? node.value, jsonSchema: { enum: [node.value], ...(description ? { description } : {}) } }
+      }
+      if (rawType === 'array' || rawType === 'list' || rawType === 'dict' || rawType === 'object') {
+        return { type: 'json', description, defaultVal, jsonSchema: { type: rawType === 'array' || rawType === 'list' ? 'array' : 'object', ...(description ? { description } : {}), ...(defaultVal !== undefined ? { default: defaultVal } : {}) } }
+      }
+      return { type: 'json', description, defaultVal, jsonSchema: { ...(description ? { description } : {}), ...(defaultVal !== undefined ? { default: defaultVal } : {}) } }
+    }
+    const extractSchemaDictEntries = (node: unknown, out: Map<string, unknown>): void => {
+      if (!isPlainRecord(node)) return
+      const rawType = typeof node.type === 'string' ? node.type : ''
+      if ((rawType === 'object' || rawType === 'dict') && isPlainRecord(node.dict)) {
+        for (const [k, v] of Object.entries(node.dict)) {
+          if (!out.has(k)) out.set(k, v)
+        }
+      }
+      if (isPlainRecord(node.properties)) {
+        for (const [k, v] of Object.entries(node.properties)) {
+          if (!out.has(k)) out.set(k, v)
+        }
+      }
+      if (rawType === 'intersect' && Array.isArray(node.list)) {
+        for (const branch of node.list) {
+          extractSchemaDictEntries(branch, out)
+        }
+      }
+    }
+    const inferFieldTypeFromValue = (val: unknown): NormalizedSettingField['type'] => {
+      if (typeof val === 'boolean') return 'boolean'
+      if (typeof val === 'number') return Number.isInteger(val) ? 'integer' : 'number'
+      if (typeof val === 'string') return 'string'
+      return 'json'
+    }
     const redactSettingsDescriptors = (rawDescriptors: unknown): unknown[] => {
       if (!Array.isArray(rawDescriptors)) return []
       return rawDescriptors.map((raw) => {
         if (!isPlainRecord(raw)) return raw
         const secrets = Array.isArray(raw.secrets) ? raw.secrets : []
+        const secretKeySet = new Set<string>()
         const redactedValue = isPlainRecord(raw.value) ? { ...raw.value } : raw.value
         const secretMeta = secrets.map((sec) => {
           if (!isPlainRecord(sec)) return sec
           const fieldPath = typeof sec.path === 'string'
             ? sec.path
             : (Array.isArray(sec.path) ? sec.path.join('.') : undefined)
-          const hasSecret = sec.hasSecret === true || sec.configured === true || sec.present === true || true
+          const hasSecret = sec.hasSecret === true || sec.configured === true || sec.present === true
+          if (fieldPath) {
+            secretKeySet.add(fieldPath)
+            const leaf = fieldPath.split('.').pop()
+            if (leaf) secretKeySet.add(leaf)
+          }
           if (isPlainRecord(redactedValue) && fieldPath && fieldPath in redactedValue) {
             redactedValue[fieldPath] = '••••••••'
           }
           return { ...sec, hasSecret }
         })
+
+        const maskSecretValue = (val: unknown, isSecretField: boolean): unknown => {
+          if (typeof val === 'string') {
+            if (isSecretField && val.length > 0) return '••••••••'
+            return val.replace(/sk-[A-Za-z0-9_-]{6,}/g, '••••••••')
+          }
+          return val
+        }
+
+        const dictEntries = new Map<string, unknown>()
+        extractSchemaDictEntries(raw.schema, dictEntries)
+        const valueObj = isPlainRecord(redactedValue) ? redactedValue : undefined
+        if (valueObj !== undefined) {
+          for (const k of Object.keys(valueObj)) {
+            if (!dictEntries.has(k)) dictEntries.set(k, undefined)
+          }
+        }
+        const normalizedProperties: Record<string, unknown> = {}
+        const fields: NormalizedSettingField[] = []
+        for (const [key, schemaNode] of dictEntries.entries()) {
+          if (isPlainRecord(schemaNode) && isPlainRecord(schemaNode.meta) && schemaNode.meta.hidden === true) {
+            continue
+          }
+          const hasSecretRole = isPlainRecord(schemaNode) && isPlainRecord(schemaNode.meta) && schemaNode.meta.role === 'secret'
+          const isSecret = secretKeySet.has(key) || hasSecretRole || /(?:api[_-]?key|secret|token|password)/iu.test(key)
+          const rawCurrent = valueObj !== undefined && key in valueObj ? valueObj[key] : undefined
+          const current = maskSecretValue(rawCurrent, isSecret)
+          if (valueObj !== undefined && key in valueObj && current !== rawCurrent) {
+            valueObj[key] = current
+          }
+          if (schemaNode !== undefined) {
+            const info = classifySchemaNode(schemaNode)
+            const maskedDefault = maskSecretValue(info.defaultVal, isSecret)
+            normalizedProperties[key] = info.jsonSchema
+            fields.push({
+              key,
+              path: [key],
+              type: info.type,
+              ...(info.enumVals !== undefined ? { enum: info.enumVals } : {}),
+              ...(info.description !== undefined ? { description: info.description } : {}),
+              ...(maskedDefault !== undefined ? { default: maskedDefault } : {}),
+              ...(current !== undefined ? { current } : {}),
+              ...(isSecret ? { isSecret: true } : {}),
+            })
+          } else {
+            const inferred = inferFieldTypeFromValue(rawCurrent)
+            normalizedProperties[key] = { type: inferred === 'json' ? 'object' : inferred }
+            fields.push({
+              key,
+              path: [key],
+              type: inferred,
+              ...(current !== undefined ? { current } : {}),
+              ...(isSecret ? { isSecret: true } : {}),
+            })
+          }
+        }
+        const normalizedSchema = isPlainRecord(raw.schema)
+          ? { ...raw.schema, type: 'object', properties: normalizedProperties }
+          : (fields.length > 0 ? { type: 'object', properties: normalizedProperties } : raw.schema)
+
         return {
           ...raw,
           ...(raw.value !== undefined ? { value: redactedValue } : {}),
+          ...(normalizedSchema !== undefined ? { schema: normalizedSchema } : {}),
+          fields,
           ...(secrets.length > 0 ? { secrets: secretMeta } : {}),
         }
       })

@@ -50,13 +50,35 @@ export function contextUsage(
 ) {
   const last = lastAssistantWithUsage(messages, boundary)
   if (!last) return
-  const tokens =
-    last.tokens.input + last.tokens.output + last.tokens.reasoning + last.tokens.cache.read + last.tokens.cache.write
+  const cacheRead = last.tokens.cache.read
+  const cacheWrite = last.tokens.cache.write
+  const promptTotal = last.tokens.input + cacheRead + cacheWrite
+  const tokens = promptTotal + last.tokens.output + last.tokens.reasoning
   if (tokens <= 0) return
+  let sessionInput = 0
+  let sessionCacheRead = 0
+  let sessionCacheWrite = 0
+  for (const msg of messages) {
+    if (boundary && msg.id === boundary) break
+    if (msg.type !== "assistant" || !msg.tokens) continue
+    sessionInput += msg.tokens.input
+    sessionCacheRead += msg.tokens.cache.read
+    sessionCacheWrite += msg.tokens.cache.write
+  }
+  const sessionPromptTotal = sessionInput + sessionCacheRead + sessionCacheWrite
   const model = models?.find((model) => model.providerID === last.model.providerID && model.id === last.model.id)
   return {
     tokens,
     percent: model?.limit.context ? Math.round((tokens / model.limit.context) * 100) : undefined,
+    cacheRead,
+    cacheWrite,
+    promptTotal,
+    cacheHitPercent: promptTotal > 0 ? Math.round((cacheRead / promptTotal) * 100) : undefined,
+    sessionCacheRead,
+    sessionCacheWrite,
+    sessionPromptTotal,
+    sessionCacheHitPercent:
+      sessionPromptTotal > 0 ? Math.round((sessionCacheRead / sessionPromptTotal) * 1000) / 10 : undefined,
   }
 }
 

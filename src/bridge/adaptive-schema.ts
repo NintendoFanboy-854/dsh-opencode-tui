@@ -271,6 +271,7 @@ export function detectTerminalAdaptation(
   const kittyWindowId = (readTerminalEnvVar(ctx, 'KITTY_WINDOW_ID', explicitEnv) ?? '').trim()
   const termProgramRaw = (readTerminalEnvVar(ctx, 'TERM_PROGRAM', explicitEnv) ?? '').trim()
   const termProgram = termProgramRaw.toLowerCase()
+  const wtSession = (readTerminalEnvVar(ctx, 'WT_SESSION', explicitEnv) ?? '').trim()
   const term = (readTerminalEnvVar(ctx, 'TERM', explicitEnv) ?? '').trim().toLowerCase()
   const colorterm = (readTerminalEnvVar(ctx, 'COLORTERM', explicitEnv) ?? '').trim().toLowerCase()
   const tmux = (readTerminalEnvVar(ctx, 'TMUX', explicitEnv) ?? '').trim()
@@ -294,6 +295,7 @@ export function detectTerminalAdaptation(
     || term.startsWith('foot-')
     || termProgram === 'wezterm'
     || termProgram === 'iterm.app'
+    || (wtSession.length > 0 && multiplexer !== 'tmux')
   )
   const graphicsProtocol: 'kitty' | 'sixel' | 'blocks' = kittyGraphics
     ? 'kitty'
@@ -303,6 +305,7 @@ export function detectTerminalAdaptation(
     || colorterm === '24bit'
     || kittyGraphics
     || sixelGraphics
+    || wtSession.length > 0
     || termProgram === 'iterm.app'
     || termProgram === 'vscode'
     || termProgram === 'alacritty'
@@ -310,6 +313,7 @@ export function detectTerminalAdaptation(
   const osc8Hyperlinks = (
     kittyGraphics
     || sixelGraphics
+    || wtSession.length > 0
     || termProgram === 'iterm.app'
     || termProgram === 'vscode'
     || termProgram === 'alacritty'

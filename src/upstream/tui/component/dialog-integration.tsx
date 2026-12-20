@@ -178,7 +178,7 @@ export function DialogIntegration(
       const credentials = members.flatMap(credentialConnections)
       const connections = members.flatMap((member) => member.connections)
       let category = "外部服务与连接器"
-      if (integration.id.startsWith("deepseek")) category = "DeepSeek 官方账号与多提供商密钥管理"
+      if (integration.id.startsWith("deepseek")) category = "DeepSeek 官方服务"
       else if (integration.id in INTEGRATION_PRIORITY) category = "主流模型提供商"
       const status = members.map((member) => member.connections[0]?.status).find((status) => status !== undefined)
       const displayName = formatIntegrationName(integration)
@@ -213,7 +213,7 @@ export function DialogIntegration(
   return (
     <DialogSelect
       title="账号登录与 API 密钥"
-      description="DeepSeek 官方账号与多提供商密钥管理"
+      description="登录官方账号、配置 API 密钥或连接外部服务（可输入 /balance 查询密钥余额）"
       placeholder="搜索账号或提供商…"
       options={options()}
       emptyView={

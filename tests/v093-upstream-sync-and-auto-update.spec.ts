@@ -64,7 +64,7 @@ describe('v0.9.3 Suite 1 — @opentui 0.9.18 Alignment & Static Hygiene Gates', 
       version: string
       dependencies: Record<string, string>
     }
-    expect(pkg.version).toBe('0.9.3')
+    expect(pkg.version).toBe('0.9.4')
 
     const expectedPackages = [
       '@opentui/core',
@@ -125,8 +125,8 @@ describe('v0.9.3 Suite 1 — @opentui 0.9.18 Alignment & Static Hygiene Gates', 
     const syncDialogStart = featuresSrc.indexOf('export function DshUpstreamSyncDialog')
     expect(syncDialogStart).toBeGreaterThan(-1)
     const syncDialogSlice = featuresSrc.slice(syncDialogStart, syncDialogStart + 4200)
-    expect(syncDialogSlice).toContain('上游基线快照：')
-    expect(syncDialogSlice).toContain('可见旧品牌词上限')
+    expect(syncDialogSlice).toContain('当前锁定基线')
+    expect(syncDialogSlice).toContain('可见旧品牌词')
     expect(syncDialogSlice).not.toContain('跟踪仓库：${up?.upstreamRepo')
   })
 })
@@ -271,12 +271,12 @@ describe('v0.9.3 Suite 4 — Host ctx.pluginManager Auto-Update Lifecycle & REST
     let applyMode: 'applied' | 'restart-required' | 'rollback' = 'applied'
     const cancelSpy = vi.fn(() => ({ status: 'cancelled' as const }))
     const mockPm = {
-      listBundles: vi.fn(async () => [{ name: '@local/dsh-opencode-tui', version: '0.9.3', update: 'registry' }]),
+      listBundles: vi.fn(async () => [{ name: 'dsh-opencode-tui', version: '0.9.4', installed: true, update: 'registry' }]),
       listVersions: vi.fn(async () => ({
-        installed: '0.9.3',
+        installed: '0.9.4',
         versions: [
           {
-            version: '0.9.4',
+            version: '0.9.5',
             bundle: true,
             compatible: true,
             tags: ['latest'],
@@ -286,18 +286,18 @@ describe('v0.9.3 Suite 4 — Host ctx.pluginManager Auto-Update Lifecycle & REST
       })),
       updateBundle: vi.fn(async (_bundleName: string, version: string) => {
         if (applyMode === 'applied') {
-          return { from: '0.9.3', to: version, step: 'install', result: { application: 'applied' } }
+          return { from: '0.9.4', to: version, step: 'install', result: { application: 'applied' } }
         }
         if (applyMode === 'restart-required') {
           return {
-            from: '0.9.3',
+            from: '0.9.4',
             to: version,
             step: 'install',
             result: { application: 'restart-required', restartReason: 'no-hmr' },
           }
         }
         return {
-          from: '0.9.3',
+          from: '0.9.4',
           to: version,
           step: 'install',
           result: { application: 'failed', error: { code: 'E_INSTALL', diagnostic: 'simulated install crash' } },
@@ -324,12 +324,12 @@ describe('v0.9.3 Suite 4 — Host ctx.pluginManager Auto-Update Lifecycle & REST
     expect(lock.opentuiPackages).toHaveLength(5)
     expect(lock.protectedLocalFiles).toHaveLength(16)
 
-    // Check discovers 0.9.4 and fires one-shot Chinese toast notification callback
+    // Check discovers 0.9.5 and fires one-shot Chinese toast notification callback
     const checkStatus = await ctrl.checkUpdates({ checkUpstreamRemote: false })
     expect(checkStatus.pluginUpdate.hasUpdate).toBe(true)
-    expect(checkStatus.pluginUpdate.latestVersion).toBe('0.9.4')
+    expect(checkStatus.pluginUpdate.latestVersion).toBe('0.9.5')
     expect(notifySpy).toHaveBeenCalledTimes(1)
-    expect(notifySpy).toHaveBeenCalledWith('0.9.4', '@local/dsh-opencode-tui')
+    expect(notifySpy).toHaveBeenCalledWith('0.9.5', 'dsh-opencode-tui')
 
     // Second check does not spam duplicate notification for same version
     await ctrl.checkUpdates({ checkUpstreamRemote: false })
@@ -339,7 +339,7 @@ describe('v0.9.3 Suite 4 — Host ctx.pluginManager Auto-Update Lifecycle & REST
     for (const phase of ['removing', 'installing', 'restoring', 'applied']) {
       emit('plugin-manager/update-state', {
         requestId: 'req-phase-1',
-        bundleName: '@local/dsh-opencode-tui',
+        bundleName: 'dsh-opencode-tui',
         step: phase,
       })
     }
@@ -376,7 +376,7 @@ describe('v0.9.3 Suite 4 — Host ctx.pluginManager Auto-Update Lifecycle & REST
       const appliedRes = await adapter.fetch('http://dsh.local/api/dsh/update/apply', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ bundleName: '@local/dsh-opencode-tui', version: '0.9.4', requestId: 'req-1' }),
+        body: JSON.stringify({ bundleName: 'dsh-opencode-tui', version: '0.9.4', requestId: 'req-1' }),
       })
       expect(appliedRes.status).toBe(200)
       const appliedJson = await appliedRes.json() as { ok: boolean; application: string }
@@ -388,7 +388,7 @@ describe('v0.9.3 Suite 4 — Host ctx.pluginManager Auto-Update Lifecycle & REST
       const restartRes = await adapter.fetch('http://dsh.local/api/dsh/update/apply', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ bundleName: '@local/dsh-opencode-tui', version: '0.9.4', requestId: 'req-2' }),
+        body: JSON.stringify({ bundleName: 'dsh-opencode-tui', version: '0.9.4', requestId: 'req-2' }),
       })
       expect(restartRes.status).toBe(200)
       const restartJson = await restartRes.json() as { application: string; restartReason: string }
@@ -400,7 +400,7 @@ describe('v0.9.3 Suite 4 — Host ctx.pluginManager Auto-Update Lifecycle & REST
       const rollbackRes = await adapter.fetch('http://dsh.local/api/dsh/update/apply', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ bundleName: '@local/dsh-opencode-tui', version: '0.9.4', requestId: 'req-3' }),
+        body: JSON.stringify({ bundleName: 'dsh-opencode-tui', version: '0.9.4', requestId: 'req-3' }),
       })
       expect(rollbackRes.status).toBe(500)
       const rollbackJson = await rollbackRes.json() as { ok: boolean; restored: boolean; application: string }

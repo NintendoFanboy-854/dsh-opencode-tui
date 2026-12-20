@@ -193,7 +193,7 @@ export function DialogPrompt(props: DialogPromptProps) {
           <Show when={props.masked}>
             <box position="absolute" left={0} right={0} top={0} height={1} zIndex={5} backgroundColor={theme.background.base}>
               <text fg={maskedLen() > 0 ? theme.text.formfield.base : theme.text.muted} wrapMode="none">
-                {maskedLen() > 0 ? "•".repeat(Math.min(56, maskedLen())) : (props.placeholder ?? "输入 API 密钥")}
+                {maskedLen() > 0 ? "•".repeat(Math.min(56, maskedLen())) : (props.placeholder ?? "请输入内容")}
               </text>
             </box>
           </Show>

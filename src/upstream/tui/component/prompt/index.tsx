@@ -1680,14 +1680,10 @@ export function Prompt(props: PromptProps) {
   })
 
   const placeholderText = createMemo(() => {
-    const value = (() => {
-      if (store.mode === "shell") {
-        if (!shell().length) return "输入终端命令，按 Esc 退出终端模式…"
-        return `输入终端命令… 例如 "${shell()[store.placeholder % shell().length]}"`
-      }
-      if (!list().length) return "输入问题，@ 引用文件/图片，/ 调用命令…"
-      return `输入问题，@ 引用文件/图片，/ 调用命令… 例如 "${list()[store.placeholder % list().length]}"`
-    })()
+    const value =
+      store.mode === "shell"
+        ? "输入终端命令，按 Esc 返回对话模式"
+        : "输入消息，@ 引用文件或图片，/ 调用命令"
     const width = dimensions().width < 44 ? dimensions().width - 5 : Math.min(75, dimensions().width - 4) - 5
     return Locale.takeWidth(value, Math.max(1, width)).trimEnd()
   })

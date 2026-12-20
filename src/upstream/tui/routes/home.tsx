@@ -18,8 +18,8 @@ import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
 
 const placeholder = {
-  normal: ["修复代码库中的 TODO 项", "梳理当前项目的技术栈与核心架构", "排查并修复失败的测试用例"],
-  shell: ["ls -la", "git status", "pwd"],
+  normal: [] as string[],
+  shell: [] as string[],
 }
 
 export function Home() {

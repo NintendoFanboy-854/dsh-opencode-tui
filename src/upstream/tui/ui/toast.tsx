@@ -47,7 +47,7 @@ function ToastSurface(props: {
   return (
     <box
       position="absolute"
-      zIndex={2600}
+      zIndex={3500}
       top={1}
       right={2}
       maxWidth={Math.min(60, dimensions().width - 6)}

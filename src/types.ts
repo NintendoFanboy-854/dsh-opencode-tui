@@ -369,6 +369,7 @@ export interface PendingApprovalItem {
   readonly toolName: string
   readonly callId?: string
   readonly reason?: string
+  readonly sessionId?: string
   readonly resolve: (outcome: ApprovalOutcome) => void
 }
 
@@ -1151,4 +1152,6 @@ export interface CordisTuiBridge {
   setPluginMarketIndexes?(urls: readonly string[]): Promise<void>
   cancelWorkflowRun?(runId: string): Promise<void>
   inspectSubagent?(sessionId: string | null): Promise<void>
+  cancelQueuedPrompt?(dshMessageId: string): boolean
+  promoteQueuedPromptToSteer?(dshMessageId: string): boolean
 }

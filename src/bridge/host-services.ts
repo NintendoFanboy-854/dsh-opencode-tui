@@ -253,6 +253,12 @@ export function validateAndBuildSshOAuthCallbackUrl(
   } else if (/^\/oauth\/callback\?/i.test(normalizedInput)) {
     wasBareCallbackPath = true
     normalizedInput = safeTry(() => new URL(normalizedInput, expected.origin).href, normalizedInput)
+  } else if (/^\?(?:[^#]*&)?(?:code|state|error)=/i.test(normalizedInput)) {
+    wasBareCallbackPath = true
+    normalizedInput = safeTry(() => new URL(`${OAUTH_CALLBACK_PATH}${normalizedInput}`, expected.origin).href, normalizedInput)
+  } else if (/^(?:code|state)=[^&\s]+&/i.test(normalizedInput)) {
+    wasBareCallbackPath = true
+    normalizedInput = safeTry(() => new URL(`${OAUTH_CALLBACK_PATH}?${normalizedInput}`, expected.origin).href, normalizedInput)
   }
 
   const parsed = safeTry(() => new URL(normalizedInput), undefined)
@@ -835,7 +841,7 @@ export interface PluginUpdateSnapshot {
   readonly available: boolean
   readonly targetBundle: string | null
   readonly installedVersion: string | null
-  readonly updateKind: PluginUpdateSource | null
+  readonly updateKind: PluginUpdateSource | 'local' | null
   readonly latestVersion: string | null
   readonly hasUpdate: boolean
   readonly versions: readonly PluginUpdateVersionEntry[]
@@ -1280,8 +1286,13 @@ export function createPluginUpdateController(options: CreatePluginUpdateControll
       let omitted = 0
       let installedVersion = target.version ?? null
       let checkError: string | null = null
+      const rawUpdateKind = target.update as string | undefined
+      const isLocalBundle =
+        target.name.startsWith('@local/')
+        || rawUpdateKind === undefined
+        || rawUpdateKind === 'local'
 
-      if (typeof pm.listVersions === 'function' && (target.update === 'registry' || target.update === undefined)) {
+      if (!isLocalBundle && typeof pm.listVersions === 'function' && rawUpdateKind === 'registry') {
         const list = await pm.listVersions(target.name)
         const mapped = mapVersionList(list)
         versions = mapped.versions
@@ -1293,13 +1304,14 @@ export function createPluginUpdateController(options: CreatePluginUpdateControll
       const compatibleVersions = versions.filter(v => v.bundle && v.compatible && !v.deprecated)
       const latestVersion = compatibleVersions[0]?.version ?? versions[0]?.version ?? null
       const hasUpdate = latestVersion !== null && latestVersion !== installedVersion
+      const effectiveUpdateKind = isLocalBundle ? 'local' : (target.update ?? source)
 
       pluginUpdate = {
         ...pluginUpdate,
         available: true,
         targetBundle: target.name,
         installedVersion,
-        updateKind: target.update ?? source,
+        updateKind: effectiveUpdateKind,
         latestVersion,
         hasUpdate,
         versions,

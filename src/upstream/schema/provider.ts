@@ -81,8 +81,8 @@ const Timeout = Schema.Union([Schema.Finite, Schema.Literal(false)]).pipe(option
 
 /** Client certificate for gateways that require mutual TLS. Values are PEM text; use `{file:...}` to read a file. */
 export const Tls = Schema.Struct({
-  cert: Schema.String.annotate({ description: "PEM client certificate, usually `{file:/path/to/client.pem}`" }),
-  key: Schema.String.annotate({ description: "PEM private key, usually `{file:/path/to/client.key}`" }),
+  cert: Schema.String.annotate({ description: "PEM client certificate, usually `{file:client.pem}`" }),
+  key: Schema.String.annotate({ description: "PEM private key, usually `{file:client.key}`" }),
   passphrase: Schema.String.pipe(optional).annotate({ description: "Passphrase for an encrypted private key" }),
 }).annotate({ identifier: "Provider.Tls" })
 export type Tls = typeof Tls.Type

@@ -228,6 +228,14 @@ export function DialogUsage() {
                 <span style={{ fg: theme.text.base }}>{Locale.number(sessionStats().cacheRead)}</span>
               </text>
               <text fg={theme.text.muted}>
+                缓存写入：<span style={{ fg: theme.text.base }}>{Locale.number(sessionStats().cacheWrite)}</span> · 缓存命中率：
+                <span style={{ fg: theme.text.base }}>
+                  {sessionStats().input + sessionStats().cacheRead + sessionStats().cacheWrite > 0
+                    ? `${((sessionStats().cacheRead / (sessionStats().input + sessionStats().cacheRead + sessionStats().cacheWrite)) * 100).toFixed(1)}%`
+                    : "暂无"}
+                </span>
+              </text>
+              <text fg={theme.text.muted}>
                 累计总计：<span style={{ fg: theme.text.base }}>{Locale.number(sessionStats().total)}</span>（共{" "}
                 {sessionStats().turns} 步响应）
               </text>
