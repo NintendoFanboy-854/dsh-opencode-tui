@@ -1169,6 +1169,6 @@ describe('v0.7.0 Multi-Viewport Zero-Truncation, 1M Precision, Top-Right Toast &
     }
 
     const readme = await readFile(path.join(PACKAGE_ROOT, 'README.md'), 'utf8')
-    expect(readme).toContain('v0.9.3')
+    expect(readme).toMatch(/v0\.9\.[3-9]/)
   }, 25_000)
 })

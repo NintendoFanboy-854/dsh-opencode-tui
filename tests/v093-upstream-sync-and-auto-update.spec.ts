@@ -64,7 +64,7 @@ describe('v0.9.3 Suite 1 — @opentui 0.9.18 Alignment & Static Hygiene Gates', 
       version: string
       dependencies: Record<string, string>
     }
-    expect(pkg.version).toBe('0.9.5')
+    expect(pkg.version).toBe('0.9.6')
 
     const expectedPackages = [
       '@opentui/core',
@@ -276,7 +276,7 @@ describe('v0.9.3 Suite 4 — Host ctx.pluginManager Auto-Update Lifecycle & REST
         installed: '0.9.4',
         versions: [
           {
-            version: '0.9.5',
+            version: '0.9.6',
             bundle: true,
             compatible: true,
             tags: ['latest'],
@@ -324,12 +324,12 @@ describe('v0.9.3 Suite 4 — Host ctx.pluginManager Auto-Update Lifecycle & REST
     expect(lock.opentuiPackages).toHaveLength(5)
     expect(lock.protectedLocalFiles).toHaveLength(16)
 
-    // Check discovers 0.9.5 and fires one-shot Chinese toast notification callback
+    // Check discovers 0.9.6 and fires one-shot Chinese toast notification callback
     const checkStatus = await ctrl.checkUpdates({ checkUpstreamRemote: false })
     expect(checkStatus.pluginUpdate.hasUpdate).toBe(true)
-    expect(checkStatus.pluginUpdate.latestVersion).toBe('0.9.5')
+    expect(checkStatus.pluginUpdate.latestVersion).toBe('0.9.6')
     expect(notifySpy).toHaveBeenCalledTimes(1)
-    expect(notifySpy).toHaveBeenCalledWith('0.9.5', 'dsh-opencode-tui')
+    expect(notifySpy).toHaveBeenCalledWith('0.9.6', 'dsh-opencode-tui')
 
     // Second check does not spam duplicate notification for same version
     await ctrl.checkUpdates({ checkUpstreamRemote: false })

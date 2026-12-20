@@ -2293,7 +2293,31 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
           || dyn.type === 'team/task'
           || dyn.type === 'action-cards/decision'
           || dyn.type === 'session/title'
+          || dyn.type === 'approval/asked'
+          || dyn.type === 'approval/decided'
+          || dyn.type === 'approval/policy'
+          || dyn.type === 'command/run'
+          || dyn.type === 'command/done'
+          || dyn.type === 'compaction/start'
+          || dyn.type === 'compaction/end'
+          || dyn.type === 'compaction/prune'
+          || dyn.type === 'job/registered'
+          || dyn.type === 'job/settled'
+          || dyn.type === 'team/member'
+          || dyn.type === 'subagent/descriptor'
+          || dyn.type === 'subagent/model-selection-policy'
+          || dyn.type === 'working-directory/change'
+          || dyn.type === 'feedback/rated'
+          || dyn.type === 'feedback/submitted'
         ) {
+          bumpMutationSeq()
+          if (dyn.type === 'working-directory/change' && isPlainRecord(dyn.data) && typeof dyn.data.cwd === 'string') {
+            setState('cwd', dyn.data.cwd)
+          } else if (dyn.type === 'compaction/start' && isLiveEvent) {
+            pushSystemNotice('info', '正在压缩会话上下文…', event.time)
+          } else if (dyn.type === 'compaction/end' && isLiveEvent) {
+            pushSystemNotice('info', '会话上下文压缩完成。', event.time)
+          }
           void refreshFleet()
         }
         break
@@ -2670,15 +2694,22 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
           }
           bumpMutationSeq()
         }),
+        onDynamicAgentEvent('agent/inbox/spliced', () => {
+          bumpMutationSeq()
+          notifyLiveStreamListeners()
+        }),
         onDynamicAgentEvent('agent/inbox/claimed', (payload) => {
           if (isPlainRecord(payload) && isPlainRecord(payload.message) && typeof payload.message.id === 'string') {
             claimedMessageIds.add(payload.message.id)
             bumpMutationSeq()
+            notifyLiveStreamListeners()
           }
         }),
         agent.ctx.on('agent/inbox/discarded', ({ message }) => {
           const targetId = `user-${message.id}`
           mutateTranscript(items => items.filter(it => !(it.kind === 'user' && it.id === targetId && it.seq === undefined)))
+          bumpMutationSeq()
+          notifyLiveStreamListeners()
         }),
         onDynamicAgentEvent('approval/request', (req: unknown, next?: unknown) =>
           onApprovalRequest(
@@ -3525,23 +3556,27 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       source: { kind: 'user', clientTimeZone } as unknown as UserMessage['source'],
     })
     submittedModes.set(userMessage.id, effectiveMode)
-    const optimisticId = `user-${userMessage.id}`
-    mutateTranscript(items => (
-      items.some(it => it !== undefined && it.kind === 'user' && it.id === optimisticId)
-        ? items
-        : [
-          ...items,
-          {
-            kind: 'user',
-            id: optimisticId,
-            messageId: String(userMessage.id),
-            text: displaySafeText,
-            timestamp: Date.now(),
-            mode: effectiveMode,
-            ...(optimisticImages.length > 0 ? { images: optimisticImages } : {}),
-          },
-        ]
-    ))
+    // Native ReactLoopInbox semantics: while a turn is running, do not push a fake optimistic
+    // user bubble into transcript before `agent/inbox/claimed` / `user/message` lands.
+    if (agent.status !== 'running' && state.agentStatus !== 'running') {
+      const optimisticId = `user-${userMessage.id}`
+      mutateTranscript(items => (
+        items.some(it => it !== undefined && it.kind === 'user' && it.id === optimisticId)
+          ? items
+          : [
+            ...items,
+            {
+              kind: 'user',
+              id: optimisticId,
+              messageId: String(userMessage.id),
+              text: displaySafeText,
+              timestamp: Date.now(),
+              mode: effectiveMode,
+              ...(optimisticImages.length > 0 ? { images: optimisticImages } : {}),
+            },
+          ]
+      ))
+    }
     try {
       if (effectiveMode === 'steer') {
         await Promise.resolve(agent.steer(userMessage))

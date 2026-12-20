@@ -698,6 +698,34 @@ export function FormPrompt(props: { form: FormWithLocation }) {
           group: "表单",
           run: () => selectTab((store.tab - 1 + tabs()) % tabs()),
         },
+        ...(messageOverflows() || (confirm() && fields().length > bodyMaxHeight())
+          ? [
+              {
+                bind: "pageup",
+                title: "向上翻页",
+                group: "表单",
+                run: () => scrollBodyBy(-Math.max(4, Math.floor(bodyMaxHeight() / 2))),
+              },
+              {
+                bind: "pagedown",
+                title: "向下翻页",
+                group: "表单",
+                run: () => scrollBodyBy(Math.max(4, Math.floor(bodyMaxHeight() / 2))),
+              },
+              {
+                bind: "ctrl+u",
+                title: "向上半页滚动",
+                group: "表单",
+                run: () => scrollBodyBy(-Math.max(3, Math.floor(bodyMaxHeight() / 2))),
+              },
+              {
+                bind: "ctrl+d",
+                title: "向下半页滚动",
+                group: "表单",
+                run: () => scrollBodyBy(Math.max(3, Math.floor(bodyMaxHeight() / 2))),
+              },
+            ]
+          : []),
         ...(external
           ? [
               {
@@ -782,6 +810,18 @@ export function FormPrompt(props: { form: FormWithLocation }) {
     }
   })
 
+  let bodyScroll: ScrollBoxRenderable | undefined
+  const bodyMaxHeight = createMemo(() => Math.max(6, Math.floor(dimensions().height * 0.42)))
+  const messageLines = createMemo(() => (message() ?? "").split(/\r?\n/))
+  const messageOverflows = createMemo(() => messageLines().length > bodyMaxHeight())
+  const scrollBodyBy = (delta: number) => {
+    if (confirm()) {
+      review?.scrollBy(delta)
+      return
+    }
+    bodyScroll?.scrollBy(delta)
+  }
+
   return (
     <box
       backgroundColor={theme.background.raised.base}
@@ -790,13 +830,26 @@ export function FormPrompt(props: { form: FormWithLocation }) {
       customBorderChars={SplitBorder.customBorderChars}
     >
       <box gap={1} paddingLeft={1} paddingRight={3} paddingTop={1} paddingBottom={1}>
-        <box paddingLeft={1}>
-          <text fg={theme.text.muted}>{localizeFormTitle(props.form.title)}</text>
+        <box flexDirection="row" justifyContent="space-between" gap={2} paddingLeft={1} flexShrink={0}>
+          <text fg={theme.text.muted} wrapMode="none" truncate>
+            {localizeFormTitle(props.form.title)}
+          </text>
+          <Show when={messageOverflows()}>
+            <text fg={theme.text.muted} wrapMode="none" flexShrink={0}>
+              PgUp/PgDn · Ctrl+U/D 滚动计划全文
+            </text>
+          </Show>
         </box>
         <Show when={message()}>
-          <box paddingLeft={1}>
+          <scrollbox
+            ref={(r: ScrollBoxRenderable) => (bodyScroll = r)}
+            maxHeight={bodyMaxHeight()}
+            scrollbarOptions={{ visible: true }}
+            flexShrink={1}
+            paddingLeft={1}
+          >
             <text fg={theme.text.base}>{message()}</text>
-          </box>
+          </scrollbox>
         </Show>
         <Show when={!single() && !tabbed()}>
           <box flexDirection="row" gap={3} paddingLeft={1}>

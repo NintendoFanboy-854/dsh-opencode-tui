@@ -38,9 +38,10 @@ export const settings: Setting[] = [
     format: (value) => formatThemeDisplayName(String(value ?? "deepseek")),
     keywords: ["theme", "color scheme", "colors", "主题", "配色", "颜色"],
     open: (dialog) => {
-      dialog.replace(() => (
-        <DialogThemeList onClose={() => dialog.replace(() => <DialogConfig current="theme.name" />)} />
-      ))
+      dialog.push(
+        () => <DialogThemeList onClose={() => dialog.back()} />,
+        { nodeId: "tui:theme-list", title: "主题配色" },
+      )
       return true
     },
   },

@@ -167,6 +167,7 @@ function handleOptionalUnconfiguredFallback(
   url: URL,
   request: Request,
   getLocation: () => DshLocationEnvelope,
+  sharedCtx?: DshAdapterSharedContext,
 ): Response | undefined {
   const { pathname } = url
   const method = request.method.toUpperCase()
@@ -192,7 +193,24 @@ function handleOptionalUnconfiguredFallback(
       return jsonResponse({ location: publicLoc, data: [] })
     }
     if (pathname === '/api/pty') {
-      return jsonResponse({ location: publicLoc, data: [] })
+      const ctxAny = sharedCtx?.ctx as { get?: (k: string) => unknown } | undefined
+      const terminalsSvc = (ctxAny && typeof ctxAny.get === 'function' ? ctxAny.get('terminals') : undefined) as
+        | { list?: () => ReadonlyArray<Record<string, unknown>> }
+        | undefined
+      const rawList = terminalsSvc && typeof terminalsSvc.list === 'function'
+        ? (() => {
+            try { return terminalsSvc.list!() } catch { return [] }
+          })()
+        : []
+      const data = Array.isArray(rawList)
+        ? rawList.map((entry, idx) => ({
+            id: typeof entry.id === 'string' || typeof entry.id === 'number' ? String(entry.id) : `pty-${idx + 1}`,
+            title: typeof entry.title === 'string' ? entry.title : 'Terminal',
+            cwd: typeof entry.cwd === 'string' ? entry.cwd : loc.directory,
+            status: typeof entry.status === 'string' ? entry.status : 'running',
+          }))
+        : []
+      return jsonResponse({ location: publicLoc, data })
     }
     if (pathname === '/api/debug/location') {
       return jsonResponse([loc])
@@ -224,6 +242,7 @@ export function createInProcessFetch(
   let getLocation: () => DshLocationEnvelope
   let sse: DshSseBus | undefined
   let media: DshMediaStore | undefined
+  let sharedContext: DshAdapterSharedContext | undefined
 
   if (Array.isArray(handlersOrShared)) {
     handlers = handlersOrShared
@@ -233,6 +252,7 @@ export function createInProcessFetch(
     media = options?.media
   } else {
     const shared = handlersOrShared as DshAdapterSharedContext
+    sharedContext = shared
     handlers = fallbackLocationOrHandlers as readonly RouteHandler[]
     getLocation = shared.location
     sse = options?.sse ?? shared.sse
@@ -282,7 +302,7 @@ export function createInProcessFetch(
         }
       }
 
-      const fallback = handleOptionalUnconfiguredFallback(url, request, getLocation)
+      const fallback = handleOptionalUnconfiguredFallback(url, request, getLocation, sharedContext)
       if (fallback !== undefined) {
         return fallback
       }

@@ -196,7 +196,6 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
     const hasKey = (target: string) => base.some((item) => item.label.toLowerCase() === target)
     const defaults: FooterHint[] = [
       ...(!hasKey("↑/↓") ? [{ title: "选择", label: "↑/↓", side: "left" as const, group: "secondary" as const }] : []),
-      ...(!hasKey("esc") ? [{ title: "关闭", label: "esc", side: "left" as const, group: "secondary" as const }] : []),
       ...(!hasKey("enter") && !hasKey("↵")
         ? [{ title: "确认", label: "enter", side: "right" as const, group: "primary" as const }]
         : []),
@@ -472,6 +471,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
 
     return {
       mode: "modal",
+      enabled: dialog.isTopFrame(),
       commands: [
         {
           id: "dialog.select.prev",
@@ -615,7 +615,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
               item.label === "enter"
                 ? submit
                 : item.label === "esc"
-                  ? () => (props.onCancel ?? dialog.clear)()
+                  ? () => (props.onCancel ?? dialog.back)()
                   : undefined,
           },
         }
@@ -685,6 +685,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
         setTimeout(() => {
           if (!input) return
           if (r.isDestroyed) return
+          if (!dialog.isTopFrame()) return
           r.focus()
         }, 1)
       }}

@@ -20,7 +20,7 @@ export function DialogSessionRename(props: { sessionID: string; currentTitle?: s
         if (!title) return
         void client.api.session
           .update({ sessionID: props.sessionID, title })
-          .then(() => dialog.clear())
+          .then(() => dialog.back())
           .catch((error) =>
             toast.show({
               message: `重命名会话失败: ${errorMessage(error)}`,
@@ -29,10 +29,14 @@ export function DialogSessionRename(props: { sessionID: string; currentTitle?: s
             }),
           )
       }}
-      onCancel={() => dialog.clear()}
+      onCancel={() => dialog.back()}
     />
   )
 }
 
 DialogSessionRename.show = (dialog: DialogContext, sessionID: string, currentTitle?: string) =>
-  dialog.replace(() => <DialogSessionRename sessionID={sessionID} currentTitle={currentTitle} />)
+  dialog.push(() => <DialogSessionRename sessionID={sessionID} currentTitle={currentTitle} />, {
+    nodeId: "tui:session-rename",
+    title: "重命名会话",
+    transient: true,
+  })

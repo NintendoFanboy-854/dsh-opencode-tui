@@ -2,7 +2,7 @@ import { createStore } from "solid-js/store"
 import { createMemo, For, Match, Show, Switch } from "solid-js"
 import { Portal, useRenderer, type JSX } from "@opentui/solid"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
-import type { TextareaRenderable } from "@opentui/core"
+import type { ScrollBoxRenderable, TextareaRenderable } from "@opentui/core"
 import { useTheme, useThemes } from "../../context/theme"
 import type { PermissionReply, PermissionRequest } from "@opencode/client"
 import { SplitBorder } from "../../ui/border"
@@ -168,6 +168,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
   })
 
   const theme = useTheme()
+  const dimensions = useTerminalDimensions()
 
   function reply(value: PermissionReply, message?: string) {
     void data.session.permission
@@ -203,20 +204,33 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
           )
           const localizedTitle = localizePermissionTitle(current.title)
           const localizedLines = current.lines.map(localizePermissionLine)
+          let bodyScroll: ScrollBoxRenderable | undefined
+          const bodyMaxHeight = () => Math.max(5, Math.floor(dimensions().height * 0.38))
           const presentationBody = () =>
             props.request.action === "edit" ? (
               <EditBody file={current.file} diff={current.diff} patch={current.patch} />
             ) : props.request.action === "external_directory" ? (
               <Show when={localizedLines.length > 0}>
-                <box paddingLeft={1} gap={1}>
-                  <text fg={theme.text.muted}>访问路径规则</text>
-                  <box>
+                <box paddingLeft={1} gap={1} flexShrink={1}>
+                  <text fg={theme.text.muted} flexShrink={0}>访问路径规则</text>
+                  <scrollbox
+                    ref={(r: ScrollBoxRenderable) => (bodyScroll = r)}
+                    maxHeight={bodyMaxHeight()}
+                    scrollbarOptions={{ visible: true }}
+                    flexShrink={1}
+                  >
                     <For each={localizedLines}>{(line) => <text fg={theme.text.base}>{line}</text>}</For>
-                  </box>
+                  </scrollbox>
                 </box>
               </Show>
             ) : (
-              <box paddingLeft={1}>
+              <scrollbox
+                ref={(r: ScrollBoxRenderable) => (bodyScroll = r)}
+                maxHeight={bodyMaxHeight()}
+                scrollbarOptions={{ visible: true }}
+                flexShrink={1}
+                paddingLeft={1}
+              >
                 <For each={localizedLines}>
                   {(line) => (
                     <text
@@ -232,7 +246,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
                     </text>
                   )}
                 </For>
-              </box>
+              </scrollbox>
             )
 
           const header = () => (
@@ -278,6 +292,8 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               }
               escapeKey="reject"
               fullscreen
+              canScroll={() => props.request.action !== "edit" && localizedLines.length > bodyMaxHeight()}
+              onScroll={(delta) => bodyScroll?.scrollBy(delta)}
               onSelect={(option) => {
                 if (option === "always") {
                   reply("always")
@@ -454,6 +470,8 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
   options: T
   escapeKey?: keyof T
   fullscreen?: boolean
+  canScroll?: () => boolean
+  onScroll?: (delta: number) => void
   onSelect: (option: keyof T) => void
 }) {
   const theme = useTheme()
@@ -497,6 +515,34 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
               group: group(),
               bind: false as const,
               run: () => setStore("expanded", (value) => !value),
+            },
+          ]
+        : []),
+      ...(props.onScroll && (props.canScroll ? props.canScroll() : true)
+        ? [
+            {
+              bind: "pageup",
+              title: "向上翻页",
+              group: group(),
+              run: () => props.onScroll?.(-Math.max(4, Math.floor(dimensions().height * 0.2))),
+            },
+            {
+              bind: "pagedown",
+              title: "向下翻页",
+              group: group(),
+              run: () => props.onScroll?.(Math.max(4, Math.floor(dimensions().height * 0.2))),
+            },
+            {
+              bind: "ctrl+u",
+              title: "向上半页滚动",
+              group: group(),
+              run: () => props.onScroll?.(-Math.max(3, Math.floor(dimensions().height * 0.2))),
+            },
+            {
+              bind: "ctrl+d",
+              title: "向下半页滚动",
+              group: group(),
+              run: () => props.onScroll?.(Math.max(3, Math.floor(dimensions().height * 0.2))),
             },
           ]
         : []),
@@ -553,7 +599,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
         ? { top: dimensions().height * -1 + 1, bottom: 1, left: 2, right: 2, position: "absolute" }
         : {
             top: 0,
-            maxHeight: 15,
+            maxHeight: Math.max(10, Math.min(18, Math.floor(dimensions().height * 0.6))),
             bottom: 0,
             left: 0,
             right: 0,

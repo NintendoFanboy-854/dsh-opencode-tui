@@ -9,7 +9,11 @@ export function formatAgentDisplayName(id: string | undefined): string {
   if (!id) return ""
   const normalized = id.trim().toLowerCase()
   if (normalized === "build") return "构建"
+  if (normalized === "workspace-write") return "读写"
   if (normalized === "plan") return "规划"
+  if (normalized === "danger-full-access") return "完全模式"
+  if (normalized === "read-only") return "只读"
+  if (normalized === "auto") return "自动"
   if (normalized === "shell") return "终端"
   if (normalized === "subagent") return "子代理"
   if (normalized === "general") return "通用"

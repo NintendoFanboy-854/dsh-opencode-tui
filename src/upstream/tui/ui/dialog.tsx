@@ -24,6 +24,22 @@ import { copy, copyOnSelectRelease } from "../util/selection"
 
 export type DialogSize = "medium" | "large" | "xlarge"
 
+export type DialogPushOptions = {
+  key?: unknown
+  size?: DialogSize
+  /** Stable resting node identifier in G = (V_rest, E_trans). Pushing an already-mounted nodeId compresses the cycle back to that existing frame instead of stacking duplicates. */
+  nodeId?: string
+  /** Human-readable resting title for child semantic return breadcrumbs. */
+  title?: string
+  /** Transient edge/loader/prompt/sub-menu frame: automatically evicted when pushing or transitioning to the next resting destination so Esc never lands on a dead prompt or re-fetches. */
+  transient?: boolean
+  /** Per-frame layout props so keep-alive frames never clobber each other's layout. */
+  centered?: boolean
+  fit?: boolean
+  tight?: boolean
+  onClose?: () => void
+}
+
 export const DIALOG_INSET = 3
 export const DIALOG_LIST_INSET = DIALOG_INSET + 1
 
@@ -127,6 +143,12 @@ export function DialogHeader(
   const dialog = useDialog()
   const theme = useTheme().surface("dialog")
   const newDesigns = useNewDesigns()
+  const closeLabel = () => {
+    if (props.closeLabel !== undefined) return props.closeLabel
+    if (!dialog.canGoBack()) return "关闭 esc"
+    const parent = dialog.parentTitle()
+    return parent ? `esc 返回 · ${parent}` : "esc 返回上级"
+  }
   const row = () => (
     <box flexDirection="row" justifyContent="space-between" gap={props.gap ?? 2}>
       {props.titleView ?? (
@@ -144,8 +166,8 @@ export function DialogHeader(
         </text>
       )}
       {props.children}
-      <text fg={theme.text.muted} flexShrink={0} onMouseUp={() => (props.onClose ?? dialog.clear)()}>
-        {props.closeLabel ?? "关闭 esc"}
+      <text fg={theme.text.muted} flexShrink={0} onMouseUp={() => (props.onClose ?? dialog.back)()}>
+        {closeLabel()}
       </text>
     </box>
   )
@@ -374,18 +396,46 @@ function DialogFooterItem(props: { action: DialogFooterAction; variant: "primary
   )
 }
 
+type DialogFrame = {
+  id: number
+  element: () => JSX.Element
+  onClose?: () => void
+  key?: unknown
+  size: DialogSize
+  nodeId?: string
+  title?: string
+  transient: boolean
+  centered: boolean
+  fit: boolean
+  tight: boolean
+}
+
+type DialogFrameContextValue = {
+  frameId: number
+  index: () => number
+  isTop: () => boolean
+}
+
+const frameCtx = createContext<DialogFrameContextValue>()
+
+function normalizeDialogArgs(
+  onCloseOrOpts?: (() => void) | DialogPushOptions,
+  maybeOpts?: DialogPushOptions,
+): { onClose?: () => void; opts: DialogPushOptions } {
+  if (typeof onCloseOrOpts === "function") {
+    const opts = maybeOpts ?? {}
+    return { onClose: onCloseOrOpts, opts }
+  }
+  const opts = onCloseOrOpts ?? maybeOpts ?? {}
+  return { onClose: opts.onClose, opts }
+}
+
 function init() {
+  let nextFrameId = 1
+  const savedFocusByFrame = new Map<number, Renderable | null>()
+
   const [store, setStore] = createStore({
-    stack: [] as {
-      element: () => JSX.Element
-      onClose?: () => void
-      key?: unknown
-      size?: DialogSize
-    }[],
-    size: "medium" as DialogSize,
-    centered: false,
-    fit: false,
-    tight: false,
+    stack: [] as DialogFrame[],
   })
 
   const renderer = useRenderer()
@@ -397,40 +447,233 @@ function init() {
     onCleanup(popMode)
   })
 
-  let focus: Renderable | null
-  function refocus() {
+  let rootFocus: Renderable | null = null
+
+  function findInTree(item: Renderable, target: Renderable): boolean {
+    for (const child of item.getChildren()) {
+      if (child === target) return true
+      if (findInTree(child, target)) return true
+    }
+    return false
+  }
+
+  function refocusRoot() {
     setTimeout(() => {
       if (store.stack.length > 0) return
-      if (!focus) return
-      if (focus.isDestroyed) return
-      function find(item: Renderable) {
-        for (const child of item.getChildren()) {
-          if (child === focus) return true
-          if (find(child)) return true
-        }
-        return false
-      }
-      const found = find(renderer.root)
-      if (!found) return
-      focus.focus()
+      if (!rootFocus) return
+      if (rootFocus.isDestroyed) return
+      if (!findInTree(renderer.root, rootFocus)) return
+      rootFocus.focus()
     }, 1)
   }
 
-  function popTop() {
+  function restoreFrameFocus(frameId: number) {
+    const target = savedFocusByFrame.get(frameId)
+    const run = () => {
+      if (store.stack.at(-1)?.id !== frameId) return
+      if (!target || target.isDestroyed) return
+      if (!findInTree(renderer.root, target)) return
+      target.focus()
+    }
+    queueMicrotask(() => setTimeout(run, 0))
+  }
+
+  function captureCurrentFocusBeforeTransition() {
+    const current = renderer.currentFocusedRenderable
+    if (store.stack.length === 0) {
+      rootFocus = current
+      rootFocus?.blur()
+      return
+    }
+    const top = store.stack.at(-1)
+    if (top) {
+      savedFocusByFrame.set(top.id, current)
+      current?.blur()
+    }
+  }
+
+  function makeFrame(element: () => JSX.Element, onClose: (() => void) | undefined, opts: DialogPushOptions): DialogFrame {
+    return {
+      id: nextFrameId++,
+      element,
+      onClose,
+      key: opts.key,
+      size: opts.size ?? "medium",
+      nodeId: opts.nodeId,
+      title: opts.title,
+      transient: opts.transient ?? false,
+      centered: opts.centered ?? false,
+      fit: opts.fit ?? false,
+      tight: opts.tight ?? false,
+    }
+  }
+
+  function applyLayoutToFrameIndex(idx: number, opts: DialogPushOptions) {
+    if (opts.size !== undefined) setStore("stack", idx, "size", opts.size)
+    if (opts.centered !== undefined) setStore("stack", idx, "centered", opts.centered)
+    if (opts.fit !== undefined) setStore("stack", idx, "fit", opts.fit)
+    if (opts.tight !== undefined) setStore("stack", idx, "tight", opts.tight)
+    if (opts.title !== undefined) setStore("stack", idx, "title", opts.title)
+  }
+
+  function setFrameField<K extends "size" | "centered" | "fit" | "tight">(
+    field: K,
+    value: DialogFrame[K],
+    frameId?: number,
+  ) {
     if (store.stack.length === 0) return
-    const current = store.stack.at(-1)
-    const nextStack = store.stack.slice(0, -1)
+    const idx =
+      frameId !== undefined ? store.stack.findIndex((item) => item.id === frameId) : store.stack.length - 1
+    if (idx === -1) return
+    setStore("stack", idx, field, value)
+  }
+
+  function back() {
+    if (store.stack.length === 0) return
+    const stack = store.stack
+    const popped: DialogFrame[] = []
+    let cursor = stack.length - 1
+    popped.push(stack[cursor])
+    cursor -= 1
+    while (cursor >= 0 && stack[cursor].transient) {
+      popped.push(stack[cursor])
+      cursor -= 1
+    }
+    const nextStack = stack.slice(0, cursor + 1)
+    for (const item of popped) {
+      savedFocusByFrame.delete(item.id)
+    }
+    setStore("stack", nextStack)
+    for (const item of popped) {
+      item.onClose?.()
+    }
     const nextTop = nextStack.at(-1)
-    current?.onClose?.()
-    batch(() => {
-      setStore("centered", false)
-      setStore("fit", false)
-      setStore("tight", false)
-      if (nextTop) setStore("size", nextTop.size ?? "medium")
-      else setStore("size", "medium")
-      setStore("stack", nextStack)
-    })
-    refocus()
+    if (nextTop) restoreFrameFocus(nextTop.id)
+    else refocusRoot()
+  }
+
+  function push(
+    input: () => JSX.Element,
+    onCloseOrOpts?: (() => void) | DialogPushOptions,
+    maybeOpts?: DialogPushOptions,
+  ) {
+    const { onClose, opts } = normalizeDialogArgs(onCloseOrOpts, maybeOpts)
+    captureCurrentFocusBeforeTransition()
+
+    // 1. Auto-evict trailing transient frames on forward transition (no cancel side effects).
+    let baseEnd = store.stack.length
+    while (baseEnd > 0 && store.stack[baseEnd - 1].transient) {
+      savedFocusByFrame.delete(store.stack[baseEnd - 1].id)
+      baseEnd -= 1
+    }
+    const base = store.stack.slice(0, baseEnd)
+
+    // 2. Cycle compression on nodeId.
+    if (opts.nodeId !== undefined) {
+      const idx = base.findIndex((item) => item.nodeId === opts.nodeId)
+      if (idx !== -1) {
+        for (let i = idx + 1; i < base.length; i++) {
+          savedFocusByFrame.delete(base[i].id)
+        }
+        const targetFrame = base[idx]
+        batch(() => {
+          setStore("stack", base.slice(0, idx + 1))
+          applyLayoutToFrameIndex(idx, opts)
+        })
+        restoreFrameFocus(targetFrame.id)
+        return
+      }
+    }
+
+    const nextFrame = makeFrame(input, onClose, opts)
+    setStore("stack", [...base, nextFrame])
+  }
+
+  function replaceTop(
+    input: () => JSX.Element,
+    onCloseOrOpts?: (() => void) | DialogPushOptions,
+    maybeOpts?: DialogPushOptions,
+  ) {
+    if (store.stack.length === 0) {
+      push(input, onCloseOrOpts, maybeOpts)
+      return
+    }
+    const { onClose, opts } = normalizeDialogArgs(onCloseOrOpts, maybeOpts)
+    const top = store.stack[store.stack.length - 1]
+    savedFocusByFrame.delete(top.id)
+
+    let baseEnd = store.stack.length - 1
+    if (top.transient) {
+      while (baseEnd > 0 && store.stack[baseEnd - 1].transient) {
+        savedFocusByFrame.delete(store.stack[baseEnd - 1].id)
+        baseEnd -= 1
+      }
+    }
+    const base = store.stack.slice(0, baseEnd)
+
+    if (opts.nodeId !== undefined) {
+      const idx = base.findIndex((item) => item.nodeId === opts.nodeId)
+      if (idx !== -1) {
+        for (let i = idx + 1; i < base.length; i++) {
+          savedFocusByFrame.delete(base[i].id)
+        }
+        const targetFrame = base[idx]
+        batch(() => {
+          setStore("stack", base.slice(0, idx + 1))
+          applyLayoutToFrameIndex(idx, opts)
+        })
+        restoreFrameFocus(targetFrame.id)
+        return
+      }
+    }
+
+    const nextFrame = makeFrame(input, onClose, opts)
+    setStore("stack", [...base, nextFrame])
+  }
+
+  function replace(
+    input: () => JSX.Element,
+    onCloseOrOpts?: (() => void) | DialogPushOptions,
+    maybeOpts?: DialogPushOptions,
+  ) {
+    const { onClose, opts } = normalizeDialogArgs(onCloseOrOpts, maybeOpts)
+    if (store.stack.length === 0) {
+      rootFocus = renderer.currentFocusedRenderable
+      rootFocus?.blur()
+    }
+    const previous = store.stack.slice()
+    savedFocusByFrame.clear()
+    const nextFrame = makeFrame(input, onClose, opts)
+    setStore("stack", [nextFrame])
+    for (const item of previous) {
+      item.onClose?.()
+    }
+  }
+
+  function clear() {
+    const previous = store.stack.slice()
+    savedFocusByFrame.clear()
+    setStore("stack", [])
+    for (const item of previous) {
+      item.onClose?.()
+    }
+    refocusRoot()
+  }
+
+  function canGoBack() {
+    const stack = store.stack
+    for (let i = stack.length - 2; i >= 0; i--) {
+      if (!stack[i].transient) return true
+    }
+    return false
+  }
+
+  function parentTitle() {
+    const stack = store.stack
+    for (let i = stack.length - 2; i >= 0; i--) {
+      if (!stack[i].transient) return stack[i].title
+    }
+    return undefined
   }
 
   Keymap.createLayer(() => ({
@@ -446,7 +689,7 @@ function init() {
             renderer.clearSelection()
             return
           }
-          popTop()
+          back()
         },
       },
       {
@@ -464,109 +707,55 @@ function init() {
             else editor.setText("")
             return
           }
-          popTop()
+          back()
         },
       },
     ],
   }))
 
   return {
-    clear() {
-      for (const item of store.stack) {
-        if (item.onClose) item.onClose()
-      }
-      batch(() => {
-        setStore("size", "medium")
-        setStore("centered", false)
-        setStore("fit", false)
-        setStore("tight", false)
-        setStore("stack", [])
-      })
-      refocus()
-    },
-    push(input: () => JSX.Element, onClose?: () => void, options?: { key?: unknown; size?: DialogSize }) {
-      if (store.stack.length === 0) {
-        focus = renderer.currentFocusedRenderable
-        focus?.blur()
-      }
-      const nextSize = options?.size ?? "medium"
-      batch(() => {
-        setStore("size", nextSize)
-        setStore("centered", false)
-        setStore("fit", false)
-        setStore("tight", false)
-        setStore("stack", [
-          ...store.stack,
-          {
-            element: input,
-            onClose,
-            key: options?.key,
-            size: nextSize,
-          },
-        ])
-      })
-    },
+    clear,
+    push,
+    replaceTop,
+    replace,
+    back,
     pop() {
-      popTop()
+      back()
     },
-    replace(input: () => JSX.Element, onClose?: () => void, options?: { key?: unknown; size?: DialogSize }) {
-      if (store.stack.length === 0) {
-        focus = renderer.currentFocusedRenderable
-        focus?.blur()
-      }
-      for (const item of store.stack) {
-        if (item.onClose) item.onClose()
-      }
-      const nextSize = options?.size ?? "medium"
-      batch(() => {
-        setStore("size", nextSize)
-        setStore("centered", false)
-        setStore("fit", false)
-        setStore("tight", false)
-        setStore("stack", [
-          {
-            element: input,
-            onClose,
-            key: options?.key,
-            size: nextSize,
-          },
-        ])
-      })
+    canGoBack,
+    parentTitle,
+    isTopFrame() {
+      return true
     },
     get stack() {
       return store.stack
     },
     get size() {
-      return store.size
+      return store.stack.at(-1)?.size ?? "medium"
     },
     get centered() {
-      return store.centered
+      return store.stack.at(-1)?.centered ?? false
     },
     get key() {
       return store.stack.at(-1)?.key
     },
-    setSize(size: "medium" | "large" | "xlarge") {
-      batch(() => {
-        setStore("size", size)
-        if (store.stack.length > 0) {
-          setStore("stack", store.stack.length - 1, "size", size)
-        }
-      })
+    setSize(size: DialogSize, frameId?: number) {
+      setFrameField("size", size, frameId)
     },
-    setCentered(centered: boolean) {
-      setStore("centered", centered)
+    setCentered(centered: boolean, frameId?: number) {
+      setFrameField("centered", centered, frameId)
     },
     get fit() {
-      return store.fit
+      return store.stack.at(-1)?.fit ?? false
     },
-    setFit(fit: boolean) {
-      setStore("fit", fit)
+    setFit(fit: boolean, frameId?: number) {
+      setFrameField("fit", fit, frameId)
     },
     get tight() {
-      return store.tight
+      return store.stack.at(-1)?.tight ?? false
     },
-    setTight(tight: boolean) {
-      setStore("tight", tight)
+    setTight(tight: boolean, frameId?: number) {
+      setFrameField("tight", tight, frameId)
     },
   }
 }
@@ -604,14 +793,32 @@ export function DialogProvider(props: ParentProps) {
       >
         <Show when={value.stack.length}>
           <Dialog
-            onClose={() => value.clear()}
+            onClose={() => value.back()}
             size={value.size}
             centered={value.centered}
             fit={value.fit}
           >
-            <Show when={value.stack.at(-1)} keyed>
-              {(item) => item.element()}
-            </Show>
+            <For each={value.stack}>
+              {(item, idx) => {
+                const isTop = () => idx() === value.stack.length - 1
+                const fc: DialogFrameContextValue = {
+                  frameId: item.id,
+                  index: idx,
+                  isTop,
+                }
+                return (
+                  <frameCtx.Provider value={fc}>
+                    <box
+                      visible={isTop()}
+                      height={isTop() ? undefined : 0}
+                      overflow="hidden"
+                    >
+                      {item.element()}
+                    </box>
+                  </frameCtx.Provider>
+                )
+              }}
+            </For>
           </Dialog>
         </Show>
       </box>
@@ -619,10 +826,18 @@ export function DialogProvider(props: ParentProps) {
   )
 }
 
-export function useDialog() {
+export function useDialog(): DialogContext {
   const value = useContext(ctx)
   if (!value) {
     throw new Error("useDialog must be used within a DialogProvider")
   }
-  return value
+  const frame = useContext(frameCtx)
+  if (!frame) return value
+  return Object.create(value, {
+    isTopFrame: { value: () => frame.isTop() },
+    setSize: { value: (size: DialogSize) => value.setSize(size, frame.frameId) },
+    setCentered: { value: (centered: boolean) => value.setCentered(centered, frame.frameId) },
+    setFit: { value: (fit: boolean) => value.setFit(fit, frame.frameId) },
+    setTight: { value: (tight: boolean) => value.setTight(tight, frame.frameId) },
+  })
 }

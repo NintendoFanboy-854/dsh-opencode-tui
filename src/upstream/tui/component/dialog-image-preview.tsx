@@ -84,6 +84,7 @@ export function DialogImagePreview(props: { images: readonly ImagePreviewItem[];
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: dialog.isTopFrame(),
     commands: [
       { bind: "left", title: "上一张", group: "对话框", run: () => move(-1) },
       { bind: "right", title: "下一张", group: "对话框", run: () => move(1) },
@@ -96,7 +97,6 @@ export function DialogImagePreview(props: { images: readonly ImagePreviewItem[];
       header={
         <DialogHeader
           title={`图片预览 (第 ${Math.min(index() + 1, total())} / ${props.images.length} 张)`}
-          closeLabel="关闭 esc"
         />
       }
       footer={{
@@ -108,7 +108,6 @@ export function DialogImagePreview(props: { images: readonly ImagePreviewItem[];
                   { title: "下一张", key: "→", onTrigger: () => move(1) },
                 ]
               : []),
-            { title: "关闭", key: "esc", onTrigger: () => dialog.clear() },
           ],
         },
         get children() {
@@ -139,7 +138,7 @@ export function DialogImagePreview(props: { images: readonly ImagePreviewItem[];
               ? "无法加载图片预览"
               : (current()?.mention?.text ?? `第 ${index() + 1} 张图片`)}
           </text>
-          <text fg={theme.text.muted} onMouseUp={() => (props.images.length > 1 ? move(1) : dialog.clear())}>
+          <text fg={theme.text.muted} onMouseUp={() => (props.images.length > 1 ? move(1) : dialog.back())}>
             {props.images.length > 1 ? "下一张 →" : "关闭"}
           </text>
         </box>

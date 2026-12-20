@@ -52,16 +52,17 @@ export function DialogModel(props: { integrationID?: string }) {
       return
     }
     if (list.length > 0) {
-      dialog.replace(() => <DialogVariant />)
+      dialog.push(() => <DialogVariant />, { nodeId: "tui:variant", title: "推理强度" })
       return
     }
     dialog.clear()
   }
 
   function connect() {
-    dialog.replace(() => (
-      <DialogIntegration onConnected={(integrationID) => openAfterSignIn(local, dialog, integrationID)} />
-    ))
+    dialog.push(
+      () => <DialogIntegration onConnected={(integrationID) => openAfterSignIn(local, dialog, integrationID)} />,
+      { nodeId: "tui:integration", title: "连接服务" },
+    )
   }
 
   return (

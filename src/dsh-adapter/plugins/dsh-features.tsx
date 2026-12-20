@@ -26,7 +26,7 @@ import { DialogConfirm } from '@opencode/tui/ui/dialog-confirm'
 import { DialogPrompt } from '@opencode/tui/ui/dialog-prompt'
 import { DialogSelect, type DialogSelectOption } from '@opencode/tui/ui/dialog-select'
 import { useToast } from '@opencode/tui/ui/toast'
-import { createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js'
+import { createMemo, createSignal, For, type JSX, onCleanup, onMount, Show } from 'solid-js'
 
 export const DSH_PLUGIN_ID = 'dsh.features'
 export const DSH_STATE_URL = 'http://dsh.local/api/dsh/state'
@@ -51,6 +51,97 @@ export const DSH_DEEPSEEK_MESSAGES_URL = 'http://dsh.local/api/dsh/deepseek/mess
 export const DSH_DEEPSEEK_SEARCH_URL = 'http://dsh.local/api/dsh/deepseek/search'
 export const DSH_DEEPSEEK_FETCH_URL = 'http://dsh.local/api/dsh/deepseek/fetch'
 export const MAX_FEEDBACK_NOTE_BYTES = 8192
+
+export type DshDialogPushOptions = {
+  key?: unknown
+  size?: 'medium' | 'large' | 'xlarge'
+  nodeId?: string
+  title?: string
+  transient?: boolean
+  centered?: boolean
+  fit?: boolean
+  tight?: boolean
+  onClose?: () => void
+}
+
+type SemanticDialogCompat = ReturnType<typeof useDialog> & {
+  push?: (
+    input: () => unknown,
+    onCloseOrOpts?: (() => void) | DshDialogPushOptions,
+    options?: DshDialogPushOptions,
+  ) => void
+  replaceTop?: (input: () => unknown, options?: DshDialogPushOptions) => void
+  back?: () => void
+  canGoBack?: () => boolean
+  parentTitle?: () => string | undefined
+  isTopFrame?: () => boolean
+}
+
+function dshDialogPush(
+  dialog: ReturnType<typeof useDialog>,
+  input: () => JSX.Element,
+  opts?: DshDialogPushOptions,
+): void {
+  const d = dialog as SemanticDialogCompat
+  if (typeof d.replaceTop === 'function' && typeof d.push === 'function') {
+    d.push(input, opts)
+    return
+  }
+  if (typeof d.push === 'function') {
+    d.push(input, opts?.onClose, { key: opts?.key, size: opts?.size })
+    return
+  }
+  dialog.replace(input, opts?.onClose, { key: opts?.key, size: opts?.size })
+}
+
+function dshDialogReplaceTop(
+  dialog: ReturnType<typeof useDialog>,
+  input: () => JSX.Element,
+  opts?: DshDialogPushOptions,
+): void {
+  const d = dialog as SemanticDialogCompat
+  if (typeof d.replaceTop === 'function') {
+    d.replaceTop(input, opts)
+    return
+  }
+  if (dialog.stack.length > 1 && typeof d.pop === 'function' && typeof d.push === 'function') {
+    d.pop()
+    d.push(input, opts?.onClose, { key: opts?.key, size: opts?.size })
+    return
+  }
+  dialog.replace(input, opts?.onClose, { key: opts?.key, size: opts?.size })
+}
+
+function dshDialogBack(dialog: ReturnType<typeof useDialog>): void {
+  const d = dialog as SemanticDialogCompat
+  if (typeof d.back === 'function') {
+    d.back()
+    return
+  }
+  if (dialog.stack.length > 1) {
+    dialog.pop()
+    return
+  }
+  dialog.clear()
+}
+
+function dshDialogCanGoBack(dialog: ReturnType<typeof useDialog>): boolean {
+  const d = dialog as SemanticDialogCompat
+  if (typeof d.canGoBack === 'function') return d.canGoBack()
+  return dialog.stack.length > 1
+}
+
+function dshDialogParentTitle(dialog: ReturnType<typeof useDialog>): string | undefined {
+  const d = dialog as SemanticDialogCompat
+  if (typeof d.parentTitle === 'function') return d.parentTitle()
+  return undefined
+}
+
+function dshDialogIsTopFrame(dialog: ReturnType<typeof useDialog>): boolean {
+  const d = dialog as SemanticDialogCompat
+  if (typeof d.isTopFrame === 'function') return d.isTopFrame()
+  return true
+}
 
 const FALLBACK_INSPECTION_RE = /^(?:read|fs_read|read_file|view|view_file|file_read)$/i
 
@@ -900,40 +991,46 @@ const PERMISSION_MODES: ReadonlyArray<{
   readonly value: string
   readonly title: string
   readonly description: string
+  readonly color: string
   readonly aliases?: readonly string[]
 }> = [
   {
-    value: 'default',
-    title: '默认模式（修改与命令均需确认）',
-    description: '在修改工作区文件或执行终端命令前弹出确认提示',
-    aliases: ['ask', 'workspace-write'],
+    value: 'read-only',
+    title: '只读模式',
+    description: '只读浏览与分析，禁止写入与危险命令',
+    color: '#38bdf8',
+    aliases: ['readonly', 'plan-only'],
   },
   {
-    value: 'accept-edits',
-    title: '自动批准文件编辑',
-    description: '自动允许工作区文件读写修改，执行终端命令时仍需确认',
-    aliases: ['auto'],
+    value: 'workspace-write',
+    title: '读写模式',
+    description: '默认工作区读写与受控命令审批',
+    color: '#5b9bd5',
+    aliases: ['default', 'ask'],
   },
   {
-    value: 'plan-only',
-    title: '仅规划只读模式',
-    description: '仅允许只读检索与方案规划，拦截所有写入与命令工具',
-    aliases: ['read-only', 'readonly'],
-  },
-  {
-    value: 'bypass',
-    title: '完全放行模式（跳过审批）',
-    description: '无限制执行文件修改与终端命令，不弹出权限确认',
-    aliases: ['full-access', 'danger-full-access'],
+    value: 'danger-full-access',
+    title: '完全模式',
+    description: '完全文件系统与命令执行权限，跳过常规审批',
+    color: '#ef4444',
+    aliases: ['bypass', 'full-access'],
   },
 ]
 
+const AUTO_PERMISSION_PRESET = {
+  value: 'auto',
+  title: '自动模式',
+  description: '宿主动态提供的自动审批预设',
+  color: '#a855f7',
+} as const
+
 function canonicalizePermissionValue(mode: string): string {
   const clean = mode.trim().toLowerCase()
+  if (clean === 'auto') return 'auto'
   for (const item of PERMISSION_MODES) {
     if (item.value === clean || item.aliases?.includes(clean)) return item.value
   }
-  return clean || 'default'
+  return clean || 'workspace-write'
 }
 
 function formatTaskStatusLabel(status: string): string {
@@ -958,6 +1055,10 @@ export function DshPermissionDialog(props: {
   const [busy, setBusy] = createSignal(false)
 
   const currentMode = createMemo(() => canonicalizePermissionValue(state().permissionMode))
+  const planModeActive = createMemo(() => {
+    const raw = state() as DshStateSnapshot & { planMode?: boolean; interactionMode?: string }
+    return Boolean(raw.planMode || raw.interactionMode === 'plan')
+  })
   const toolCountLabel = createMemo(() => `已加载 ${state().registeredToolNames.length} 个工具`)
 
   const options = createMemo<DialogSelectOption<string>[]>(() => {
@@ -965,12 +1066,14 @@ export function DshPermissionDialog(props: {
     if (Array.isArray(live) && live.length > 0) {
       const mapped: DialogSelectOption<string>[] = live.map((item) => {
         const canonical = canonicalizePermissionValue(item.name)
-        const known = PERMISSION_MODES.find((m) => m.value === canonical)
+        const known = canonical === 'auto'
+          ? AUTO_PERMISSION_PRESET
+          : PERMISSION_MODES.find((m) => m.value === canonical)
         const hasCustomTitle = Boolean(item.title && item.title.trim() && item.title.trim() !== item.name)
         const hasCustomDesc = Boolean(item.description && item.description.trim() && item.description.trim() !== item.name)
         const title = hasCustomTitle ? item.title! : (known?.title ?? item.title ?? item.name)
         const description = hasCustomDesc ? item.description! : (known?.description ?? item.description ?? item.name)
-        const aliases = known?.aliases ?? []
+        const aliases = 'aliases' in (known ?? {}) ? ((known as { aliases?: readonly string[] }).aliases ?? []) : []
         const filterValue = known?.value ?? item.name
         return {
           title,
@@ -1008,7 +1111,7 @@ export function DshPermissionDialog(props: {
   return (
     <DialogSelect
       title={`权限审批模式（${toolCountLabel()}）`}
-      description={`当前代理会话共注册 ${state().registeredToolNames.length} 个可用工具`}
+      description={`当前代理会话共注册 ${state().registeredToolNames.length} 个可用工具 · 规划模式：${planModeActive() ? '已开启（#f5a742，按 Tab 切换）' : '未开启（按 Tab 切换）'}`}
       placeholder="筛选权限审批模式"
       options={options()}
       current={currentMode()}
@@ -1327,19 +1430,20 @@ export function DshScheduleDialog(props: {
   onMount(() => dialog.setSize('large'))
 
   const openCreatePrompt = () => {
-    dialog.replace(() => (
-      <DshScheduleCreatePrompt
-        customFetch={props.customFetch}
-        onDone={(nextState) => {
-          dialog.replace(() => (
-            <DshScheduleDialog
-              customFetch={props.customFetch}
-              initialState={nextState}
-            />
-          ))
-        }}
-      />
-    ))
+    dshDialogPush(
+      dialog,
+      () => (
+        <DshScheduleCreatePrompt
+          customFetch={props.customFetch}
+          onDone={(nextState) => {
+            if (nextState) setState(nextState)
+            else void reload()
+            dshDialogBack(dialog)
+          }}
+        />
+      ),
+      { nodeId: 'dsh:schedule-create', title: '新建定时任务', transient: true },
+    )
   }
 
   const toggleSchedule = (id: string) => {
@@ -1371,31 +1475,36 @@ export function DshScheduleDialog(props: {
     const target = state().schedules.find((item) => item.id === id)
     if (!target || busy()) return
     const snapshot = state()
-    dialog.replace(() => (
-      <DialogConfirm
-        title="删除定时任务"
-        message={`确认删除定时任务 "${target.schedule}"（${target.prompt}）？`}
-        label={{ confirm: '删除', cancel: '取消' }}
-        onCancel={() => {
-          dialog.replace(() => <DshScheduleDialog customFetch={props.customFetch} initialState={snapshot} />)
-        }}
-        onConfirm={() => {
-          void dispatchDshAction('deleteSchedule', { id: target.id }, props.customFetch).then((res) => {
-            if (!res.ok) {
-              toast.show({ variant: 'error', title: '定时任务', message: res.error ?? '删除定时任务失败' })
-              dialog.replace(() => <DshScheduleDialog customFetch={props.customFetch} initialState={snapshot} />)
-              return
-            }
-            toast.show({
-              variant: 'success',
-              title: '定时任务',
-              message: res.message ?? `已删除定时任务 ${target.id}`,
+    void snapshot
+    dshDialogPush(
+      dialog,
+      () => (
+        <DialogConfirm
+          title="删除定时任务"
+          message={`确认删除定时任务 "${target.schedule}"（${target.prompt}）？`}
+          label={{ confirm: '删除', cancel: '取消' }}
+          onCancel={() => dshDialogBack(dialog)}
+          onConfirm={() => {
+            void dispatchDshAction('deleteSchedule', { id: target.id }, props.customFetch).then((res) => {
+              if (!res.ok) {
+                toast.show({ variant: 'error', title: '定时任务', message: res.error ?? '删除定时任务失败' })
+                dshDialogBack(dialog)
+                return
+              }
+              if (res.state) setState(res.state)
+              else void reload()
+              toast.show({
+                variant: 'success',
+                title: '定时任务',
+                message: res.message ?? `已删除定时任务 ${target.id}`,
+              })
+              dshDialogBack(dialog)
             })
-            dialog.replace(() => <DshScheduleDialog customFetch={props.customFetch} initialState={res.state} />)
-          })
-        }}
-      />
-    ))
+          }}
+        />
+      ),
+      { nodeId: 'dsh:schedule-delete', title: '删除定时任务', transient: true },
+    )
   }
 
   const options = createMemo<DialogSelectOption<string>[]>(() =>
@@ -1966,13 +2075,17 @@ export function DshFeedbackDialog(props: { customFetch?: typeof globalThis.fetch
       renderFilter={false}
       options={options}
       onSelect={(option) => {
-        dialog.replace(() => (
-          <DshFeedbackNotePrompt
-            rating={option.value}
-            customFetch={props.customFetch}
-            onBack={() => dialog.replace(() => <DshFeedbackDialog customFetch={props.customFetch} />)}
-          />
-        ))
+        dshDialogPush(
+          dialog,
+          () => (
+            <DshFeedbackNotePrompt
+              rating={option.value}
+              customFetch={props.customFetch}
+              onBack={() => dshDialogBack(dialog)}
+            />
+          ),
+          { nodeId: 'dsh:feedback-note', title: '补充反馈说明', transient: true },
+        )
       }}
     />
   )
@@ -2652,29 +2765,33 @@ export function DshSettingsDialog(props: {
     onBack: () => void,
   ) => {
     const initialText = currentVal === undefined ? '' : JSON.stringify(currentVal, null, 2)
-    dialog.replace(() => (
-      <DialogPrompt
-        title={`进阶：编辑原始 JSON（${ns}.${label}）`}
-        subtitle="仅建议熟悉配置结构的进阶用户直接编辑 JSON 文本"
-        placeholder="输入 JSON 格式配置"
-        value={initialText}
-        submitLabel="保存"
-        onCancel={onBack}
-        onConfirm={(raw) => {
-          const trimmed = raw.trim()
-          let parsed: unknown = null
-          try {
-            parsed = trimmed ? JSON.parse(trimmed) : null
-          } catch {
-            toast.show({ variant: 'error', title: '格式错误', message: '请输入有效的 JSON 内容' })
-            return
-          }
-          void applySettingOp(ns, fieldPath, label, parsed, revision).then(() => {
-            dialog.replace(() => <DshSettingsDialog customFetch={props.customFetch} />)
-          })
-        }}
-      />
-    ))
+    dshDialogPush(
+      dialog,
+      () => (
+        <DialogPrompt
+          title={`进阶：编辑原始 JSON（${ns}.${label}）`}
+          subtitle="仅建议熟悉配置结构的进阶用户直接编辑 JSON 文本"
+          placeholder="输入 JSON 格式配置"
+          value={initialText}
+          submitLabel="保存"
+          onCancel={onBack}
+          onConfirm={(raw) => {
+            const trimmed = raw.trim()
+            let parsed: unknown = null
+            try {
+              parsed = trimmed ? JSON.parse(trimmed) : null
+            } catch {
+              toast.show({ variant: 'error', title: '格式错误', message: '请输入有效的 JSON 内容' })
+              return
+            }
+            void applySettingOp(ns, fieldPath, label, parsed, revision).then(() => {
+              dshDialogBack(dialog)
+            })
+          }}
+        />
+      ),
+      { nodeId: `dsh:settings-json:${ns}.${label}`, title: `编辑 ${label}`, transient: true },
+    )
   }
 
   const parseScalarInput = (raw: string, template: unknown): { ok: true; value: unknown } | { ok: false } => {
@@ -3004,34 +3121,38 @@ export function DshSettingsDialog(props: {
           return
         }
         if (field.type === 'enum' && Array.isArray(field.enum) && field.enum.length > 0) {
-          dialog.replace(() => (
-            <DialogSelect
-              title={`选择 ${ns}.${field.key}`}
-              options={field.enum!.map((v) => ({
-                title: String(v),
-                value: v,
-                footer: v === field.current ? '当前值' : '',
-              }))}
-              current={field.current}
-              onSelect={(picked) => {
-                void applySettingOp(ns, field.path, field.key, picked.value, revision).then(() => {
-                  dialog.replace(() => <DshSettingsDialog customFetch={props.customFetch} />)
-                })
-              }}
-            />
-          ))
+          dshDialogPush(
+            dialog,
+            () => (
+              <DialogSelect
+                title={`选择 ${ns}.${field.key}`}
+                options={field.enum!.map((v) => ({
+                  title: String(v),
+                  value: v,
+                  footer: v === field.current ? '当前值' : '',
+                }))}
+                current={field.current}
+                onSelect={(picked) => {
+                  void applySettingOp(ns, field.path, field.key, picked.value, revision).then(() => {
+                    dshDialogBack(dialog)
+                  })
+                }}
+              />
+            ),
+            { nodeId: `dsh:settings-enum:${ns}.${field.key}`, title: `选择 ${field.key}`, transient: true },
+          )
           return
         }
         if (Array.isArray(field.current)) {
           openArrayEditor(ns, field.path, field.key, [...field.current], revision, () => {
-            dialog.replace(() => <DshSettingsDialog customFetch={props.customFetch} />)
+            dshDialogBack(dialog)
           })
           return
         }
         if (isPlainObjectValue(field.current) || field.type === 'json') {
           const objVal = isPlainObjectValue(field.current) ? field.current : {}
           openObjectEditor(ns, field.path, field.key, { ...objVal }, revision, () => {
-            dialog.replace(() => <DshSettingsDialog customFetch={props.customFetch} />)
+            dshDialogBack(dialog)
           })
           return
         }
@@ -3044,31 +3165,35 @@ export function DshSettingsDialog(props: {
           json: '结构化配置',
         }
         const fieldTypeLabel = fieldTypeLabelMap[field.type] ?? '配置'
-        dialog.replace(() => (
-          <DialogPrompt
-            title={`编辑 ${ns}.${field.key}`}
-            subtitle={field.description || `请输入新的${fieldTypeLabel}值`}
-            placeholder={`输入${fieldTypeLabel}值`}
-            value={initialText}
-            submitLabel="保存"
-            onCancel={() => dialog.replace(() => <DshSettingsDialog customFetch={props.customFetch} />)}
-            onConfirm={(raw) => {
-              const trimmed = raw.trim()
-              let parsed: unknown = trimmed
-              if (field.type === 'number' || field.type === 'integer') {
-                const num = Number(trimmed)
-                if (!trimmed || !Number.isFinite(num)) {
-                  toast.show({ variant: 'error', title: '格式错误', message: '请输入有效的数字' })
-                  return
+        dshDialogPush(
+          dialog,
+          () => (
+            <DialogPrompt
+              title={`编辑 ${ns}.${field.key}`}
+              subtitle={field.description || `请输入新的${fieldTypeLabel}值`}
+              placeholder={`输入${fieldTypeLabel}值`}
+              value={initialText}
+              submitLabel="保存"
+              onCancel={() => dshDialogBack(dialog)}
+              onConfirm={(raw) => {
+                const trimmed = raw.trim()
+                let parsed: unknown = trimmed
+                if (field.type === 'number' || field.type === 'integer') {
+                  const num = Number(trimmed)
+                  if (!trimmed || !Number.isFinite(num)) {
+                    toast.show({ variant: 'error', title: '格式错误', message: '请输入有效的数字' })
+                    return
+                  }
+                  parsed = field.type === 'integer' ? Math.trunc(num) : num
                 }
-                parsed = field.type === 'integer' ? Math.trunc(num) : num
-              }
-              void applySettingOp(ns, field.path, field.key, parsed, revision).then(() => {
-                dialog.replace(() => <DshSettingsDialog customFetch={props.customFetch} />)
-              })
-            }}
-          />
-        ))
+                void applySettingOp(ns, field.path, field.key, parsed, revision).then(() => {
+                  dshDialogBack(dialog)
+                })
+              }}
+            />
+          ),
+          { nodeId: `dsh:settings-scalar:${ns}.${field.key}`, title: `编辑 ${field.key}`, transient: true },
+        )
       }}
     />
   )
@@ -3398,7 +3523,7 @@ export function DshUpdateDialog(props: {
         } else if (option.value.kind === 'apply' && option.value.version) {
           void runApply(option.value.version)
         } else if (option.value.kind === 'upstream') {
-          dialog.replace(() => <DshUpstreamSyncDialog customFetch={props.customFetch} />)
+          dshDialogPush(dialog, () => <DshUpstreamSyncDialog customFetch={props.customFetch} />, { nodeId: 'dsh:upstream-sync', title: '上游同步', size: 'large' })
         }
       }}
     />
@@ -3542,7 +3667,7 @@ export function DshUpstreamSyncDialog(props: {
         } else if (option.value.kind === 'guide') {
           toast.show({ variant: 'info', title: '同步检查指引', message: '请在终端执行 npm run sync:upstream -- --check' })
         } else if (option.value.kind === 'back') {
-          dialog.replace(() => <DshUpdateDialog customFetch={props.customFetch} />)
+          dshDialogPush(dialog, () => <DshUpdateDialog customFetch={props.customFetch} />, { nodeId: 'dsh:update', title: '版本更新', size: 'large' })
         }
       }}
     />
@@ -3684,7 +3809,7 @@ export function DshBalanceDialog(props: {
             toast.show({ variant: 'info', title: '账户余额', message: '已完成余额刷新' })
           })
         } else if (option.value === 'hub') {
-          dialog.push(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)
+          dshDialogPush(dialog, () => <DshDeepSeekHubDialog customFetch={props.customFetch} />, { nodeId: 'dsh:hub', title: 'DeepSeek 功能中心', size: 'large' })
         }
       }}
     />
@@ -3739,8 +3864,11 @@ export function DshFilesDialog(props: {
     }
   }
 
+  let hasLoadedFiles = false
   onMount(() => {
     dialog.setSize('large')
+    if (hasLoadedFiles) return
+    hasLoadedFiles = true
     void loadFiles()
   })
 
@@ -3815,76 +3943,96 @@ export function DshFilesDialog(props: {
     ].join('\n')
     const rawJson = JSON.stringify(target, null, 2)
 
-    dialog.push(() => (
-      <DialogSelect
-        title={`文件操作：${target.filename}`}
-        description={`ID: ${target.id} · ${formatFileSizeBytes(target.bytes)} · 用途: ${target.purpose || 'user_data'}`}
-        placeholder="选择对该文件的操作"
-        options={[
-          { title: '  ├─ 查看文件详情', value: 'detail', category: '常用操作', description: '以中文结构化格式查看文件元数据', footer: 'Enter' },
-          { title: '  ├─ 对此文件执行文字识别（OCR）', value: 'ocr', category: '常用操作', description: '跳转到 OCR 工具面板继续识别', footer: '/ocr' },
-          { title: '  ├─ 删除此云端文件', value: 'delete', category: '常用操作', description: '确认后从官方云端移除此文件', footer: '删除' },
-          { title: '  └─ 返回云端文件列表', value: 'back', category: '常用操作', description: '返回上一级文件列表', footer: 'Esc' },
-          { title: '进阶：查看原始 JSON 元数据', value: 'raw', category: '进阶选项', description: '仅面向进阶用户查看接口原始 JSON', footer: 'JSON' },
-        ]}
-        onSelect={(act) => {
-          if (act.value === 'back') {
-            dialog.pop()
-          } else if (act.value === 'detail') {
-            dialog.push(() => (
-              <DshTextResultDialog
-                title={`文件详情（${target.filename}）`}
-                subtitle={`文件 ID：${target.id}`}
-                content={detailText}
-                rawJson={rawJson}
-              />
-            ))
-          } else if (act.value === 'raw') {
-            dialog.push(() => (
-              <DshTextResultDialog
-                title={`文件元数据（${target.filename}）`}
-                subtitle={`文件 ID：${target.id}`}
-                content=""
-                rawJson={rawJson}
-                mode="raw-only"
-              />
-            ))
-          } else if (act.value === 'ocr') {
-            dialog.push(() => <DshOcrDialog customFetch={props.customFetch} />)
-          } else if (act.value === 'delete') {
-            dialog.push(() => (
-              <DialogConfirm
-                title="删除云端文件"
-                message={`确定删除文件「${target.filename}」（${target.id}）吗？删除后无法恢复。`}
-                onConfirm={() => {
-                  if (busyLabel()) return
-                  setBusyLabel(`正在删除文件：${target.filename}`)
-                  dialog.pop()
-                  dialog.pop()
-                  void (async () => {
-                    try {
-                      const res = await fetchFn()(`${DSH_DEEPSEEK_FILES_URL}/${encodeURIComponent(target.id)}`, { method: 'DELETE' })
-                      const body = await res.json().catch(() => ({})) as { ok?: boolean; error?: { message?: string } }
-                      if (!res.ok || body.ok === false) {
-                        toast.show({ variant: 'error', title: '删除失败', message: body.error?.message || `HTTP ${String(res.status)}` })
-                      } else {
-                        toast.show({ variant: 'success', title: '已删除', message: target.filename })
-                      }
-                    } catch (err) {
-                      toast.show({ variant: 'error', title: '删除失败', message: err instanceof Error ? err.message : '请求异常' })
-                    } finally {
-                      setBusyLabel(null)
-                      await loadFiles()
-                    }
-                  })()
-                }}
-                onCancel={() => dialog.pop()}
-              />
-            ))
-          }
-        }}
-      />
-    ))
+    dshDialogPush(
+      dialog,
+      () => (
+        <DialogSelect
+          title={`文件操作：${target.filename}`}
+          description={`ID: ${target.id} · ${formatFileSizeBytes(target.bytes)} · 用途: ${target.purpose || 'user_data'}`}
+          placeholder="选择对该文件的操作"
+          options={[
+            { title: '  ├─ 查看文件详情', value: 'detail', category: '常用操作', description: '以中文结构化格式查看文件元数据', footer: 'Enter' },
+            { title: '  ├─ 对此文件执行文字识别（OCR）', value: 'ocr', category: '常用操作', description: '跳转到 OCR 工具面板继续识别', footer: '/ocr' },
+            { title: '  ├─ 删除此云端文件', value: 'delete', category: '常用操作', description: '确认后从官方云端移除此文件', footer: '删除' },
+            { title: '  └─ 返回云端文件列表', value: 'back', category: '常用操作', description: '返回上一级文件列表', footer: 'Esc' },
+            { title: '进阶：查看原始 JSON 元数据', value: 'raw', category: '进阶选项', description: '仅面向进阶用户查看接口原始 JSON', footer: 'JSON' },
+          ]}
+          onSelect={(act) => {
+            if (act.value === 'back') {
+              dshDialogBack(dialog)
+            } else if (act.value === 'detail') {
+              dshDialogPush(
+                dialog,
+                () => (
+                  <DshTextResultDialog
+                    title={`文件详情（${target.filename}）`}
+                    subtitle={`文件 ID：${target.id}`}
+                    content={detailText}
+                    rawJson={rawJson}
+                  />
+                ),
+                { transient: true, title: `文件详情（${target.filename}）` },
+              )
+            } else if (act.value === 'raw') {
+              dshDialogPush(
+                dialog,
+                () => (
+                  <DshTextResultDialog
+                    title={`文件元数据（${target.filename}）`}
+                    subtitle={`文件 ID：${target.id}`}
+                    content=""
+                    rawJson={rawJson}
+                    mode="raw-only"
+                  />
+                ),
+                { transient: true, title: `文件元数据（${target.filename}）` },
+              )
+            } else if (act.value === 'ocr') {
+              dshDialogPush(
+                dialog,
+                () => <DshOcrDialog customFetch={props.customFetch} />,
+                { nodeId: 'dsh:ocr', title: '文字识别（OCR）', size: 'large' },
+              )
+            } else if (act.value === 'delete') {
+              dshDialogPush(
+                dialog,
+                () => (
+                  <DialogConfirm
+                    title="删除云端文件"
+                    message={`确定删除文件「${target.filename}」（${target.id}）吗？删除后无法恢复。`}
+                    onConfirm={() => {
+                      if (busyLabel()) return
+                      setBusyLabel(`正在删除文件：${target.filename}`)
+                      dshDialogBack(dialog)
+                      dshDialogBack(dialog)
+                      void (async () => {
+                        try {
+                          const res = await fetchFn()(`${DSH_DEEPSEEK_FILES_URL}/${encodeURIComponent(target.id)}`, { method: 'DELETE' })
+                          const body = await res.json().catch(() => ({})) as { ok?: boolean; error?: { message?: string } }
+                          if (!res.ok || body.ok === false) {
+                            toast.show({ variant: 'error', title: '删除失败', message: body.error?.message || `HTTP ${String(res.status)}` })
+                          } else {
+                            toast.show({ variant: 'success', title: '已删除', message: target.filename })
+                          }
+                        } catch (err) {
+                          toast.show({ variant: 'error', title: '删除失败', message: err instanceof Error ? err.message : '请求异常' })
+                        } finally {
+                          setBusyLabel(null)
+                          await loadFiles()
+                        }
+                      })()
+                    }}
+                    onCancel={() => dshDialogBack(dialog)}
+                  />
+                ),
+                { transient: true, title: '删除云端文件' },
+              )
+            }
+          }}
+        />
+      ),
+      { transient: true, title: `文件操作：${target.filename}` },
+    )
   }
 
   const options = createMemo<DialogSelectOption<{ kind: 'upload' | 'refresh' | 'file' | 'hub'; file?: DeepSeekCloudFile }>[]>(() => {
@@ -3941,7 +4089,7 @@ export function DshFilesDialog(props: {
         } else if (option.value.kind === 'refresh') {
           void loadFiles()
         } else if (option.value.kind === 'hub') {
-          dialog.push(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)
+          dshDialogPush(dialog, () => <DshDeepSeekHubDialog customFetch={props.customFetch} />, { nodeId: 'dsh:hub', title: 'DeepSeek 功能中心', size: 'large' })
         } else if (option.value.kind === 'file' && option.value.file) {
           openFileActions(option.value.file)
         }
@@ -4127,11 +4275,7 @@ function DshTextResultDialog(props: {
       props.onBack()
       return
     }
-    if (dialog.stack.length > 1) {
-      dialog.pop()
-      return
-    }
-    dialog.clear()
+    dshDialogBack(dialog)
   }
 
   const copyContent = () => {
@@ -4154,7 +4298,6 @@ function DshTextResultDialog(props: {
     priority: 2,
     commands: [
       { bind: 'escape', title: '返回上级', group: '弹窗', run: goBack },
-      { bind: 'return', title: '返回上级', group: '弹窗', run: goBack },
       { bind: 'ctrl+y', title: '复制结果', group: '弹窗', run: copyContent },
       ...(props.rawJson
         ? [{ bind: 'ctrl+o', title: isRawOnly() ? '返回结构化列表' : '切换原始数据', group: '弹窗', run: toggleRaw }]
@@ -4163,6 +4306,7 @@ function DshTextResultDialog(props: {
   }))
 
   useKeyboard((event) => {
+    if (!dshDialogIsTopFrame(dialog)) return
     if (event.name === 'up' || event.name === 'k') return scroll?.scrollBy(-1)
     if (event.name === 'down' || event.name === 'j') return scroll?.scrollBy(1)
     if (event.name === 'pageup') return scroll?.scrollBy(-20)
@@ -4171,10 +4315,13 @@ function DshTextResultDialog(props: {
     if (event.name === 'end' && scroll) return scroll.scrollTo(scroll.scrollHeight)
   })
 
-  const backLabel = () => {
-    if (isRawOnly()) return '返回结构化列表'
-    if (props.onBack || dialog.stack.length > 1) return '返回上级'
-    return '关闭'
+  const semanticCloseLabel = () => {
+    if (props.onBack) return 'esc 返回'
+    if (dshDialogCanGoBack(dialog)) {
+      const parent = dshDialogParentTitle(dialog)
+      return parent ? `esc 返回 · ${parent}` : 'esc 返回上级'
+    }
+    return 'esc 关闭'
   }
 
   return (
@@ -4183,7 +4330,7 @@ function DshTextResultDialog(props: {
         <DialogHeader
           title={headerTitle()}
           description={props.subtitle}
-          closeLabel={props.onBack || dialog.stack.length > 1 ? '返回 esc' : '关闭 esc'}
+          closeLabel={semanticCloseLabel()}
           onClose={goBack}
         />
       }
@@ -4207,13 +4354,7 @@ function DshTextResultDialog(props: {
                 ]
               : []),
           ],
-          primary: [
-            {
-              title: backLabel(),
-              key: 'esc',
-              onTrigger: goBack,
-            },
-          ],
+          primary: [],
         },
       }}
     >
@@ -4233,7 +4374,9 @@ export function DshOcrDialog(props: {
   const fetchFn = () => props.customFetch ?? globalThis.__dshInProcessFetch ?? globalThis.fetch
 
   const startOcr = (purpose: 'text_recognition' | 'rich_layout_recognition') => {
-    dialog.push(() => (
+    dshDialogPush(
+      dialog,
+      () => (
       <DshAsyncPromptDialog
         title={purpose === 'rich_layout_recognition' ? '版面结构化识别（OCR）' : '常规文字识别（OCR）'}
         subtitle="填写本地图片、PDF 或 Office 文档路径"
@@ -4259,18 +4402,24 @@ export function DshOcrDialog(props: {
             return { ok: false, error: body.error?.message || `识别失败（HTTP ${String(res.status)}）` }
           }
           const merged = body.text || (body.pages ?? []).map((p) => `--- 第 ${String(p.index + 1)} 页 ---\n${p.text}`).join('\n\n')
-          dialog.push(() => (
-            <DshTextResultDialog
-              title="文字识别结果"
-              subtitle={`共识别 ${String(body.page_count ?? body.pages?.length ?? 1)} 页`}
-              content={merged}
-              rawJson={JSON.stringify(body, null, 2)}
-            />
-          ))
+          dshDialogReplaceTop(
+            dialog,
+            () => (
+              <DshTextResultDialog
+                title="文字识别结果"
+                subtitle={`共识别 ${String(body.page_count ?? body.pages?.length ?? 1)} 页`}
+                content={merged}
+                rawJson={JSON.stringify(body, null, 2)}
+              />
+            ),
+            { nodeId: 'dsh:ocr-result', title: '文字识别结果', size: 'large' },
+          )
           return { ok: true }
         }}
       />
-    ))
+      ),
+      { nodeId: 'dsh:ocr-prompt', title: 'OCR 输入', transient: true },
+    )
   }
 
   return (
@@ -4434,14 +4583,18 @@ export function DshAsrDialog(props: {
           return { ok: false, error: body.error?.message || `转写失败（HTTP ${String(res.status)}）` }
         }
         const durationText = body.duration_ms !== undefined ? `${(body.duration_ms / 1000).toFixed(2)} 秒` : '未记录'
-        dialog.push(() => (
-          <DshTextResultDialog
-            title="语音转写结果"
-            subtitle={`音频时长：${durationText}`}
-            content={body.text || ''}
-            rawJson={JSON.stringify(body, null, 2)}
-          />
-        ))
+        dshDialogReplaceTop(
+          dialog,
+          () => (
+            <DshTextResultDialog
+              title="语音转写结果"
+              subtitle={`音频时长：${durationText}`}
+              content={body.text || ''}
+              rawJson={JSON.stringify(body, null, 2)}
+            />
+          ),
+          { nodeId: 'dsh:asr-result', title: '语音转写结果', size: 'large' },
+        )
         return { ok: true }
       }}
     />
@@ -4482,14 +4635,18 @@ export function DshFimDialog(props: {
           }
           const usageFormatted = formatUsageLine(body.usage)
           const usageBlock = usageFormatted ? `\n\n${usageFormatted}` : ''
-          dialog.push(() => (
-            <DshTextResultDialog
-              title="FIM 代码补全结果"
-              subtitle="默认展示结构化补全文本，按 Ctrl+O 可切换原始数据"
-              content={`${body.text || ''}${usageBlock}`}
-              rawJson={JSON.stringify(body, null, 2)}
-            />
-          ))
+          dshDialogReplaceTop(
+            dialog,
+            () => (
+              <DshTextResultDialog
+                title="FIM 代码补全结果"
+                subtitle="默认展示结构化补全文本，按 Ctrl+O 可切换原始数据"
+                content={`${body.text || ''}${usageBlock}`}
+                rawJson={JSON.stringify(body, null, 2)}
+              />
+            ),
+            { nodeId: 'dsh:fim-result', title: 'FIM 补全结果', size: 'large' },
+          )
           return { ok: true }
         }}
       />
@@ -4569,14 +4726,18 @@ export function DshFetchDialog(props: {
         setBusyText('')
         setErrorMsg(undefined)
         setPhase('input')
-        dialog.push(() => (
-          <DshTextResultDialog
-            title={`网页正文：${titleText}`}
-            subtitle={`链接：${targetUrl}`}
-            content={contentText}
-            rawJson={JSON.stringify(body, null, 2)}
-          />
-        ))
+        dshDialogReplaceTop(
+          dialog,
+          () => (
+            <DshTextResultDialog
+              title={`网页正文：${titleText}`}
+              subtitle={`链接：${targetUrl}`}
+              content={contentText}
+              rawJson={JSON.stringify(body, null, 2)}
+            />
+          ),
+          { nodeId: 'dsh:fetch-result', title: '网页正文', size: 'large' },
+        )
       } catch (err) {
         if (ctrl.signal.aborted || seq !== runSeq || isAbortError(err)) return
         setErrorMsg(err instanceof Error ? err.message : '请求异常')
@@ -4588,8 +4749,11 @@ export function DshFetchDialog(props: {
     })()
   }
 
+  let hasAutoFetched = false
   onMount(() => {
+    if (hasAutoFetched) return
     if (props.initialUrl && props.initialUrl.trim()) {
+      hasAutoFetched = true
       runFetch(props.initialUrl.trim())
     }
   })
@@ -4605,7 +4769,7 @@ export function DshFetchDialog(props: {
       busyText={busyText()}
       errorMessage={phase() === 'error' ? errorMsg() : undefined}
       onCancelBusy={cancelBusy}
-      onCancel={() => (dialog.stack.length > 1 ? dialog.pop() : dialog.clear())}
+      onCancel={() => dshDialogBack(dialog)}
       onConfirm={(rawUrl) => {
         const url = rawUrl.trim()
         if (!url) return
@@ -4627,50 +4791,66 @@ export function DshSearchDialog(props: {
     hit: { title: string; url: string; snippet: string },
     rawJson: string,
   ) => {
-    dialog.push(() => (
-      <DialogSelect
-        title={hit.title || hit.url}
-        description={hit.url}
-        placeholder="选择操作"
-        options={[
-          { title: '  ├─ 抓取并阅读该网页正文（/fetch）', value: 'fetch', category: '网页操作', description: '提取网页正文并展示为可读文本', footer: '/fetch' },
-          { title: '  ├─ 查看摘要详情', value: 'snippet', category: '网页操作', description: '查看标题、链接与搜索摘要', footer: 'Enter' },
-          { title: '  ├─ 复制网页链接', value: 'copy', category: '网页操作', description: hit.url, footer: '复制' },
-          { title: '  └─ 返回搜索结果列表', value: 'back', category: '网页操作', description: '返回上一级搜索结果', footer: 'Esc' },
-          { title: '进阶：查看原始 JSON', value: 'raw', category: '进阶选项', description: '仅面向进阶用户查看原始搜索返回', footer: 'JSON' },
-        ]}
-        onSelect={(act) => {
-          if (act.value === 'back') {
-            dialog.pop()
-          } else if (act.value === 'fetch') {
-            dialog.push(() => <DshFetchDialog customFetch={props.customFetch} initialUrl={hit.url} />)
-          } else if (act.value === 'copy') {
-            void clipboard.write(hit.url).then(() => {
-              toast.show({ variant: 'success', title: '已复制', message: '网页链接已写入剪贴板' })
-            })
-          } else if (act.value === 'snippet') {
-            dialog.push(() => (
-              <DshTextResultDialog
-                title={hit.title || '搜索结果摘要'}
-                subtitle={hit.url}
-                content={`${hit.title}\n${hit.url}\n\n${hit.snippet || '（无摘要）'}`}
-                rawJson={rawJson}
-              />
-            ))
-          } else if (act.value === 'raw') {
-            dialog.push(() => (
-              <DshTextResultDialog
-                title={`搜索结果（${hit.title || hit.url}）`}
-                subtitle={hit.url}
-                content=""
-                rawJson={rawJson}
-                mode="raw-only"
-              />
-            ))
-          }
-        }}
-      />
-    ))
+    dshDialogPush(
+      dialog,
+      () => (
+        <DialogSelect
+          title={hit.title || hit.url}
+          description={hit.url}
+          placeholder="选择操作"
+          options={[
+            { title: '  ├─ 抓取并阅读该网页正文（/fetch）', value: 'fetch', category: '网页操作', description: '提取网页正文并展示为可读文本', footer: '/fetch' },
+            { title: '  ├─ 查看摘要详情', value: 'snippet', category: '网页操作', description: '查看标题、链接与搜索摘要', footer: 'Enter' },
+            { title: '  ├─ 复制网页链接', value: 'copy', category: '网页操作', description: hit.url, footer: '复制' },
+            { title: '  └─ 返回搜索结果列表', value: 'back', category: '网页操作', description: '返回上一级搜索结果', footer: 'Esc' },
+            { title: '进阶：查看原始 JSON', value: 'raw', category: '进阶选项', description: '仅面向进阶用户查看原始搜索返回', footer: 'JSON' },
+          ]}
+          onSelect={(act) => {
+            if (act.value === 'back') {
+              dshDialogBack(dialog)
+            } else if (act.value === 'fetch') {
+              dshDialogPush(
+                dialog,
+                () => <DshFetchDialog customFetch={props.customFetch} initialUrl={hit.url} />,
+                { nodeId: 'dsh:fetch-loader', title: '正在抓取网页', transient: true },
+              )
+            } else if (act.value === 'copy') {
+              void clipboard.write(hit.url).then(() => {
+                toast.show({ variant: 'success', title: '已复制', message: '网页链接已写入剪贴板' })
+              })
+            } else if (act.value === 'snippet') {
+              dshDialogReplaceTop(
+                dialog,
+                () => (
+                  <DshTextResultDialog
+                    title={hit.title || '搜索结果摘要'}
+                    subtitle={hit.url}
+                    content={`${hit.title}\n${hit.url}\n\n${hit.snippet || '（无摘要）'}`}
+                    rawJson={rawJson}
+                  />
+                ),
+                { nodeId: 'dsh:search-snippet', title: '搜索摘要', size: 'large' },
+              )
+            } else if (act.value === 'raw') {
+              dshDialogReplaceTop(
+                dialog,
+                () => (
+                  <DshTextResultDialog
+                    title={`搜索结果（${hit.title || hit.url}）`}
+                    subtitle={hit.url}
+                    content=""
+                    rawJson={rawJson}
+                    mode="raw-only"
+                  />
+                ),
+                { nodeId: 'dsh:search-hit-raw', title: '原始 JSON', size: 'large', transient: true },
+              )
+            }
+          }}
+        />
+      ),
+      { nodeId: 'dsh:search-hit-actions', title: '操作菜单', transient: true },
+    )
   }
 
   return (
@@ -4707,7 +4887,9 @@ export function DshSearchDialog(props: {
         type SearchOptionVal =
           | { kind: 'hit'; hit: { title: string; url: string; snippet: string } }
           | { kind: 'raw' }
-        dialog.push(() => (
+        dshDialogReplaceTop(
+          dialog,
+          () => (
           <DialogSelect<SearchOptionVal>
             title={`搜索结果（${query}）`}
             description={`共 ${String(hits.length)} 条结果 · 选中后可抓取正文或查看摘要`}
@@ -4730,20 +4912,26 @@ export function DshSearchDialog(props: {
             ]}
             onSelect={(picked) => {
               if (picked.value.kind === 'raw') {
-                dialog.push(() => (
-                  <DshTextResultDialog
-                    title={`搜索结果（${query}）`}
-                    content=""
-                    rawJson={rawJson}
-                    mode="raw-only"
-                  />
-                ))
+                dshDialogPush(
+                  dialog,
+                  () => (
+                    <DshTextResultDialog
+                      title={`搜索结果（${query}）`}
+                      content=""
+                      rawJson={rawJson}
+                      mode="raw-only"
+                    />
+                  ),
+                  { nodeId: 'dsh:search-raw', title: '原始 JSON', size: 'large', transient: true },
+                )
               } else if (picked.value.hit) {
                 openHitActions(picked.value.hit, rawJson)
               }
             }}
           />
-        ))
+          ),
+          { nodeId: 'dsh:search', title: '网页搜索', size: 'large' },
+        )
         return { ok: true }
       }}
     />
@@ -5185,28 +5373,28 @@ export function DshDeepSeekHubDialog(props: {
       onSelect={(opt) => {
         switch (opt.value) {
           case 'balance':
-            dialog.push(() => <DshBalanceDialog customFetch={props.customFetch} />)
+            dshDialogPush(dialog, () => <DshBalanceDialog customFetch={props.customFetch} />, { nodeId: 'dsh:balance', title: '账户余额', size: 'medium' })
             break
           case 'files':
-            dialog.push(() => <DshFilesDialog customFetch={props.customFetch} />)
+            dshDialogPush(dialog, () => <DshFilesDialog customFetch={props.customFetch} />, { nodeId: 'dsh:files', title: '云端文件', size: 'large' })
             break
           case 'ocr':
-            dialog.push(() => <DshOcrDialog customFetch={props.customFetch} />)
+            dshDialogPush(dialog, () => <DshOcrDialog customFetch={props.customFetch} />, { nodeId: 'dsh:ocr', title: '文字识别', size: 'medium' })
             break
           case 'tts':
-            dialog.push(() => <DshTtsDialog customFetch={props.customFetch} />)
+            dshDialogPush(dialog, () => <DshTtsDialog customFetch={props.customFetch} />, { nodeId: 'dsh:tts', title: '语音合成', size: 'medium' })
             break
           case 'asr':
-            dialog.push(() => <DshAsrDialog customFetch={props.customFetch} />)
+            dshDialogPush(dialog, () => <DshAsrDialog customFetch={props.customFetch} />, { nodeId: 'dsh:asr', title: '语音转写', size: 'medium' })
             break
           case 'search':
-            dialog.push(() => <DshSearchDialog customFetch={props.customFetch} />)
+            dshDialogPush(dialog, () => <DshSearchDialog customFetch={props.customFetch} />, { nodeId: 'dsh:search', title: '网页搜索', size: 'large' })
             break
           case 'fetch':
-            dialog.push(() => <DshFetchDialog customFetch={props.customFetch} />)
+            dshDialogPush(dialog, () => <DshFetchDialog customFetch={props.customFetch} />, { nodeId: 'dsh:fetch-loader', title: '网页抓取', transient: true })
             break
           case 'fim':
-            dialog.push(() => <DshFimDialog customFetch={props.customFetch} />)
+            dshDialogPush(dialog, () => <DshFimDialog customFetch={props.customFetch} />, { nodeId: 'dsh:fim', title: 'FIM 补全', size: 'medium' })
             break
           case 'compat-prefix':
             openPrefixMenu()

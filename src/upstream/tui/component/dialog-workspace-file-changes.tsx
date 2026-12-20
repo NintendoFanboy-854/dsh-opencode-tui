@@ -63,12 +63,13 @@ export function DialogWorkspaceFileChanges(props: {
 
   function choose(choice: WorkspaceFileChangesChoice) {
     props.onSelect(choice)
-    dialog.clear()
+    dialog.back()
   }
 
   const confirmAction = () => props.confirm ?? { title: "确认", key: "enter" }
 
   useKeyboard((evt) => {
+    if (!dialog.isTopFrame()) return
     if (newDesigns()) {
       if (evt.name !== (confirmAction().key === "enter" ? "return" : confirmAction().key)) return
       evt.preventDefault()
@@ -103,7 +104,6 @@ export function DialogWorkspaceFileChanges(props: {
       footer={{
         actions: {
           primary: [
-            { title: "取消", key: "esc", onTrigger: () => choose("no") },
             { title: confirmAction().title, key: confirmAction().key, onTrigger: () => choose("yes") },
           ],
         },

@@ -109,6 +109,7 @@ interface StepStreamTracker {
   streamedAt?: number
   completedAt?: number
   agent: string
+  readonly modeSnapshot?: Record<string, unknown>
   model: ModelRefWire
   startedEmitted: boolean
   firstTokenEmitted: boolean
@@ -232,7 +233,7 @@ const PACKAGE_RUNTIME_VERSION: string = (() => {
       // Try next candidate path across bundled dist/index.js and source tree.
     }
   }
-  return '0.9.5'
+  return '0.9.6'
 })()
 
 interface ToolPresentationClassification {
@@ -496,6 +497,8 @@ function extractToolMetadata(
     if (typeof rv.diff === 'string' && rv.diff.length > 0) {
       meta.diff = rv.diff
     } else if (rv.card === 'diff' && Array.isArray(rv.diffs)) {
+      meta.card = 'diff'
+      meta.diffs = rv.diffs
       const patches: string[] = []
       for (const entry of rv.diffs) {
         if (!isPlainRecord(entry)) continue
@@ -616,10 +619,84 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
   const currentBridgeAgentId = (): string => {
     const st = shared.bridge.state
     if (st.collaborationMode === 'plan') return 'plan'
-    if (st.activePreset && st.activePreset !== 'default' && st.activePreset !== 'build') {
+    if (st.activePreset && st.activePreset !== 'default' && st.activePreset !== 'build' && st.activePreset !== 'workspace-write') {
       return st.activePreset
     }
     return 'build'
+  }
+
+  const resolveModeSnapshot = (
+    effectiveModeInput?: string,
+    permissionPresetInput?: string,
+    planModeInput?: boolean,
+  ): { effectiveMode: string; permissionPreset: string; planMode: boolean; color: string } => {
+    const st = shared.bridge.state
+    const planMode = planModeInput ?? (st.collaborationMode === 'plan')
+    const rawPreset = (permissionPresetInput ?? st.activePreset ?? 'workspace-write').trim() || 'workspace-write'
+    const permissionPreset = rawPreset === 'default' || rawPreset === 'build' ? 'workspace-write' : rawPreset
+    const effectiveMode = effectiveModeInput
+      ?? (planMode
+        ? 'plan'
+        : (permissionPreset === 'danger-full-access'
+          ? 'danger-full-access'
+          : (permissionPreset === 'read-only'
+            ? 'read-only'
+            : (permissionPreset === 'auto' ? 'auto' : 'build'))))
+    const color =
+      effectiveMode === 'plan'
+        ? '#f5a742'
+        : effectiveMode === 'danger-full-access'
+          ? '#ef4444'
+          : effectiveMode === 'read-only'
+            ? '#38bdf8'
+            : effectiveMode === 'auto'
+              ? '#a855f7'
+              : '#5b9bd5'
+    return { effectiveMode, permissionPreset, planMode, color }
+  }
+
+  const buildInboxUpdatedItems = (ledger: SessionLedger): Array<{
+    id: string
+    text: string
+    placement: 'steering' | 'queued'
+    delivery: 'nextStep' | 'nextTurn'
+    mode: 'steer' | 'queue'
+    createdAt: number
+  }> => {
+    const out: Array<{
+      id: string
+      text: string
+      placement: 'steering' | 'queued'
+      delivery: 'nextStep' | 'nextTurn'
+      mode: 'steer' | 'queue'
+      createdAt: number
+    }> = []
+    for (const raw of ledger.inbox.values()) {
+      const id = typeof raw.id === 'string' ? raw.id : ''
+      if (!id) continue
+      const payload = isPlainRecord(raw.payload) ? raw.payload : {}
+      const text = typeof payload.text === 'string' ? payload.text : ''
+      const rawDelivery = typeof raw.delivery === 'string' ? raw.delivery : 'steer'
+      const isSteer = rawDelivery === 'steer' || rawDelivery === 'steering' || rawDelivery === 'nextStep'
+      const timeRec = isPlainRecord(raw.time) ? raw.time : {}
+      const createdAt = typeof timeRec.created === 'number' ? timeRec.created : Date.now()
+      out.push({
+        id,
+        text,
+        placement: isSteer ? 'steering' : 'queued',
+        delivery: isSteer ? 'nextStep' : 'nextTurn',
+        mode: isSteer ? 'steer' : 'queue',
+        createdAt,
+      })
+    }
+    return out
+  }
+
+  const emitInboxUpdated = (ledger: SessionLedger, wireSessionId: string): void => {
+    emitSse('session.inbox.updated', {
+      sessionID: wireSessionId,
+      items: buildInboxUpdatedItems(ledger),
+    })
   }
 
   const resolveWireSessionId = (dshId: string): string => {
@@ -808,6 +885,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       ...(step.retry ? { retry: step.retry } : {}),
       cost: 0,
       ...(step.tokens ? { tokens: step.tokens } : {}),
+      ...(step.modeSnapshot ? { metadata: { modeSnapshot: step.modeSnapshot } } : {}),
       time: {
         created: step.startedAt,
         ...(step.firstTokenAt !== undefined ? { firstToken: step.firstTokenAt } : {}),
@@ -1258,13 +1336,15 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       let tracker = ledger.stepsByKey.get(stepKey)
       const initialTelemetry = readBridgeStepTelemetry(shared.bridge, turn, step)
       if (!tracker) {
+        const modeSnap = resolveModeSnapshot()
         tracker = {
           stepKey,
           assistantMessageID: mintMessageId(),
           turn,
           step,
           startedAt: initialTelemetry?.startedAt ?? Date.now(),
-          agent: ledger.agent,
+          agent: modeSnap.effectiveMode,
+          modeSnapshot: modeSnap as unknown as Record<string, unknown>,
           model: ledger.model,
           startedEmitted: false,
           firstTokenEmitted: false,
@@ -1354,12 +1434,33 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             const claimed = item.seq !== undefined || (dshMsgId !== undefined && isBridgeMessageClaimed(shared.bridge, dshMsgId))
             if (claimed && !matchedAdmission.delivered && ledger.inbox.has(matchedAdmission.inboxID)) {
               matchedAdmission.delivered = true
+              const pendingItem = ledger.inbox.get(matchedAdmission.inboxID)
               ledger.inbox.delete(matchedAdmission.inboxID)
+              if (!ledger.messageById.has(matchedAdmission.inboxID)) {
+                const pendingPayload = isPlainRecord(pendingItem?.payload) ? pendingItem.payload : {}
+                const modeSnap = resolveModeSnapshot()
+                upsertLedgerMessage(
+                  ledger,
+                  {
+                    id: matchedAdmission.inboxID,
+                    type: 'user',
+                    agent: modeSnap.effectiveMode,
+                    text: item.text || (typeof pendingPayload.text === 'string' ? pendingPayload.text : ''),
+                    metadata: {
+                      ...(isPlainRecord(pendingPayload.metadata) ? pendingPayload.metadata : {}),
+                      modeSnapshot: modeSnap,
+                    },
+                    time: { created: item.timestamp || Date.now() },
+                  },
+                  item.seq,
+                )
+              }
               if (emitEvents) {
                 emitSse('session.inbox.delivered', {
                   sessionID: wireSessionId,
                   inboxID: matchedAdmission.inboxID,
                 })
+                emitInboxUpdated(ledger, wireSessionId)
               }
             }
           } else {
@@ -1394,11 +1495,14 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
                 })
               }
             }
+            const userModeSnap = resolveModeSnapshot()
             const userMsg: Record<string, unknown> = {
               id: msgId,
               type: 'user',
+              agent: userModeSnap.effectiveMode,
               text: item.text,
               ...(files.length > 0 ? { files } : {}),
+              metadata: { modeSnapshot: userModeSnap },
               time: { created: item.timestamp || Date.now() },
             }
             upsertLedgerMessage(ledger, userMsg, item.seq)
@@ -2309,23 +2413,44 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
     if (!rawEvents || rawEvents.length === 0) return
 
+    let replayPlanMode = false
+    let replayPermissionPreset = 'workspace-write'
+
     for (const ev of rawEvents) {
       const type = typeof ev.type === 'string' ? ev.type : ''
       const time = typeof ev.time === 'number' ? ev.time : Date.now()
       const seq = typeof ev.seq === 'number' ? ev.seq : undefined
       const data = isPlainRecord(ev.data) ? ev.data : {}
 
+      if (type === 'plan/mode') {
+        replayPlanMode = Boolean(data.active)
+        continue
+      }
+      if (type === 'permission/preset' && typeof data.preset === 'string' && data.preset.trim().length > 0) {
+        replayPermissionPreset = data.preset.trim()
+        continue
+      }
+      if (type === 'sandbox/mode' && typeof data.mode === 'string' && data.mode.trim().length > 0) {
+        if (data.mode === 'read-only' || data.mode === 'danger-full-access' || data.mode === 'workspace-write') {
+          replayPermissionPreset = data.mode
+        }
+        continue
+      }
+
       if (type === 'user/message') {
         const source = isPlainRecord(data.source) ? data.source : {}
         if (source.kind === 'user' && Array.isArray(data.content)) {
           const text = extractContentBlocksText(data.content as never[])
           const msgId = mintMessageId()
+          const snap = resolveModeSnapshot(undefined, replayPermissionPreset, replayPlanMode)
           upsertLedgerMessage(
             ledger,
             {
               id: msgId,
               type: 'user',
+              agent: snap.effectiveMode,
               text,
+              metadata: { modeSnapshot: snap },
               time: { created: time },
             },
             seq,
@@ -2345,17 +2470,19 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         }
         if (content.length > 0) {
           const msgId = mintMessageId()
+          const snap = resolveModeSnapshot(undefined, replayPermissionPreset, replayPlanMode)
           upsertLedgerMessage(
             ledger,
             {
               id: msgId,
               type: 'assistant',
-              agent: ledger.agent,
+              agent: snap.effectiveMode,
               model: ledger.model,
               content,
               finish: 'stop',
               cost: 0,
               tokens: ZERO_TOKENS,
+              metadata: { modeSnapshot: snap },
               time: { created: time, firstToken: time, streamed: time, completed: time },
             },
             seq,
@@ -4083,25 +4210,36 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         time: { created: createdAt },
       }
 
+      const isRunningNow = shared.bridge.state.agentStatus === 'running'
       // Idempotent per client-minted inboxID
-      if (!ledger.messageById.has(inboxID)) {
+      if (!ledger.messageById.has(inboxID) && !ledger.inbox.has(inboxID)) {
         ledger.pendingAdmissions.push({
           inboxID,
           text: outboundText,
           delivery,
           createdAt,
         })
-        upsertLedgerMessage(ledger, {
-          id: inboxID,
-          type: 'user',
-          text: rawText,
-          ...(wireFiles.length > 0 ? { files: wireFiles } : {}),
-          ...(Array.isArray(body.agents) ? { agents: body.agents } : {}),
-          ...(Array.isArray(body.skills) ? { skills: body.skills } : {}),
-          ...(isPlainRecord(body.metadata) ? { metadata: body.metadata } : {}),
-          time: { created: createdAt },
-        })
         ledger.inbox.set(inboxID, inboxItem)
+
+        // Native ReactLoopInbox semantics: while a turn is running, keep the message in `ledger.inbox`
+        // until claimed by `preStep` / `user/message` instead of injecting a premature user bubble.
+        if (!isRunningNow) {
+          const userModeSnap = resolveModeSnapshot()
+          upsertLedgerMessage(ledger, {
+            id: inboxID,
+            type: 'user',
+            agent: userModeSnap.effectiveMode,
+            text: rawText,
+            ...(wireFiles.length > 0 ? { files: wireFiles } : {}),
+            ...(Array.isArray(body.agents) ? { agents: body.agents } : {}),
+            ...(Array.isArray(body.skills) ? { skills: body.skills } : {}),
+            metadata: {
+              ...(isPlainRecord(body.metadata) ? body.metadata : {}),
+              modeSnapshot: userModeSnap,
+            },
+            time: { created: createdAt },
+          })
+        }
 
         emitSse('session.inbox.enqueued', {
           sessionID: wireSessionId,
@@ -4112,10 +4250,10 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             payload,
           },
         })
+        emitInboxUpdated(ledger, wireSessionId)
       }
 
-      const isBusyQueue = shared.bridge.state.agentStatus === 'running' && delivery === 'queue'
-      if (!isBusyQueue) {
+      if (!isRunningNow) {
         ledger.inbox.delete(inboxID)
         const adm = ledger.pendingAdmissions.find(a => a.inboxID === inboxID)
         if (adm) adm.delivered = true
@@ -4123,6 +4261,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           sessionID: wireSessionId,
           inboxID,
         })
+        emitInboxUpdated(ledger, wireSessionId)
       }
 
       const dshMode: 'followup' | 'steer' = delivery === 'steer' && shared.bridge.state.agentStatus === 'running'
@@ -4695,10 +4834,50 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       return jsonResponse({ data: diffs })
     }
 
-    // `GET / PATCH / DELETE /api/session/:id/inbox...`
+    // `GET / POST / PATCH / DELETE /api/session/:id/inbox...`
     if (subRoute === 'inbox' && method === 'GET') {
       const ledger = ensureLedger(wireSessionId, dshSessionId)
-      return jsonResponse({ data: [...ledger.inbox.values()] })
+      return jsonResponse({ items: buildInboxUpdatedItems(ledger), data: [...ledger.inbox.values()] })
+    }
+
+    if (subRoute === 'inbox' && method === 'POST') {
+      const body = await readJsonBody(request)
+      const rawText = typeof body.text === 'string' ? body.text : ''
+      const rawDelivery = typeof body.placement === 'string'
+        ? body.placement
+        : (typeof body.delivery === 'string' ? body.delivery : (typeof body.mode === 'string' ? body.mode : 'steering'))
+      const delivery: 'steer' | 'queue' =
+        rawDelivery === 'queue' || rawDelivery === 'queued' || rawDelivery === 'nextTurn' ? 'queue' : 'steer'
+      const ledger = ensureLedger(wireSessionId, dshSessionId)
+      const inboxID = mintMessageId()
+      const createdAt = Date.now()
+      const payload: Record<string, unknown> = { text: rawText }
+      ledger.pendingAdmissions.push({ inboxID, text: rawText, delivery, createdAt })
+      ledger.inbox.set(inboxID, {
+        id: inboxID,
+        sessionID: wireSessionId,
+        type: 'user',
+        delivery,
+        payload,
+        time: { created: createdAt },
+      })
+      emitSse('session.inbox.enqueued', {
+        sessionID: wireSessionId,
+        inboxID,
+        item: { type: 'user', delivery, payload },
+      })
+      emitInboxUpdated(ledger, wireSessionId)
+      if (rawText.trim().length > 0) {
+        const dshMode: 'followup' | 'steer' = delivery === 'steer' ? 'steer' : 'followup'
+        setImmediate(() => {
+          void Promise.resolve(shared.bridge.submitInput(rawText, dshMode))
+            .catch(() => undefined)
+            .finally(() => {
+              void queueBridgeSync(true, true)
+            })
+        })
+      }
+      return jsonResponse({ id: inboxID, items: buildInboxUpdatedItems(ledger) }, { status: 201 })
     }
 
     if (segments[1] === 'inbox' && segments.length === 3) {
@@ -4709,10 +4888,22 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         ?? (matchedAdm?.matchedDshItemId?.startsWith('user-') ? matchedAdm.matchedDshItemId.slice(5) : undefined)
       if (method === 'PATCH') {
         const body = await readJsonBody(request)
-        const delivery: 'steer' | 'queue' = body.delivery === 'queue' ? 'queue' : 'steer'
+        const rawDelivery = typeof body.placement === 'string'
+          ? body.placement
+          : (typeof body.delivery === 'string' ? body.delivery : undefined)
         const existing = ledger.inbox.get(inboxID)
+        const prevDelivery = existing && typeof existing.delivery === 'string' ? existing.delivery : 'steer'
+        const delivery: 'steer' | 'queue' = rawDelivery === undefined
+          ? (prevDelivery === 'queue' ? 'queue' : 'steer')
+          : (rawDelivery === 'queue' || rawDelivery === 'queued' || rawDelivery === 'nextTurn' ? 'queue' : 'steer')
         if (existing) {
-          ledger.inbox.set(inboxID, { ...existing, delivery })
+          const prevPayload = isPlainRecord(existing.payload) ? existing.payload : {}
+          const nextText = typeof body.text === 'string' ? body.text : prevPayload.text
+          ledger.inbox.set(inboxID, {
+            ...existing,
+            delivery,
+            payload: { ...prevPayload, ...(nextText !== undefined ? { text: nextText } : {}) },
+          })
         }
         if (delivery === 'steer' && dshMsgId !== undefined) {
           shared.bridge.promoteQueuedPromptToSteer?.(dshMsgId)
@@ -4722,6 +4913,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           inboxID,
           delivery,
         })
+        emitInboxUpdated(ledger, wireSessionId)
         return empty204()
       }
       if (method === 'DELETE') {
@@ -4733,6 +4925,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           sessionID: wireSessionId,
           inboxID,
         })
+        emitInboxUpdated(ledger, wireSessionId)
         return empty204()
       }
     }

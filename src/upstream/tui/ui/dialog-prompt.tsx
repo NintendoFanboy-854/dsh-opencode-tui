@@ -52,7 +52,7 @@ export function DialogPrompt(props: DialogPromptProps) {
       props.onCancelBusy?.()
       return
     }
-    ;(props.onCancel ?? dialog.clear)()
+    ;(props.onCancel ?? dialog.back)()
   }
 
   const handle = {
@@ -73,7 +73,7 @@ export function DialogPrompt(props: DialogPromptProps) {
   Keymap.createLayer(() => ({
     mode: "modal",
     target: textareaTarget,
-    enabled: textareaTarget() !== undefined && !props.busy,
+    enabled: dialog.isTopFrame() && textareaTarget() !== undefined && !props.busy,
     priority: 1,
     commands: [
       {
@@ -93,7 +93,7 @@ export function DialogPrompt(props: DialogPromptProps) {
 
   Keymap.createLayer(() => ({
     mode: "modal",
-    enabled: props.onCancel !== undefined || Boolean(props.busy),
+    enabled: dialog.isTopFrame() && (props.onCancel !== undefined || Boolean(props.busy)),
     priority: 1,
     commands: [
       {
@@ -109,7 +109,7 @@ export function DialogPrompt(props: DialogPromptProps) {
             props.onCancelBusy?.()
             return
           }
-          ;(props.onCancel ?? dialog.pop)()
+          ;(props.onCancel ?? dialog.back)()
         },
       },
     ],
@@ -129,7 +129,7 @@ export function DialogPrompt(props: DialogPromptProps) {
     dialog.setSize(props.size ?? "medium")
     setTimeout(() => {
       if (!textarea || textarea.isDestroyed) return
-      if (props.busy) return
+      if (props.busy || !dialog.isTopFrame()) return
       textarea.focus()
     }, 1)
     textarea.gotoLineEnd()
@@ -137,6 +137,7 @@ export function DialogPrompt(props: DialogPromptProps) {
 
   createEffect(() => {
     if (!textarea || textarea.isDestroyed) return
+    const isTop = dialog.isTopFrame()
     const traits = props.busy
       ? {
           suspend: true,
@@ -144,7 +145,7 @@ export function DialogPrompt(props: DialogPromptProps) {
         }
       : {}
     textarea.traits = traits
-    if (props.busy) {
+    if (props.busy || !isTop) {
       textarea.blur()
       return
     }
@@ -161,9 +162,9 @@ export function DialogPrompt(props: DialogPromptProps) {
             active={0}
             hints={[
               ...extraActions(),
-              props.busy && props.onCancelBusy
-                ? { title: "取消请求", key: "esc", onTrigger: cancel }
-                : { title: "关闭", key: "esc", disabled: props.busy, onTrigger: cancel },
+              ...(props.busy && props.onCancelBusy
+                ? [{ title: "取消请求", key: "esc", onTrigger: cancel }]
+                : []),
             ]}
           />
         ) : undefined
@@ -188,7 +189,6 @@ export function DialogPrompt(props: DialogPromptProps) {
               secondary: [
                 { title: props.submitLabel ?? "确认", command: "dialog.prompt.submit", onTrigger: confirm },
                 ...extraActions(),
-                { title: "关闭", key: "esc", onTrigger: cancel },
               ],
             }}
           />

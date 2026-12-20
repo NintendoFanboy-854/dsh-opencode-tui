@@ -1064,7 +1064,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       })
       await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('0.9.5') && f.includes('构建') && f.includes('DeepSeek Reasoner'),
+        (f) => f.includes('0.9.6') && f.includes('构建') && f.includes('DeepSeek Reasoner'),
         12_000,
       )
     }, 20_000)
@@ -1123,13 +1123,13 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       testSetup.resize(100, 30)
       const frame = await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('0.9.5'),
+        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('0.9.6'),
       )
       const sameLine = frame
         .split('\n')
         .some((line) => line.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && line.includes('▄▀▀▀ █▀▀▀ █▀▀▀ █ ▄▀'))
       expect(sameLine).toBe(true)
-      expect(frame).toContain('0.9.5')
+      expect(frame).toContain('0.9.6')
     })
 
     it('1.04 renders <Home /> Prompt placeholder and swaps to Shell mode on leading ! prefix', async () => {
@@ -1167,11 +1167,18 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       const planFrame = await waitForRenderedFrame(testSetup, (f) => f.includes('规划'))
       expect(planFrame).toContain('规划')
 
-      // Cycle across remaining non-subagent presets ('default', 'architect', 'reviewer') back to 'Build' ('构建')
-      for (let step = 0; step < 4; step++) {
+      // Cycle across orthogonal modes ('danger-full-access', 'read-only') and presets back to 'Build' ('构建')
+      let reachedBuild = false
+      for (let step = 0; step < 8; step++) {
         testSetup.mockInput.pressKey('TAB', { shift: true })
-        await sleep(25)
+        await sleep(35)
+        await testSetup.renderOnce()
+        if (testSetup.captureCharFrame().includes('构建')) {
+          reachedBuild = true
+          break
+        }
       }
+      expect(reachedBuild).toBe(true)
       const buildFrame = await waitForRenderedFrame(testSetup, (f) => f.includes('构建'))
       expect(buildFrame).toContain('构建')
     })
@@ -1288,7 +1295,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       )
       expect(sessionsFrame).toContain('Root engineering session')
       testSetup.mockInput.pressEscape()
-      await waitForRenderedFrame(testSetup, (f) => f.includes('0.9.5'))
+      await waitForRenderedFrame(testSetup, (f) => f.includes('0.9.6'))
     })
 
     it('1.11 opens @file mention Autocomplete popup from live filesystem catalog and inserts mention on Enter', async () => {
@@ -2945,12 +2952,12 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
 
       const dlgFrame = await waitForRenderedFrame(
         setup,
-        (f) => f.includes('权限审批模式（已加载 5 个工具）') && f.includes('默认模式'),
+        (f) => f.includes('权限审批模式（已加载 5 个工具）') && f.includes('读写模式'),
       )
       expect(dlgFrame).toContain('已加载 5 个工具')
 
       await setup.mockInput.typeText('default')
-      await waitForRenderedFrame(setup, (f) => f.includes('默认模式') && !f.includes('仅规划只读模式'))
+      await waitForRenderedFrame(setup, (f) => f.includes('读写模式') && !f.includes('只读模式'))
       setup.mockInput.pressEnter()
 
       await waitUntil(() => h.state.permissionPreset === 'workspace-write')
@@ -2977,9 +2984,9 @@ describe('3. DshFeaturesPlugin & Full <DshOpenCodeApp> Runtime Lifecycle', () =>
     const adapter = createDshOpenCodeAdapter({ bridge: h.bridge, ctx: h.ctx })
     try {
       for (const [filterQuery, expectedTitle, excludedTitle, expectedCordisPreset] of [
-        ['accept-edits', '自动批准文件编辑', '仅规划只读模式', 'auto'],
-        ['plan-only', '仅规划只读模式', '自动批准文件编辑', 'read-only'],
-        ['bypass', '完全放行模式', '仅规划只读模式', 'danger-full-access'],
+        ['read-only', '只读模式', '完全模式', 'read-only'],
+        ['workspace-write', '读写模式', '只读模式', 'workspace-write'],
+        ['bypass', '完全模式', '只读模式', 'danger-full-access'],
       ] as const) {
         const host = await mountDialogHost(() => <DshPermissionDialog customFetch={adapter.fetch} />)
         try {

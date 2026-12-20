@@ -362,7 +362,10 @@ describe('v0.7.2 Full-Harness Integration, Office Trio/PDF Round-Trip & 12-Domai
         chunk: { type: 'text-delta', text: 'Streaming preamble before shrink...' },
       } as unknown as AssistantStreamFrame)
       await setup.flush(45)
-      expect(harness.bridge.state.transcript.length).toBe(22)
+      // M7 native dsh ReactLoopInbox parity: mid-turn submissions while running stay queued in inbox
+      // (no fake optimistic user bubbles in state.transcript until claimed/emitted as user/message)
+      expect(queuedFollowups.length).toBe(18)
+      expect(harness.bridge.state.transcript.length).toBe(4)
       expect(harness.bridge.state.transcript.every((it) => it !== undefined)).toBe(true)
 
       // Abruptly abandon streaming attempt + discard all 18 uncommitted inbox prompts & emit legacy reason-less turn/end -> shrinks 22 -> 3 items!

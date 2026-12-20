@@ -23,7 +23,10 @@ export function DialogTimeline(props: { sessionID: string; onMove: (messageID: s
         value: message.id,
         footer: Locale.time(message.time.created),
         onSelect: (dialog) => {
-          dialog.replace(() => <DialogMessage messageID={message.id} sessionID={props.sessionID} />)
+          dialog.push(() => <DialogMessage messageID={message.id} sessionID={props.sessionID} />, undefined, {
+            nodeId: "session:message-actions",
+            title: "消息操作",
+          })
         },
       })
     }

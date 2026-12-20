@@ -14,11 +14,12 @@ export function DialogAlert(props: DialogAlertProps) {
 
   const confirm = () => {
     props.onConfirm?.()
-    dialog.clear()
+    dialog.back()
   }
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: dialog.isTopFrame(),
     commands: [
       {
         bind: "return",
@@ -35,7 +36,6 @@ export function DialogAlert(props: DialogAlertProps) {
         actions: {
           primary: [
             { title: "确认", key: "enter", onTrigger: confirm },
-            { title: "关闭", key: "esc", onTrigger: confirm },
           ],
         },
       }}

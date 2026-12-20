@@ -80,7 +80,10 @@ export function DialogMessage(props: { messageID: string; sessionID: string }) {
           onSelect: (dialog) => {
             const value = message()
             if (!value || value.type !== "user") return
-            dialog.replace(() => <DialogFork sessionID={props.sessionID} messageID={props.messageID} />)
+            dialog.push(() => <DialogFork sessionID={props.sessionID} messageID={props.messageID} />, undefined, {
+              nodeId: "session:fork",
+              title: "分支会话",
+            })
           },
         },
       ]}

@@ -448,10 +448,12 @@ describe('Authentic Upstream OpenCode TUI UX Layers, Frames & DSH Plugin Surface
       setup.mockInput.pressEnter()
       const frame = await flushUntil(
         setup,
-        (f) => f.includes('筛选权限审批模式') && f.includes('自动批准文件编辑'),
+        (f) => f.includes('筛选权限审批模式') && f.includes('读写模式') && f.includes('完全模式') && f.includes('只读模式'),
       )
       expect(frame).toContain('权限审批模式')
-      expect(frame).toContain('自动批准文件编辑')
+      expect(frame).toContain('只读模式')
+      expect(frame).toContain('读写模式')
+      expect(frame).toContain('完全模式')
       setup.mockInput.pressArrow('down')
       await setup.flush(25)
       setup.mockInput.pressEnter()

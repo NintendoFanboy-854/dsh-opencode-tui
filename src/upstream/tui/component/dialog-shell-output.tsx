@@ -111,6 +111,7 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: dialog.isTopFrame(),
     commands: [
       ...(newDesigns()
         ? [
@@ -156,7 +157,6 @@ export function DialogShellOutput(props: { shell: ShellInfo; location: LocationR
             secondary: [
               { title: "滚动", key: "↑/↓" },
               { title: "跟随末尾", key: "end" },
-              { title: "返回", key: "esc" },
             ],
           }}
         />

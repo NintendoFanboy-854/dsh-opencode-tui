@@ -833,7 +833,7 @@ function OAuthAuto(props: {
 
   Keymap.createLayer(() => ({
     mode: "modal",
-    enabled: !props.attempt.paste,
+    enabled: dialog.isTopFrame() && !props.attempt.paste,
     commands: [
       { bind: newDesigns() ? "return" : "o", title: "打开授权链接", group: "对话框", run: open },
       { bind: "c", title: "复制授权链接", group: "对话框", run: copy },
@@ -1163,7 +1163,7 @@ function StringChoiceField(props: {
   const back = () => setStore({ editing: false, text: textarea()?.plainText ?? store.text, error: "" })
   Keymap.createLayer(() => ({
     mode: "modal",
-    enabled: !store.editing,
+    enabled: dialog.isTopFrame() && !store.editing,
     commands: [
       {
         id: "dialog.select.prev",
@@ -1184,7 +1184,7 @@ function StringChoiceField(props: {
     mode: "modal",
     priority: 1,
     target: textarea,
-    enabled: store.editing,
+    enabled: dialog.isTopFrame() && store.editing,
     commands: [
       {
         id: "dialog.prompt.submit",
@@ -1197,7 +1197,7 @@ function StringChoiceField(props: {
   }))
   return (
     <DialogLayout
-      header={<DialogHeader title={formLabel(props.field)} onClose={() => (store.editing ? back() : dialog.clear())} />}
+      header={<DialogHeader title={formLabel(props.field)} onClose={() => (store.editing ? back() : dialog.back())} />}
       footer={{
         actions: {
           secondary: store.editing
@@ -1208,7 +1208,6 @@ function StringChoiceField(props: {
             : [
                 { title: "选择", key: "↑/↓" },
                 { title: "确认", key: "enter", onTrigger: () => select(store.selected) },
-                { title: "关闭", key: "esc", onTrigger: () => dialog.clear() },
               ],
         },
       }}

@@ -660,9 +660,11 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       name: 'build',
       ...(activeModelRef ? { model: activeModelRef } : {}),
       request: { settings: {}, headers: {}, body: {} },
-      description: 'DeepSeek 默认编码与任务执行代理',
+      description: '读写模式 (workspace-write)',
       mode: 'primary',
+      native: true,
       hidden: false,
+      color: '#5b9bd5',
       permissions: DEFAULT_AGENT_PERMISSIONS,
     },
     {
@@ -670,15 +672,65 @@ async function buildAgentCatalog(shared: DshAdapterSharedContext): Promise<Array
       name: 'plan',
       ...(activeModelRef ? { model: activeModelRef } : {}),
       request: { settings: {}, headers: {}, body: {} },
-      description: '只读架构规划与方案审阅代理 (/plan)',
+      description: '规划模式 (plan)',
       mode: 'primary',
+      native: true,
       hidden: false,
       color: '#f5a742',
       permissions: PLAN_READONLY_PERMISSIONS,
     },
+    {
+      id: 'danger-full-access',
+      name: 'danger-full-access',
+      ...(activeModelRef ? { model: activeModelRef } : {}),
+      request: { settings: {}, headers: {}, body: {} },
+      description: '完全模式 (danger-full-access)',
+      mode: 'primary',
+      native: true,
+      hidden: false,
+      color: '#ef4444',
+      permissions: DEFAULT_AGENT_PERMISSIONS,
+    },
+    {
+      id: 'read-only',
+      name: 'read-only',
+      ...(activeModelRef ? { model: activeModelRef } : {}),
+      request: { settings: {}, headers: {}, body: {} },
+      description: '只读模式 (read-only)',
+      mode: 'primary',
+      native: true,
+      hidden: false,
+      color: '#38bdf8',
+      permissions: PLAN_READONLY_PERMISSIONS,
+    },
   ]
 
-  const seenIds = new Set<string>(['build', 'plan'])
+  const permPresetsSvc = safeCtxGet<{ catalog?: () => { presets?: ReadonlyArray<{ name?: string; id?: string }> } | ReadonlyArray<{ name?: string; id?: string }> }>(shared.ctx, 'permissionPresets')
+  const permCatalogRaw = permPresetsSvc && typeof permPresetsSvc.catalog === 'function' ? permPresetsSvc.catalog() : undefined
+  const permPresetEntries: ReadonlyArray<{ name?: string; id?: string }> = Array.isArray(permCatalogRaw)
+    ? (permCatalogRaw as ReadonlyArray<{ name?: string; id?: string }>)
+    : (permCatalogRaw && typeof permCatalogRaw === 'object' && 'presets' in permCatalogRaw && Array.isArray(permCatalogRaw.presets)
+      ? permCatalogRaw.presets
+      : [])
+  const hasAutoPreset = permPresetEntries.some(
+    (entry: { name?: string; id?: string }) => entry && typeof entry === 'object' && ((entry.name ?? entry.id) === 'auto'),
+  )
+  const seenIds = new Set<string>(['build', 'plan', 'danger-full-access', 'read-only'])
+  if (hasAutoPreset) {
+    seenIds.add('auto')
+    agents.push({
+      id: 'auto',
+      name: 'auto',
+      ...(activeModelRef ? { model: activeModelRef } : {}),
+      request: { settings: {}, headers: {}, body: {} },
+      description: '自动审查模式 (auto)',
+      mode: 'primary',
+      native: true,
+      hidden: false,
+      color: '#a855f7',
+      permissions: DEFAULT_AGENT_PERMISSIONS,
+    })
+  }
   const discoveredPresets = await discoverAgentPresets(shared.ctx, undefined).catch(() => ({ activePreset: 'default', availablePresets: [] as readonly string[] }))
   const presetNames = [...new Set([...(state.availablePresets ?? []), ...discoveredPresets.availablePresets])]
 
@@ -1399,6 +1451,27 @@ export function createCatalogRoutes(shared: DshAdapterSharedContext): RouteHandl
     }
 
     // 5. Agents
+    if (method === 'GET' && (pathname === '/api/dsh/permissions/catalog' || pathname === '/dsh/permissions/catalog')) {
+      const permSvc = safeCtxGet<{
+        catalog?: () => unknown
+      }>(shared.ctx, 'permissionPresets')
+      const rawCatalog = permSvc && typeof permSvc.catalog === 'function' ? permSvc.catalog() : undefined
+      const presets = Array.isArray(rawCatalog)
+        ? rawCatalog
+        : (rawCatalog && typeof rawCatalog === 'object' && Array.isArray((rawCatalog as { presets?: unknown[] }).presets)
+          ? (rawCatalog as { presets: unknown[] }).presets
+          : [
+              { name: 'workspace-write', description: '读写模式 (workspace-write)', color: '#5b9bd5' },
+              { name: 'read-only', description: '只读模式 (read-only)', color: '#38bdf8' },
+              { name: 'danger-full-access', description: '完全模式 (danger-full-access)', color: '#ef4444' },
+            ])
+      return jsonResponse({
+        presets,
+        planMode: shared.bridge.state.collaborationMode === 'plan',
+        activePreset: shared.bridge.state.activePreset ?? 'workspace-write',
+      })
+    }
+
     if (method === 'GET' && (pathname === '/api/agent' || pathname === '/agent')) {
       const agents = await buildAgentCatalog(shared)
       if (pathname === '/agent') return jsonResponse(agents)

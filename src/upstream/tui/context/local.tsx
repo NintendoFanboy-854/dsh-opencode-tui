@@ -140,11 +140,22 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           })
         },
         color(id: string) {
+          const modeColors: Record<string, string> = {
+            build: "#5b9bd5",
+            "workspace-write": "#5b9bd5",
+            plan: "#f5a742",
+            "danger-full-access": "#ef4444",
+            "read-only": "#38bdf8",
+            auto: "#a855f7",
+          }
           const index = visibleAgents().findIndex((agent) => agent.id === id)
+          if (index !== -1) {
+            const agent = visibleAgents()[index]
+            if (agent?.color) return RGBA.fromHex(agent.color)
+          }
+          const fixed = modeColors[id]
+          if (fixed) return RGBA.fromHex(fixed)
           if (index === -1) return colors()[0]
-          const agent = visibleAgents()[index]
-
-          if (agent?.color) return RGBA.fromHex(agent.color)
           return colors()[index % colors().length]
         },
       }

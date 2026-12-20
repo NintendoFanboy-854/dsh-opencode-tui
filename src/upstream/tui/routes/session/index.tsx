@@ -265,6 +265,17 @@ export function Session(props: {
   const openingTab = () => busyTab(busyCounts({ data, sessionID: route.sessionID, location: location() }))
   const mediaSources = useMediaSources()
   const client = useClient()
+  createEffect(
+    on(
+      () => local.agent.current()?.id,
+      (agentID, previousAgentID) => {
+        if (!agentID || previousAgentID === undefined || agentID === previousAgentID) return
+        const currentSession = session()
+        if (!currentSession || currentSession.agent === agentID) return
+        void client.api.session.switchAgent({ sessionID: route.sessionID, agent: agentID }).catch(() => {})
+      },
+    ),
+  )
   const visible = createMemo(() =>
     galleryMessages(messages(), richMedia(), session()?.revert?.messageID, queuedPrompts()),
   )
@@ -1349,7 +1360,10 @@ export function Session(props: {
       group: "会话",
       slash: { name: "timeline" },
       run: () => {
-        dialog.replace(() => <DialogTimeline sessionID={route.sessionID} onMove={jumpToMessage} />)
+        dialog.push(() => <DialogTimeline sessionID={route.sessionID} onMove={jumpToMessage} />, undefined, {
+          nodeId: "session:timeline",
+          title: "消息时间线",
+        })
       },
     },
     {
@@ -1928,8 +1942,29 @@ export function Session(props: {
               </Show>
             </box>
             <box flexShrink={0}>
-              <Show when={!composer.open && !disabled() && queuedPrompts().length > 0}>
-                <QueuedPromptDock prompts={queuedPrompts()} onOpen={openQueuedPrompts} />
+              <Show when={!composer.open && !disabled() && pendingUsers().length > 0}>
+                <QueuedPromptDock
+                  prompts={pendingUsers().map((item) => ({
+                    id: item.id,
+                    text: item.payload.text,
+                    delivery: item.delivery,
+                  }))}
+                  onOpen={openQueuedPrompts}
+                  onPromote={(id) => {
+                    void mutatePending("steer", id)
+                  }}
+                  onEdit={(id) => {
+                    const item = pendingUsers().find((entry) => entry.id === id)
+                    if (!item) return
+                    void undoPending(item.id, item.payload, "编辑").then((undone) => {
+                      if (!undone || sessionDisposed) return
+                      undone.composer?.focus()
+                    })
+                  }}
+                  onCancel={(id) => {
+                    void mutatePending("cancel", id)
+                  }}
+                />
               </Show>
               <Slot path="session.composer.top" input={{ sessionID: route.sessionID }} />
               <Composer
@@ -2429,8 +2464,27 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
       <AssistantRetry retry={props.message.retry} />
       <box paddingLeft={3} marginTop={props.message.retry || (props.message.error && !interrupted()) ? 1 : 0}>
         <text>
-          <span style={{ fg: props.message.error ? theme.text.muted : local.agent.color(props.message.agent) }}>
-            {formatAgentDisplayName(props.message.agent)}
+          <span
+            style={{
+              fg: props.message.error
+                ? theme.text.muted
+                : (() => {
+                    const snapshot = (
+                      props.message as { metadata?: { modeSnapshot?: { color?: string; effectiveMode?: string } } }
+                    ).metadata?.modeSnapshot
+                    if (typeof snapshot?.color === "string" && /^#[0-9a-f]{6}$/i.test(snapshot.color)) {
+                      return RGBA.fromHex(snapshot.color)
+                    }
+                    return local.agent.color(snapshot?.effectiveMode ?? props.message.agent ?? "build")
+                  })(),
+            }}
+          >
+            {formatAgentDisplayName(
+              (props.message as { metadata?: { modeSnapshot?: { effectiveMode?: string } } }).metadata?.modeSnapshot
+                ?.effectiveMode ??
+                props.message.agent ??
+                "build",
+            )}
           </span>
           <Show when={ctx.terminal.width >= 28}>
             <span style={{ fg: theme.text.muted }}> · {model()}</span>
@@ -2821,7 +2875,21 @@ function UserMessage(props: { message: SessionMessageUser }) {
   const theme = useTheme()
   const mode = themes.mode
   const [hover, setHover] = createSignal(false)
-  const color = createMemo(() => local.agent.color(data.session.get(ctx.sessionID)?.agent ?? "build"))
+  const color = createMemo(() => {
+    const message = props.message as {
+      agent?: string
+      metadata?: { modeSnapshot?: { color?: string; effectiveMode?: string } }
+    }
+    const snapshotColor = message.metadata?.modeSnapshot?.color
+    if (typeof snapshotColor === "string" && /^#[0-9a-f]{6}$/i.test(snapshotColor)) {
+      return RGBA.fromHex(snapshotColor)
+    }
+    const agentID =
+      message.metadata?.modeSnapshot?.effectiveMode ??
+      message.agent ??
+      "build"
+    return local.agent.color(agentID)
+  })
   const delivery = createMemo(() => ctx.pendingDelivery(props.message.id))
   const dialog = useDialog()
   const renderer = useRenderer()
@@ -2937,16 +3005,30 @@ function UserMessage(props: { message: SessionMessageUser }) {
   )
 }
 
-function QueuedPromptDock(props: { prompts: { id: string; text: string }[]; onOpen: () => void }) {
+function QueuedPromptDock(props: {
+  prompts: { id: string; text: string; delivery?: string; placement?: string; mode?: string }[]
+  onOpen: () => void
+  onPromote?: (id: string) => void
+  onEdit?: (id: string) => void
+  onCancel?: (id: string) => void
+}) {
   const theme = useTheme()
   const [hover, setHover] = createSignal(false)
-  const next = createMemo(() => props.prompts[0]?.text.replaceAll("\n", " "))
+  const head = createMemo(() => props.prompts[0])
+  const isSteer = createMemo(() => {
+    const item = head()
+    if (!item) return false
+    return item.placement === "steering" || item.mode === "steer" || item.delivery === "steer"
+  })
+  const next = createMemo(() => head()?.text.replaceAll("\n", " "))
+  const badgeColor = createMemo(() => (isSteer() ? "#f5a742" : theme.text.base))
+  const badgeLabel = createMemo(() => (isSteer() ? "[下一步插话]" : "[下一轮排队]"))
 
   return (
     <box
       marginBottom={1}
       border={["left"]}
-      borderColor={theme.border.base}
+      borderColor={isSteer() ? "#f5a742" : theme.border.base}
       customBorderChars={SplitBorder.customBorderChars}
       onMouseOver={() => setHover(true)}
       onMouseOut={() => setHover(false)}
@@ -2960,11 +3042,52 @@ function QueuedPromptDock(props: { prompts: { id: string; text: string }[]; onOp
         paddingRight={2}
         backgroundColor={hover() ? theme.decrease(theme.background.raised.base) : theme.background.raised.base}
         flexDirection="row"
+        gap={2}
+        justifyContent="space-between"
       >
         <text fg={theme.text.muted} wrapMode="none" truncate flexGrow={1} flexShrink={1} minWidth={0}>
-          <span style={{ fg: theme.text.base }}>{props.prompts.length} 条待发</span>
+          <span style={{ fg: badgeColor() }}>{badgeLabel()}</span>
+          <span style={{ fg: theme.text.base }}> {props.prompts.length} 条待发</span>
           <Show when={next()}>{(text) => <> · {text()}</>}</Show>
         </text>
+        <box flexDirection="row" gap={2} flexShrink={0}>
+          <Show when={!isSteer() && props.onPromote && head()}>
+            <text
+              fg={theme.text.action.secondary.base}
+              onMouseUp={(event) => {
+                event.stopPropagation()
+                const item = head()
+                if (item) props.onPromote?.(item.id)
+              }}
+            >
+              立即插话
+            </text>
+          </Show>
+          <Show when={props.onEdit && head()}>
+            <text
+              fg={theme.text.muted}
+              onMouseUp={(event) => {
+                event.stopPropagation()
+                const item = head()
+                if (item) props.onEdit?.(item.id)
+              }}
+            >
+              编辑
+            </text>
+          </Show>
+          <Show when={props.onCancel && head()}>
+            <text
+              fg={theme.text.muted}
+              onMouseUp={(event) => {
+                event.stopPropagation()
+                const item = head()
+                if (item) props.onCancel?.(item.id)
+              }}
+            >
+              撤回
+            </text>
+          </Show>
+        </box>
       </box>
     </box>
   )

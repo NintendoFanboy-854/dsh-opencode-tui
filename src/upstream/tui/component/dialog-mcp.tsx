@@ -99,13 +99,16 @@ export function DialogMcp(props: { initialServer?: string; details?: boolean } =
     const server = servers().find((entry) => entry.name === name)
     if (!server) return
     if (server.status.status === "needs_auth" && server.integrationID) {
-      dialog.replace(() => (
-        <DialogIntegration
-          integrationID={server.integrationID}
-          autoConnect
-          onConnected={() => dialog.replace(() => <DialogMcp initialServer={server.name} />)}
-        />
-      ))
+      dialog.push(
+        () => (
+          <DialogIntegration
+            integrationID={server.integrationID}
+            autoConnect
+            onConnected={() => dialog.replace(() => <DialogMcp initialServer={server.name} />, { nodeId: "tui:mcp", title: "MCP 服务" })}
+          />
+        ),
+        { nodeId: "tui:integration", title: "连接 MCP 服务" },
+      )
       return
     }
     if (!statusError(server.status)) return

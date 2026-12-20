@@ -32,13 +32,14 @@ export function DialogConfirm(props: DialogConfirmProps) {
   const choose = (key: "confirm" | "cancel") => {
     if (key === "confirm") props.onConfirm?.()
     if (key === "cancel") props.onCancel?.()
-    dialog.clear()
+    dialog.back()
   }
 
   const toggle = () => setStore("active", store.active === "confirm" ? "cancel" : "confirm")
 
   Keymap.createLayer(() => ({
     mode: "modal",
+    enabled: dialog.isTopFrame(),
     commands: [
       { bind: "return", title: "确认对话框选择", group: "对话框", run: () => choose(store.active) },
       { bind: "left", title: "上一个选项", group: "对话框", run: toggle },

@@ -59,18 +59,18 @@ export function DialogHelp() {
       description: item.description,
       footer: item.footer,
       searchText: `${item.category} ${item.title} ${item.description} ${item.footer}`,
-      onSelect: () => dialog.clear(),
+      onSelect: () => dialog.back(),
     }))
   }
 
   return (
     <DialogSelect
       title="快捷键与命令帮助"
-      description={`输入关键词筛选命令；按 ${shortcuts.get("command.palette.show") ?? "Ctrl+P"} 可打开全局命令面板，按 Enter 或 Esc 关闭本页`}
+      description={`输入关键词筛选命令；按 ${shortcuts.get("command.palette.show") ?? "Ctrl+P"} 可打开全局命令面板`}
       placeholder="搜索快捷键、斜杠命令或功能说明"
       options={entries()}
-      footer={<text fg={theme.text.muted}>上下键浏览 · 输入文字筛选 · Enter 或 Esc 关闭</text>}
-      onSelect={() => dialog.clear()}
+      footer={<text fg={theme.text.muted}>上下键浏览 · 输入文字筛选 · Enter 关闭</text>}
+      onSelect={() => dialog.back()}
     />
   )
 }
