@@ -10,12 +10,15 @@
  *   - 图片与文档画廊 (`dsh.images`, `/images`, `/media`, `/gallery`, `/图片`)
  *   - 侧边栏状态概览 (`sidebar.content`, 250ms 防抖刷新)
  */
+import type { ScrollBoxRenderable } from '@opentui/core'
+import { useKeyboard } from '@opentui/solid'
 import { Buffer } from 'node:buffer'
 import { pathToFileURL } from 'node:url'
 import { Plugin } from '@opencode/plugin/tui'
 import { DialogImagePreview } from '@opencode/tui/component/dialog-image-preview'
 import type { MediaItem } from '@opencode/tui/component/media/model'
 import { useClipboard } from '@opencode/tui/context/clipboard'
+import { Keymap } from '@opencode/tui/context/keymap'
 import { useMedia } from '@opencode/tui/context/media'
 import { useTheme } from '@opencode/tui/context/theme'
 import { DialogHeader, DialogLayout, useDialog } from '@opencode/tui/ui/dialog'
@@ -3376,7 +3379,7 @@ export function DshUpdateDialog(props: {
       description={statusSummary()}
       placeholder="选择操作或目标版本"
       options={options()}
-      locked={loading()}
+      locked={loading() || busy()}
       footer={
         <box flexDirection="column">
           <Show when={logTail().length > 0}>
@@ -3559,6 +3562,9 @@ interface DeepSeekBalanceResponse {
   readonly is_available?: boolean
   readonly balance_infos?: readonly DeepSeekBalanceInfo[]
   readonly source?: string
+  readonly cached?: boolean
+  readonly cachedAt?: string
+  readonly fetchedAt?: string
   readonly error?: { readonly code?: string; readonly status?: number; readonly message?: string }
 }
 
@@ -3597,6 +3603,16 @@ export function DshBalanceDialog(props: {
     void loadBalance()
   })
 
+  const balanceDescription = createMemo(() => {
+    if (loading()) return '正在查询官方余额接口…'
+    if (errorMsg()) return '查询未成功，请确认已在 /account 配置有效的 API 密钥'
+    const info = data()
+    const stamp = info?.cachedAt || info?.fetchedAt
+    if (info?.cached && stamp) return `实时余额摘要（来自短时缓存：${stamp}）`
+    if (stamp) return `已获取官方账户各币种总余额、充值余额与赠送余额（更新于 ${stamp}）`
+    return '实时显示官方账户各币种总余额、充值余额与赠送余额'
+  })
+
   const options = createMemo<DialogSelectOption<string>[]>(() => {
     const out: DialogSelectOption<string>[] = []
     const info = data()
@@ -3606,24 +3622,24 @@ export function DshBalanceDialog(props: {
       for (const row of rows) {
         const cur = row.currency || 'CNY'
         out.push({
-          title: `${cur} 总余额`,
+          title: `${cur} 总可用余额`,
           value: `total-${cur}`,
           category: `账户状态：${isAvail ? '可用' : '余额不足'}`,
-          description: `币种 ${cur}`,
+          description: `币种 ${cur}${info?.cached && info?.cachedAt ? ` · 缓存时间 ${info.cachedAt}` : ''}`,
           footer: row.total_balance,
         })
         out.push({
           title: '  ├─ 充值余额',
           value: `topup-${cur}`,
           category: `账户状态：${isAvail ? '可用' : '余额不足'}`,
-          description: '账户现金充值部分',
+          description: '账户现金充值部分（topped_up_balance）',
           footer: row.topped_up_balance,
         })
         out.push({
           title: '  └─ 赠送余额',
           value: `grant-${cur}`,
           category: `账户状态：${isAvail ? '可用' : '余额不足'}`,
-          description: '活动或体验赠送部分',
+          description: '活动或体验赠送部分（granted_balance）',
           footer: row.granted_balance,
         })
       }
@@ -3657,7 +3673,7 @@ export function DshBalanceDialog(props: {
   return (
     <DialogSelect
       title="DeepSeek API 账户余额"
-      description={loading() ? '正在查询官方余额接口…' : (errorMsg() ? '查询未成功，请确认已在 /account 配置有效的 API 密钥' : '实时显示官方账户各币种总余额、充值余额与赠送余额')}
+      description={balanceDescription()}
       placeholder="筛选币种或操作"
       options={options()}
       locked={loading()}
@@ -3668,7 +3684,7 @@ export function DshBalanceDialog(props: {
             toast.show({ variant: 'info', title: '账户余额', message: '已完成余额刷新' })
           })
         } else if (option.value === 'hub') {
-          dialog.replace(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)
+          dialog.push(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)
         }
       }}
     />
@@ -3699,6 +3715,7 @@ export function DshFilesDialog(props: {
   const theme = useTheme().surface('dialog')
   const [files, setFiles] = createSignal<DeepSeekCloudFile[]>([])
   const [loading, setLoading] = createSignal(true)
+  const [busyLabel, setBusyLabel] = createSignal<string | null>(null)
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null)
   const fetchFn = () => props.customFetch ?? globalThis.__dshInProcessFetch ?? globalThis.fetch
 
@@ -3728,6 +3745,8 @@ export function DshFilesDialog(props: {
   })
 
   const submitUpload = (filePath: string, purpose: string) => {
+    if (busyLabel()) return
+    setBusyLabel(`正在上传文件：${filePath}`)
     void (async () => {
       try {
         const res = await fetchFn()(DSH_DEEPSEEK_FILES_URL, {
@@ -3743,33 +3762,40 @@ export function DshFilesDialog(props: {
         }
       } catch (err) {
         toast.show({ variant: 'error', title: '上传失败', message: err instanceof Error ? err.message : '请求异常' })
+      } finally {
+        setBusyLabel(null)
+        await loadFiles()
+        if (dialog.stack.length > 1) dialog.pop()
       }
-      dialog.replace(() => <DshFilesDialog customFetch={props.customFetch} />)
     })()
   }
 
   const openUploadPrompt = () => {
-    dialog.replace(() => (
+    dialog.push(() => (
       <DialogPrompt
         title="上传文件至官方云端"
         subtitle="填写本地文件绝对路径，默认用途为 user_data"
         placeholder="输入本地文件路径"
         submitLabel="下一步"
-        onCancel={() => dialog.replace(() => <DshFilesDialog customFetch={props.customFetch} />)}
+        onCancel={() => dialog.pop()}
         onConfirm={(rawPath) => {
           const filePath = rawPath.trim()
           if (!filePath) return
-          dialog.replace(() => (
+          dialog.push(() => (
             <DialogSelect
               title="选择文件上传用途"
-              description={filePath}
+              description={busyLabel() || filePath}
               placeholder="选择上传用途"
+              locked={Boolean(busyLabel())}
               options={[
                 { title: '  ├─ 通用数据文件（user_data，推荐）', value: 'user_data', description: '用于通用问答、解析与归档', footer: '默认' },
                 { title: '  ├─ 常规文字识别（text_recognition）', value: 'text_recognition', description: '适合扫描件与普通截图', footer: 'OCR' },
                 { title: '  └─ 版面结构化识别（rich_layout_recognition）', value: 'rich_layout_recognition', description: '适合表格、论文与复杂排版文档', footer: 'OCR' },
               ]}
-              onSelect={(picked) => submitUpload(filePath, picked.value)}
+              onSelect={(picked) => {
+                dialog.pop()
+                submitUpload(filePath, picked.value)
+              }}
             />
           ))
         }}
@@ -3789,7 +3815,7 @@ export function DshFilesDialog(props: {
     ].join('\n')
     const rawJson = JSON.stringify(target, null, 2)
 
-    dialog.replace(() => (
+    dialog.push(() => (
       <DialogSelect
         title={`文件操作：${target.filename}`}
         description={`ID: ${target.id} · ${formatFileSizeBytes(target.bytes)} · 用途: ${target.purpose || 'user_data'}`}
@@ -3803,36 +3829,38 @@ export function DshFilesDialog(props: {
         ]}
         onSelect={(act) => {
           if (act.value === 'back') {
-            dialog.replace(() => <DshFilesDialog customFetch={props.customFetch} />)
+            dialog.pop()
           } else if (act.value === 'detail') {
-            dialog.replace(() => (
+            dialog.push(() => (
               <DshTextResultDialog
-                title={`文件详情：${target.filename}`}
+                title={`文件详情（${target.filename}）`}
                 subtitle={`文件 ID：${target.id}`}
                 content={detailText}
                 rawJson={rawJson}
-                onBack={() => openFileActions(target)}
               />
             ))
           } else if (act.value === 'raw') {
-            dialog.replace(() => (
+            dialog.push(() => (
               <DshTextResultDialog
-                title={`进阶：原始 JSON（${target.filename}）`}
+                title={`文件元数据（${target.filename}）`}
                 subtitle={`文件 ID：${target.id}`}
-                content={detailText}
+                content=""
                 rawJson={rawJson}
-                initialShowRawJson
-                onBack={() => openFileActions(target)}
+                mode="raw-only"
               />
             ))
           } else if (act.value === 'ocr') {
-            dialog.replace(() => <DshOcrDialog customFetch={props.customFetch} />)
+            dialog.push(() => <DshOcrDialog customFetch={props.customFetch} />)
           } else if (act.value === 'delete') {
-            dialog.replace(() => (
+            dialog.push(() => (
               <DialogConfirm
                 title="删除云端文件"
                 message={`确定删除文件「${target.filename}」（${target.id}）吗？删除后无法恢复。`}
                 onConfirm={() => {
+                  if (busyLabel()) return
+                  setBusyLabel(`正在删除文件：${target.filename}`)
+                  dialog.pop()
+                  dialog.pop()
                   void (async () => {
                     try {
                       const res = await fetchFn()(`${DSH_DEEPSEEK_FILES_URL}/${encodeURIComponent(target.id)}`, { method: 'DELETE' })
@@ -3844,11 +3872,13 @@ export function DshFilesDialog(props: {
                       }
                     } catch (err) {
                       toast.show({ variant: 'error', title: '删除失败', message: err instanceof Error ? err.message : '请求异常' })
+                    } finally {
+                      setBusyLabel(null)
+                      await loadFiles()
                     }
-                    dialog.replace(() => <DshFilesDialog customFetch={props.customFetch} />)
                   })()
                 }}
-                onCancel={() => openFileActions(target)}
+                onCancel={() => dialog.pop()}
               />
             ))
           }
@@ -3900,10 +3930,10 @@ export function DshFilesDialog(props: {
   return (
     <DialogSelect
       title="官方云端文件管理"
-      description={loading() ? '正在读取云端文件列表…' : (errorMsg() ? errorMsg()! : `共 ${files().length} 个云端文件 · 选中文件按 Enter 打开操作菜单`)}
+      description={busyLabel() ? `${busyLabel()}…` : (loading() ? '正在读取云端文件列表…' : (errorMsg() ? errorMsg()! : `共 ${files().length} 个云端文件 · 选中文件按 Enter 打开操作菜单`))}
       placeholder="搜索文件名、用途或文件 ID"
       options={options()}
-      locked={loading()}
+      locked={loading() || Boolean(busyLabel())}
       footer={<text fg={theme.text.muted}>按 Enter 上传、刷新或打开选中文件的交互操作菜单</text>}
       onSelect={(option) => {
         if (option.value.kind === 'upload') {
@@ -3911,7 +3941,7 @@ export function DshFilesDialog(props: {
         } else if (option.value.kind === 'refresh') {
           void loadFiles()
         } else if (option.value.kind === 'hub') {
-          dialog.replace(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)
+          dialog.push(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)
         } else if (option.value.kind === 'file' && option.value.file) {
           openFileActions(option.value.file)
         }
@@ -3967,35 +3997,194 @@ function extractCompatText(body: Record<string, unknown>): string {
   return ''
 }
 
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError')
+}
+
+type DialogFsmPhase = 'input' | 'loading' | 'error'
+
+function DshAsyncPromptDialog(props: {
+  title: string
+  subtitle?: string
+  placeholder?: string
+  submitLabel?: string
+  initialValue?: string
+  allowEmpty?: boolean
+  loadingText: (value: string) => string
+  onCancel?: () => void
+  run: (value: string, signal: AbortSignal) => Promise<{ ok: true } | { ok: false; error: string }>
+}) {
+  const dialog = useDialog()
+  const [phase, setPhase] = createSignal<DialogFsmPhase>('input')
+  const [busyText, setBusyText] = createSignal('')
+  const [errorMsg, setErrorMsg] = createSignal<string | undefined>(undefined)
+  let abortCtrl: AbortController | undefined
+  let runSeq = 0
+
+  onCleanup(() => {
+    runSeq += 1
+    abortCtrl?.abort()
+    abortCtrl = undefined
+  })
+
+  const cancelBusy = () => {
+    runSeq += 1
+    abortCtrl?.abort()
+    abortCtrl = undefined
+    setBusyText('')
+    setErrorMsg(undefined)
+    setPhase('input')
+  }
+
+  const handleConfirm = (rawValue: string) => {
+    if (phase() === 'loading') return
+    const value = props.allowEmpty ? rawValue : rawValue.trim()
+    if (!props.allowEmpty && !value) return
+    abortCtrl?.abort()
+    const ctrl = new AbortController()
+    abortCtrl = ctrl
+    const seq = ++runSeq
+    setErrorMsg(undefined)
+    setBusyText(props.loadingText(value))
+    setPhase('loading')
+    void (async () => {
+      try {
+        const result = await props.run(value, ctrl.signal)
+        if (ctrl.signal.aborted || seq !== runSeq) return
+        if (!result.ok) {
+          setErrorMsg(result.error)
+          setBusyText('')
+          setPhase('error')
+          return
+        }
+        setBusyText('')
+        setErrorMsg(undefined)
+        setPhase('input')
+      } catch (err) {
+        if (ctrl.signal.aborted || seq !== runSeq || isAbortError(err)) return
+        setErrorMsg(err instanceof Error ? err.message : '请求异常')
+        setBusyText('')
+        setPhase('error')
+      } finally {
+        if (abortCtrl === ctrl) abortCtrl = undefined
+      }
+    })()
+  }
+
+  return (
+    <DialogPrompt
+      title={props.title}
+      subtitle={props.subtitle}
+      value={props.initialValue}
+      placeholder={props.placeholder}
+      submitLabel={props.submitLabel}
+      busy={phase() === 'loading'}
+      busyText={busyText()}
+      errorMessage={phase() === 'error' ? errorMsg() : undefined}
+      onCancelBusy={cancelBusy}
+      onCancel={props.onCancel ?? (() => (dialog.stack.length > 1 ? dialog.pop() : dialog.clear()))}
+      onConfirm={handleConfirm}
+    />
+  )
+}
+
 function DshTextResultDialog(props: {
   title: string
   subtitle?: string
   content: string
   rawJson?: string
   initialShowRawJson?: boolean
+  mode?: 'dual' | 'raw-only'
   onBack?: () => void
 }) {
   const dialog = useDialog()
   const clipboard = useClipboard()
   const toast = useToast()
   const theme = useTheme().surface('dialog')
-  const [showRawJson, setShowRawJson] = createSignal(Boolean(props.initialShowRawJson))
+  const isRawOnly = () => props.mode === 'raw-only'
+  const [showRawJson, setShowRawJson] = createSignal(isRawOnly() || Boolean(props.initialShowRawJson))
+  let scroll: ScrollBoxRenderable | undefined
 
   onMount(() => {
     dialog.setSize('large')
   })
 
+  const isShowingRaw = createMemo(() => Boolean(props.rawJson && (isRawOnly() || showRawJson())))
+
+  const headerTitle = createMemo(() => {
+    if (isShowingRaw() && !props.title.includes('原始')) {
+      return `${props.title}（原始 JSON）`
+    }
+    return props.title
+  })
+
   const displayText = createMemo(() =>
-    showRawJson() && props.rawJson ? props.rawJson : (props.content || '（无文本输出）'),
+    isShowingRaw() ? props.rawJson! : (props.content || '（无文本输出）'),
   )
+
+  const goBack = () => {
+    if (props.onBack) {
+      props.onBack()
+      return
+    }
+    if (dialog.stack.length > 1) {
+      dialog.pop()
+      return
+    }
+    dialog.clear()
+  }
+
+  const copyContent = () => {
+    void clipboard.write(displayText()).then(() => {
+      toast.show({ variant: 'success', title: '已复制', message: '结果文本已写入剪贴板' })
+    })
+  }
+
+  const toggleRaw = () => {
+    if (!props.rawJson) return
+    if (isRawOnly()) {
+      goBack()
+      return
+    }
+    setShowRawJson((prev) => !prev)
+  }
+
+  Keymap.createLayer(() => ({
+    mode: 'modal',
+    priority: 2,
+    commands: [
+      { bind: 'escape', title: '返回上级', group: '弹窗', run: goBack },
+      { bind: 'return', title: '返回上级', group: '弹窗', run: goBack },
+      { bind: 'ctrl+y', title: '复制结果', group: '弹窗', run: copyContent },
+      ...(props.rawJson
+        ? [{ bind: 'ctrl+o', title: isRawOnly() ? '返回结构化列表' : '切换原始数据', group: '弹窗', run: toggleRaw }]
+        : []),
+    ],
+  }))
+
+  useKeyboard((event) => {
+    if (event.name === 'up' || event.name === 'k') return scroll?.scrollBy(-1)
+    if (event.name === 'down' || event.name === 'j') return scroll?.scrollBy(1)
+    if (event.name === 'pageup') return scroll?.scrollBy(-20)
+    if (event.name === 'pagedown') return scroll?.scrollBy(20)
+    if (event.name === 'home') return scroll?.scrollTo(0)
+    if (event.name === 'end' && scroll) return scroll.scrollTo(scroll.scrollHeight)
+  })
+
+  const backLabel = () => {
+    if (isRawOnly()) return '返回结构化列表'
+    if (props.onBack || dialog.stack.length > 1) return '返回上级'
+    return '关闭'
+  }
 
   return (
     <DialogLayout
       header={
         <DialogHeader
-          title={showRawJson() ? `${props.title}（进阶：原始 JSON）` : props.title}
+          title={headerTitle()}
           description={props.subtitle}
-          closeLabel="关闭 esc"
+          closeLabel={props.onBack || dialog.stack.length > 1 ? '返回 esc' : '关闭 esc'}
+          onClose={goBack}
         />
       }
       footer={{
@@ -4003,34 +4192,32 @@ function DshTextResultDialog(props: {
           secondary: [
             {
               title: '复制结果',
-              key: 'c',
-              onTrigger: () => {
-                void clipboard.write(displayText()).then(() => {
-                  toast.show({ variant: 'success', title: '已复制', message: '结果文本已写入剪贴板' })
-                })
-              },
+              key: 'ctrl+y',
+              onTrigger: copyContent,
             },
             ...(props.rawJson
               ? [
                   {
-                    title: showRawJson() ? '返回结构化视图' : '进阶：查看原始 JSON',
-                    key: 'j',
-                    onTrigger: () => setShowRawJson((prev) => !prev),
+                    title: isRawOnly()
+                      ? '返回结构化列表'
+                      : (showRawJson() ? '返回正文视图' : '查看原始数据'),
+                    key: 'ctrl+o',
+                    onTrigger: toggleRaw,
                   },
                 ]
               : []),
           ],
           primary: [
             {
-              title: props.onBack ? '返回' : '关闭',
-              key: 'enter',
-              onTrigger: () => (props.onBack ? props.onBack() : dialog.clear()),
+              title: backLabel(),
+              key: 'esc',
+              onTrigger: goBack,
             },
           ],
         },
       }}
     >
-      <scrollbox maxHeight={18}>
+      <scrollbox ref={(el: ScrollBoxRenderable) => (scroll = el)} maxHeight={18}>
         <text fg={theme.text.base} wrapMode="word">
           {displayText()}
         </text>
@@ -4043,53 +4230,44 @@ export function DshOcrDialog(props: {
   customFetch?: typeof globalThis.fetch
 }) {
   const dialog = useDialog()
-  const toast = useToast()
   const fetchFn = () => props.customFetch ?? globalThis.__dshInProcessFetch ?? globalThis.fetch
 
   const startOcr = (purpose: 'text_recognition' | 'rich_layout_recognition') => {
-    dialog.replace(() => (
-      <DialogPrompt
+    dialog.push(() => (
+      <DshAsyncPromptDialog
         title={purpose === 'rich_layout_recognition' ? '版面结构化识别（OCR）' : '常规文字识别（OCR）'}
         subtitle="填写本地图片、PDF 或 Office 文档路径"
         placeholder="输入本地图片或文档路径"
         submitLabel="开始识别"
-        onCancel={() => dialog.replace(() => <DshOcrDialog customFetch={props.customFetch} />)}
-        onConfirm={(rawPath) => {
-          const filePath = rawPath.trim()
-          if (!filePath) return
-          toast.show({ variant: 'info', title: '文字识别', message: '正在识别文档内容，请稍候' })
-          void (async () => {
-            try {
-              const res = await fetchFn()(DSH_DEEPSEEK_OCR_URL, {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ filePath, purpose }),
-              })
-              const body = await res.json().catch(() => ({})) as {
-                ok?: boolean
-                page_count?: number
-                text?: string
-                pages?: Array<{ index: number; text: string }>
-                error?: { message?: string }
-              }
-              if (!res.ok || body.ok === false) {
-                toast.show({ variant: 'error', title: '识别失败', message: body.error?.message || `HTTP ${String(res.status)}` })
-                return
-              }
-              const merged = body.text || (body.pages ?? []).map((p) => `--- 第 ${String(p.index + 1)} 页 ---\n${p.text}`).join('\n\n')
-              dialog.replace(() => (
-                <DshTextResultDialog
-                  title="文字识别结果"
-                  subtitle={`共识别 ${String(body.page_count ?? body.pages?.length ?? 1)} 页`}
-                  content={merged}
-                  rawJson={JSON.stringify(body, null, 2)}
-                  onBack={() => dialog.replace(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)}
-                />
-              ))
-            } catch (err) {
-              toast.show({ variant: 'error', title: '识别失败', message: err instanceof Error ? err.message : '请求异常' })
-            }
-          })()
+        loadingText={(filePath) => `正在识别文档：${filePath}（按 Esc 取消）`}
+        run={async (filePath, signal) => {
+          const res = await fetchFn()(DSH_DEEPSEEK_OCR_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ filePath, purpose }),
+            signal,
+          })
+          const body = await res.json().catch(() => ({})) as {
+            ok?: boolean
+            page_count?: number
+            text?: string
+            pages?: Array<{ index: number; text: string }>
+            error?: { message?: string }
+          }
+          if (signal.aborted) return { ok: true }
+          if (!res.ok || body.ok === false) {
+            return { ok: false, error: body.error?.message || `识别失败（HTTP ${String(res.status)}）` }
+          }
+          const merged = body.text || (body.pages ?? []).map((p) => `--- 第 ${String(p.index + 1)} 页 ---\n${p.text}`).join('\n\n')
+          dialog.push(() => (
+            <DshTextResultDialog
+              title="文字识别结果"
+              subtitle={`共识别 ${String(body.page_count ?? body.pages?.length ?? 1)} 页`}
+              content={merged}
+              rawJson={JSON.stringify(body, null, 2)}
+            />
+          ))
+          return { ok: true }
         }}
       />
     ))
@@ -4130,77 +4308,68 @@ export function DshTtsDialog(props: {
   const fetchFn = () => props.customFetch ?? globalThis.__dshInProcessFetch ?? globalThis.fetch
 
   const startTts = (voiceId: 'stella' | 'tide') => {
-    dialog.replace(() => (
-      <DialogPrompt
+    dialog.push(() => (
+      <DshAsyncPromptDialog
         title={`语音合成（音色：${voiceId}）`}
         subtitle="输入需要合成为 WAV 音频的文本内容"
         placeholder="输入待合成文本"
         submitLabel="合成音频"
-        onCancel={() => dialog.replace(() => <DshTtsDialog customFetch={props.customFetch} />)}
-        onConfirm={(rawText) => {
-          const text = rawText.trim()
-          if (!text) return
-          toast.show({ variant: 'info', title: '语音合成', message: '正在生成 WAV 音频，请稍候' })
-          void (async () => {
-            try {
-              const res = await fetchFn()(DSH_DEEPSEEK_TTS_URL, {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ text, voice_id: voiceId, format: 'wav' }),
-              })
-              const body = await res.json().catch(() => ({})) as {
-                ok?: boolean
-                outPath?: string
-                bytes?: number
-                voice_id?: string
-                error?: { message?: string }
-              }
-              if (!res.ok || body.ok === false) {
-                toast.show({ variant: 'error', title: '合成失败', message: body.error?.message || `HTTP ${String(res.status)}` })
-                return
-              }
-              const outPath = body.outPath || ''
-              const summaryText = `保存路径：${outPath || '未返回'}\n音色：${body.voice_id || voiceId}\n文件大小：${formatFileSizeBytes(body.bytes ?? 0)}（${String(body.bytes ?? 0)} 字节）`
-              const rawJson = JSON.stringify(body, null, 2)
-              dialog.replace(() => (
-                <DialogSelect
-                  title="语音合成完成"
-                  description={`音色：${body.voice_id || voiceId} · 大小：${formatFileSizeBytes(body.bytes ?? 0)}`}
-                  placeholder="选择后续操作"
-                  options={[
-                    { title: '  ├─ 使用语音转文字（/asr）立即核验该音频', value: 'verify-asr', category: '后续操作', description: outPath || '自动填入刚生成的音频路径', footer: '/asr' },
-                    { title: '  ├─ 复制音频保存路径', value: 'copy', category: '后续操作', description: outPath || '无可用路径', footer: 'Enter' },
-                    { title: '  └─ 返回官方能力工具箱', value: 'hub', category: '后续操作', description: '返回 /deepseek 总面板', footer: '/deepseek' },
-                    { title: '进阶：查看原始 JSON', value: 'raw', category: '进阶选项', description: '仅面向进阶用户查看接口原始 JSON', footer: 'JSON' },
-                  ]}
-                  onSelect={(act) => {
-                    if (act.value === 'verify-asr') {
-                      dialog.replace(() => <DshAsrDialog customFetch={props.customFetch} initialPath={outPath} />)
-                    } else if (act.value === 'copy') {
-                      void clipboard.write(outPath).then(() => {
-                        toast.show({ variant: 'success', title: '已复制', message: '音频保存路径已写入剪贴板' })
-                      })
-                    } else if (act.value === 'raw') {
-                      dialog.replace(() => (
-                        <DshTextResultDialog
-                          title="进阶：语音合成原始 JSON"
-                          subtitle={`音色：${body.voice_id || voiceId}`}
-                          content={summaryText}
-                          rawJson={rawJson}
-                          initialShowRawJson
-                          onBack={() => dialog.replace(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)}
-                        />
-                      ))
-                    } else {
-                      dialog.replace(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)
-                    }
-                  }}
-                />
-              ))
-            } catch (err) {
-              toast.show({ variant: 'error', title: '合成失败', message: err instanceof Error ? err.message : '请求异常' })
-            }
-          })()
+        loadingText={() => `正在合成 WAV 音频（音色：${voiceId}，按 Esc 取消）`}
+        run={async (text, signal) => {
+          const res = await fetchFn()(DSH_DEEPSEEK_TTS_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ text, voice_id: voiceId, format: 'wav' }),
+            signal,
+          })
+          const body = await res.json().catch(() => ({})) as {
+            ok?: boolean
+            outPath?: string
+            bytes?: number
+            voice_id?: string
+            error?: { message?: string }
+          }
+          if (signal.aborted) return { ok: true }
+          if (!res.ok || body.ok === false) {
+            return { ok: false, error: body.error?.message || `合成失败（HTTP ${String(res.status)}）` }
+          }
+          const outPath = body.outPath || ''
+          const rawJson = JSON.stringify(body, null, 2)
+          dialog.push(() => (
+            <DialogSelect
+              title="语音合成完成"
+              description={`音色：${body.voice_id || voiceId} · 大小：${formatFileSizeBytes(body.bytes ?? 0)}`}
+              placeholder="选择后续操作"
+              options={[
+                { title: '  ├─ 使用语音转文字（/asr）立即核验该音频', value: 'verify-asr', category: '后续操作', description: outPath || '自动填入刚生成的音频路径', footer: '/asr' },
+                { title: '  ├─ 复制音频保存路径', value: 'copy', category: '后续操作', description: outPath || '无可用路径', footer: 'Enter' },
+                { title: '  └─ 返回上一级', value: 'back', category: '后续操作', description: '返回输入或音色选择界面', footer: 'Esc' },
+                { title: '进阶：查看原始 JSON', value: 'raw', category: '进阶选项', description: '仅面向进阶用户查看接口原始 JSON', footer: 'JSON' },
+              ]}
+              onSelect={(act) => {
+                if (act.value === 'verify-asr') {
+                  dialog.push(() => <DshAsrDialog customFetch={props.customFetch} initialPath={outPath} />)
+                } else if (act.value === 'copy') {
+                  void clipboard.write(outPath).then(() => {
+                    toast.show({ variant: 'success', title: '已复制', message: '音频保存路径已写入剪贴板' })
+                  })
+                } else if (act.value === 'raw') {
+                  dialog.push(() => (
+                    <DshTextResultDialog
+                      title="语音合成结果"
+                      subtitle={`音色：${body.voice_id || voiceId}`}
+                      content=""
+                      rawJson={rawJson}
+                      mode="raw-only"
+                    />
+                  ))
+                } else {
+                  dialog.pop()
+                }
+              }}
+            />
+          ))
+          return { ok: true }
         }}
       />
     ))
@@ -4237,51 +4406,43 @@ export function DshAsrDialog(props: {
   initialPath?: string
 }) {
   const dialog = useDialog()
-  const toast = useToast()
   const fetchFn = () => props.customFetch ?? globalThis.__dshInProcessFetch ?? globalThis.fetch
 
   return (
-    <DialogPrompt
+    <DshAsyncPromptDialog
       title="语音转文字（/asr）"
       subtitle="填写本地 WAV 或 Opus 音频路径（文件大小不超过 8 MiB）"
-      value={props.initialPath}
+      initialValue={props.initialPath}
       placeholder="输入本地音频文件路径"
       submitLabel="开始转写"
-      onConfirm={(rawPath) => {
-        const filePath = rawPath.trim()
-        if (!filePath) return
-        toast.show({ variant: 'info', title: '语音识别', message: '正在转写音频，请稍候' })
-        void (async () => {
-          try {
-            const res = await fetchFn()(DSH_DEEPSEEK_ASR_URL, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ filePath }),
-            })
-            const body = await res.json().catch(() => ({})) as {
-              ok?: boolean
-              text?: string
-              duration_ms?: number
-              error?: { message?: string }
-            }
-            if (!res.ok || body.ok === false) {
-              toast.show({ variant: 'error', title: '转写失败', message: body.error?.message || `HTTP ${String(res.status)}` })
-              return
-            }
-            const durationText = body.duration_ms !== undefined ? `${(body.duration_ms / 1000).toFixed(2)} 秒` : '未记录'
-            dialog.replace(() => (
-              <DshTextResultDialog
-                title="语音转写结果"
-                subtitle={`音频时长：${durationText}`}
-                content={body.text || ''}
-                rawJson={JSON.stringify(body, null, 2)}
-                onBack={() => dialog.replace(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)}
-              />
-            ))
-          } catch (err) {
-            toast.show({ variant: 'error', title: '转写失败', message: err instanceof Error ? err.message : '请求异常' })
-          }
-        })()
+      loadingText={(filePath) => `正在转写音频：${filePath}（按 Esc 取消）`}
+      run={async (filePath, signal) => {
+        const res = await fetchFn()(DSH_DEEPSEEK_ASR_URL, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ filePath }),
+          signal,
+        })
+        const body = await res.json().catch(() => ({})) as {
+          ok?: boolean
+          text?: string
+          duration_ms?: number
+          error?: { message?: string }
+        }
+        if (signal.aborted) return { ok: true }
+        if (!res.ok || body.ok === false) {
+          return { ok: false, error: body.error?.message || `转写失败（HTTP ${String(res.status)}）` }
+        }
+        const durationText = body.duration_ms !== undefined ? `${(body.duration_ms / 1000).toFixed(2)} 秒` : '未记录'
+        dialog.push(() => (
+          <DshTextResultDialog
+            title="语音转写结果"
+            subtitle={`音频时长：${durationText}`}
+            content={body.text || ''}
+            rawJson={JSON.stringify(body, null, 2)}
+          />
+        ))
+        return { ok: true }
       }}
     />
   )
@@ -4291,51 +4452,45 @@ export function DshFimDialog(props: {
   customFetch?: typeof globalThis.fetch
 }) {
   const dialog = useDialog()
-  const toast = useToast()
   const fetchFn = () => props.customFetch ?? globalThis.__dshInProcessFetch ?? globalThis.fetch
 
   const openSuffixPrompt = (prefixText: string) => {
-    dialog.replace(() => (
-      <DialogPrompt
+    dialog.push(() => (
+      <DshAsyncPromptDialog
         title="FIM 代码补全 · 第 2 步（输入后缀）"
         subtitle="输入光标之后的后缀代码（可留空直接回车）"
         placeholder="输入后缀代码片段（可留空）"
         submitLabel="生成补全"
-        onCancel={() => dialog.replace(() => <DshFimDialog customFetch={props.customFetch} />)}
-        onConfirm={(rawSuffix) => {
-          toast.show({ variant: 'info', title: 'FIM 补全', message: '正在生成中间代码补全' })
-          void (async () => {
-            try {
-              const res = await fetchFn()(DSH_DEEPSEEK_FIM_URL, {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ prompt: prefixText, suffix: rawSuffix }),
-              })
-              const body = await res.json().catch(() => ({})) as {
-                ok?: boolean
-                text?: string
-                usage?: Record<string, unknown>
-                error?: { message?: string }
-              }
-              if (!res.ok || body.ok === false) {
-                toast.show({ variant: 'error', title: '补全失败', message: body.error?.message || `HTTP ${String(res.status)}` })
-                return
-              }
-              const usageFormatted = formatUsageLine(body.usage)
-              const usageBlock = usageFormatted ? `\n\n${usageFormatted}` : ''
-              dialog.replace(() => (
-                <DshTextResultDialog
-                  title="FIM 代码补全结果"
-                  subtitle="默认展示结构化补全文本，按 j 可切换进阶原始 JSON"
-                  content={`${body.text || ''}${usageBlock}`}
-                  rawJson={JSON.stringify(body, null, 2)}
-                  onBack={() => dialog.replace(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)}
-                />
-              ))
-            } catch (err) {
-              toast.show({ variant: 'error', title: '补全失败', message: err instanceof Error ? err.message : '请求异常' })
-            }
-          })()
+        allowEmpty
+        loadingText={() => '正在生成中间代码补全（按 Esc 取消）'}
+        run={async (rawSuffix, signal) => {
+          const res = await fetchFn()(DSH_DEEPSEEK_FIM_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ prompt: prefixText, suffix: rawSuffix }),
+            signal,
+          })
+          const body = await res.json().catch(() => ({})) as {
+            ok?: boolean
+            text?: string
+            usage?: Record<string, unknown>
+            error?: { message?: string }
+          }
+          if (signal.aborted) return { ok: true }
+          if (!res.ok || body.ok === false) {
+            return { ok: false, error: body.error?.message || `补全失败（HTTP ${String(res.status)}）` }
+          }
+          const usageFormatted = formatUsageLine(body.usage)
+          const usageBlock = usageFormatted ? `\n\n${usageFormatted}` : ''
+          dialog.push(() => (
+            <DshTextResultDialog
+              title="FIM 代码补全结果"
+              subtitle="默认展示结构化补全文本，按 Ctrl+O 可切换原始数据"
+              content={`${body.text || ''}${usageBlock}`}
+              rawJson={JSON.stringify(body, null, 2)}
+            />
+          ))
+          return { ok: true }
         }}
       />
     ))
@@ -4347,6 +4502,7 @@ export function DshFimDialog(props: {
       subtitle="输入光标之前的前缀代码片段"
       placeholder="输入前缀代码片段"
       submitLabel="下一步"
+      onCancel={() => (dialog.stack.length > 1 ? dialog.pop() : dialog.clear())}
       onConfirm={(rawPrefix) => {
         if (!rawPrefix.trim()) return
         openSuffixPrompt(rawPrefix)
@@ -4360,37 +4516,74 @@ export function DshFetchDialog(props: {
   initialUrl?: string
 }) {
   const dialog = useDialog()
-  const toast = useToast()
   const fetchFn = () => props.customFetch ?? globalThis.__dshInProcessFetch ?? globalThis.fetch
+  const [phase, setPhase] = createSignal<DialogFsmPhase>('input')
+  const [busyText, setBusyText] = createSignal('')
+  const [errorMsg, setErrorMsg] = createSignal<string | undefined>(undefined)
+  let abortCtrl: AbortController | undefined
+  let runSeq = 0
+
+  onCleanup(() => {
+    runSeq += 1
+    abortCtrl?.abort()
+    abortCtrl = undefined
+  })
+
+  const cancelBusy = () => {
+    runSeq += 1
+    abortCtrl?.abort()
+    abortCtrl = undefined
+    setBusyText('')
+    setErrorMsg(undefined)
+    setPhase('input')
+  }
 
   const runFetch = (targetUrl: string) => {
-    toast.show({ variant: 'info', title: '网页抓取', message: '正在提取网页正文，请稍候' })
+    if (phase() === 'loading') return
+    abortCtrl?.abort()
+    const ctrl = new AbortController()
+    abortCtrl = ctrl
+    const seq = ++runSeq
+    setErrorMsg(undefined)
+    setBusyText(`正在抓取网页正文：${targetUrl}（按 Esc 取消）`)
+    setPhase('loading')
     void (async () => {
       try {
         const res = await fetchFn()(DSH_DEEPSEEK_FETCH_URL, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ url: targetUrl }),
+          signal: ctrl.signal,
         })
         const body = await res.json().catch(() => ({})) as Record<string, unknown>
+        if (ctrl.signal.aborted || seq !== runSeq) return
         if (!res.ok || body.ok === false) {
           const errObj = isRecord(body.error) ? body.error : undefined
-          toast.show({ variant: 'error', title: '抓取失败', message: asString(errObj?.message) || `HTTP ${String(res.status)}` })
+          setErrorMsg(asString(errObj?.message) || `抓取失败（HTTP ${String(res.status)}）`)
+          setBusyText('')
+          setPhase('error')
           return
         }
         const titleText = asString(body.title) || targetUrl
         const contentText = asString(body.content) || asString(body.text) || extractCompatText(body) || '（未提取到正文）'
-        dialog.replace(() => (
+        setBusyText('')
+        setErrorMsg(undefined)
+        setPhase('input')
+        dialog.push(() => (
           <DshTextResultDialog
             title={`网页正文：${titleText}`}
             subtitle={`链接：${targetUrl}`}
             content={contentText}
             rawJson={JSON.stringify(body, null, 2)}
-            onBack={() => dialog.replace(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)}
           />
         ))
       } catch (err) {
-        toast.show({ variant: 'error', title: '抓取失败', message: err instanceof Error ? err.message : '请求异常' })
+        if (ctrl.signal.aborted || seq !== runSeq || isAbortError(err)) return
+        setErrorMsg(err instanceof Error ? err.message : '请求异常')
+        setBusyText('')
+        setPhase('error')
+      } finally {
+        if (abortCtrl === ctrl) abortCtrl = undefined
       }
     })()
   }
@@ -4408,6 +4601,11 @@ export function DshFetchDialog(props: {
       value={props.initialUrl}
       placeholder="输入网页链接"
       submitLabel="开始抓取"
+      busy={phase() === 'loading'}
+      busyText={busyText()}
+      errorMessage={phase() === 'error' ? errorMsg() : undefined}
+      onCancelBusy={cancelBusy}
+      onCancel={() => (dialog.stack.length > 1 ? dialog.pop() : dialog.clear())}
       onConfirm={(rawUrl) => {
         const url = rawUrl.trim()
         if (!url) return
@@ -4428,9 +4626,8 @@ export function DshSearchDialog(props: {
   const openHitActions = (
     hit: { title: string; url: string; snippet: string },
     rawJson: string,
-    reopenList: () => void,
   ) => {
-    dialog.replace(() => (
+    dialog.push(() => (
       <DialogSelect
         title={hit.title || hit.url}
         description={hit.url}
@@ -4444,32 +4641,30 @@ export function DshSearchDialog(props: {
         ]}
         onSelect={(act) => {
           if (act.value === 'back') {
-            reopenList()
+            dialog.pop()
           } else if (act.value === 'fetch') {
-            dialog.replace(() => <DshFetchDialog customFetch={props.customFetch} initialUrl={hit.url} />)
+            dialog.push(() => <DshFetchDialog customFetch={props.customFetch} initialUrl={hit.url} />)
           } else if (act.value === 'copy') {
             void clipboard.write(hit.url).then(() => {
               toast.show({ variant: 'success', title: '已复制', message: '网页链接已写入剪贴板' })
             })
           } else if (act.value === 'snippet') {
-            dialog.replace(() => (
+            dialog.push(() => (
               <DshTextResultDialog
                 title={hit.title || '搜索结果摘要'}
                 subtitle={hit.url}
                 content={`${hit.title}\n${hit.url}\n\n${hit.snippet || '（无摘要）'}`}
                 rawJson={rawJson}
-                onBack={() => openHitActions(hit, rawJson, reopenList)}
               />
             ))
           } else if (act.value === 'raw') {
-            dialog.replace(() => (
+            dialog.push(() => (
               <DshTextResultDialog
-                title="进阶：搜索结果原始 JSON"
+                title={`搜索结果（${hit.title || hit.url}）`}
                 subtitle={hit.url}
-                content={hit.snippet || hit.title}
+                content=""
                 rawJson={rawJson}
-                initialShowRawJson
-                onBack={() => openHitActions(hit, rawJson, reopenList)}
+                mode="raw-only"
               />
             ))
           }
@@ -4479,87 +4674,77 @@ export function DshSearchDialog(props: {
   }
 
   return (
-    <DialogPrompt
+    <DshAsyncPromptDialog
       title="联网搜索（/search）"
       subtitle="输入要检索的关键词"
       placeholder="输入搜索关键词"
       submitLabel="开始搜索"
-      onConfirm={(rawQuery) => {
-        const query = rawQuery.trim()
-        if (!query) return
-        toast.show({ variant: 'info', title: '联网搜索', message: '正在检索网页结果，请稍候' })
-        void (async () => {
-          try {
-            const res = await fetchFn()(DSH_DEEPSEEK_SEARCH_URL, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ query }),
-            })
-            const body = await res.json().catch(() => ({})) as Record<string, unknown>
-            if (!res.ok || body.ok === false) {
-              const errObj = isRecord(body.error) ? body.error : undefined
-              toast.show({ variant: 'error', title: '搜索失败', message: asString(errObj?.message) || `HTTP ${String(res.status)}` })
-              return
-            }
-            const rawResults = Array.isArray(body.results)
-              ? body.results
-              : (Array.isArray(body.data) ? body.data : [])
-            const hits = rawResults
-              .filter(isRecord)
-              .map((r) => ({
-                title: asString(r.title) || asString(r.url) || '未命名网页',
-                url: asString(r.url),
-                snippet: asString(r.snippet) || asString(r.summary) || asString(r.content),
-              }))
-            const rawJson = JSON.stringify(body, null, 2)
-            const showList = () => {
-              type SearchOptionVal =
-                | { kind: 'hit'; hit: { title: string; url: string; snippet: string } }
-                | { kind: 'raw' }
-              dialog.replace(() => (
-                <DialogSelect<SearchOptionVal>
-                  title={`搜索结果：${query}`}
-                  description={`共 ${String(hits.length)} 条结果 · 选中后可抓取正文或查看摘要`}
-                  placeholder="筛选搜索结果"
-                  options={[
-                    ...hits.map((h, idx) => ({
-                      title: `${idx === hits.length - 1 ? '  └─ ' : '  ├─ '}${h.title}`,
-                      value: { kind: 'hit' as const, hit: h },
-                      category: `检索结果（${String(hits.length)} 条）`,
-                      description: h.snippet || h.url,
-                      footer: h.url ? '回车操作' : '',
-                    })),
-                    {
-                      title: '进阶：查看原始 JSON',
-                      value: { kind: 'raw' as const },
-                      category: '进阶选项',
-                      description: '仅面向进阶用户查看接口原始返回',
-                      footer: 'JSON',
-                    },
-                  ]}
-                  onSelect={(picked) => {
-                    if (picked.value.kind === 'raw') {
-                      dialog.replace(() => (
-                        <DshTextResultDialog
-                          title={`进阶：搜索原始 JSON（${query}）`}
-                          content={`共 ${String(hits.length)} 条结果`}
-                          rawJson={rawJson}
-                          initialShowRawJson
-                          onBack={showList}
-                        />
-                      ))
-                    } else if (picked.value.hit) {
-                      openHitActions(picked.value.hit, rawJson, showList)
-                    }
-                  }}
-                />
-              ))
-            }
-            showList()
-          } catch (err) {
-            toast.show({ variant: 'error', title: '搜索失败', message: err instanceof Error ? err.message : '请求异常' })
-          }
-        })()
+      loadingText={(query) => `正在搜索：${query}（按 Esc 取消）`}
+      run={async (query, signal) => {
+        const res = await fetchFn()(DSH_DEEPSEEK_SEARCH_URL, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ query }),
+          signal,
+        })
+        const body = await res.json().catch(() => ({})) as Record<string, unknown>
+        if (signal.aborted) return { ok: true }
+        if (!res.ok || body.ok === false) {
+          const errObj = isRecord(body.error) ? body.error : undefined
+          return { ok: false, error: asString(errObj?.message) || `搜索失败（HTTP ${String(res.status)}）` }
+        }
+        const rawResults = Array.isArray(body.results)
+          ? body.results
+          : (Array.isArray(body.data) ? body.data : [])
+        const hits = rawResults
+          .filter(isRecord)
+          .map((r) => ({
+            title: asString(r.title) || asString(r.url) || '未命名网页',
+            url: asString(r.url),
+            snippet: asString(r.snippet) || asString(r.summary) || asString(r.content),
+          }))
+        const rawJson = JSON.stringify(body, null, 2)
+        type SearchOptionVal =
+          | { kind: 'hit'; hit: { title: string; url: string; snippet: string } }
+          | { kind: 'raw' }
+        dialog.push(() => (
+          <DialogSelect<SearchOptionVal>
+            title={`搜索结果（${query}）`}
+            description={`共 ${String(hits.length)} 条结果 · 选中后可抓取正文或查看摘要`}
+            placeholder="筛选搜索结果"
+            options={[
+              ...hits.map((h, idx) => ({
+                title: `${idx === hits.length - 1 ? '  └─ ' : '  ├─ '}${h.title}`,
+                value: { kind: 'hit' as const, hit: h },
+                category: `检索结果（${String(hits.length)} 条）`,
+                description: h.snippet || h.url,
+                footer: h.url ? '回车操作' : '',
+              })),
+              {
+                title: '进阶：查看原始 JSON',
+                value: { kind: 'raw' as const },
+                category: '进阶选项',
+                description: '仅面向进阶用户查看接口原始返回',
+                footer: 'JSON',
+              },
+            ]}
+            onSelect={(picked) => {
+              if (picked.value.kind === 'raw') {
+                dialog.push(() => (
+                  <DshTextResultDialog
+                    title={`搜索结果（${query}）`}
+                    content=""
+                    rawJson={rawJson}
+                    mode="raw-only"
+                  />
+                ))
+              } else if (picked.value.hit) {
+                openHitActions(picked.value.hit, rawJson)
+              }
+            }}
+          />
+        ))
+        return { ok: true }
       }}
     />
   )
@@ -4573,6 +4758,7 @@ export function DshDeepSeekHubDialog(props: {
   const toast = useToast()
   const theme = useTheme().surface('dialog')
   const fetchFn = () => props.customFetch ?? globalThis.__dshInProcessFetch ?? globalThis.fetch
+  const [hubBusyText, setHubBusyText] = createSignal<string | null>(null)
 
   onMount(() => {
     dialog.setSize('large')
@@ -4585,12 +4771,11 @@ export function DshDeepSeekHubDialog(props: {
     usageLine: string,
   ) => {
     const entries = Object.entries(parsedObj)
-    const reopen = () => showStructuredRows(title, parsedObj, rawJson, usageLine)
     type StructuredOptionVal =
       | { kind: 'field'; key: string; val: unknown }
       | { kind: 'back' }
       | { kind: 'raw' }
-    dialog.replace(() => (
+    dialog.push(() => (
       <DialogSelect<StructuredOptionVal>
         title={title}
         description={usageLine ? `已提取 ${String(entries.length)} 个字段 · ${usageLine}` : `已提取 ${String(entries.length)} 个字段`}
@@ -4604,11 +4789,11 @@ export function DshDeepSeekHubDialog(props: {
             footer: '回车查看',
           })),
           {
-            title: '← 返回官方能力工具箱',
+            title: '← 返回上一级',
             value: { kind: 'back' as const },
             category: '操作',
-            description: '返回 /deepseek 总面板',
-            footer: '/deepseek',
+            description: '返回上一层菜单',
+            footer: 'Esc',
           },
           {
             title: '进阶：查看原始 JSON',
@@ -4620,15 +4805,14 @@ export function DshDeepSeekHubDialog(props: {
         ]}
         onSelect={(opt) => {
           if (opt.value.kind === 'back') {
-            dialog.replace(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)
+            dialog.pop()
           } else if (opt.value.kind === 'raw') {
-            dialog.replace(() => (
+            dialog.push(() => (
               <DshTextResultDialog
-                title={`进阶：${title}原始 JSON`}
-                content={usageLine}
+                title={title}
+                content=""
                 rawJson={rawJson}
-                initialShowRawJson
-                onBack={reopen}
+                mode="raw-only"
               />
             ))
           } else if (opt.value.kind === 'field') {
@@ -4639,13 +4823,12 @@ export function DshDeepSeekHubDialog(props: {
             void clipboard.write(valText).then(() => {
               toast.show({ variant: 'success', title: `字段：${fieldOpt.key}`, message: '已复制字段内容到剪贴板' })
             })
-            dialog.replace(() => (
+            dialog.push(() => (
               <DshTextResultDialog
                 title={`字段详情：${fieldOpt.key}`}
                 subtitle={usageLine || title}
                 content={valText}
                 rawJson={rawJson}
-                onBack={reopen}
               />
             ))
           }
@@ -4658,7 +4841,8 @@ export function DshDeepSeekHubDialog(props: {
     kind: 'prefix' | 'json' | 'responses' | 'messages',
     label: string,
     payload: Record<string, unknown>,
-  ) => {
+    signal?: AbortSignal,
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
     const urlMap = {
       prefix: DSH_DEEPSEEK_PREFIX_URL,
       json: DSH_DEEPSEEK_JSON_URL,
@@ -4666,18 +4850,24 @@ export function DshDeepSeekHubDialog(props: {
       messages: DSH_DEEPSEEK_MESSAGES_URL,
     }
     const url = urlMap[kind]
-    toast.show({ variant: 'info', title: label, message: '正在发起接口请求，请稍候' })
+    if (!signal) {
+      if (hubBusyText()) return { ok: false, error: '已有进行中的接口请求' }
+      setHubBusyText(`正在调用 ${label}…`)
+    }
     try {
       const res = await fetchFn()(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
+        signal,
       })
       const body = await res.json().catch(() => ({})) as Record<string, unknown>
+      if (signal?.aborted) return { ok: true }
       if (!res.ok || body.ok === false) {
         const errObj = isRecord(body.error) ? body.error : undefined
-        toast.show({ variant: 'error', title: label, message: asString(errObj?.message) || `HTTP ${String(res.status)}` })
-        return
+        const msg = asString(errObj?.message) || `请求失败（HTTP ${String(res.status)}）`
+        if (!signal) toast.show({ variant: 'error', title: label, message: msg })
+        return { ok: false, error: msg }
       }
       const rawJson = JSON.stringify(body, null, 2)
       const textOut = extractCompatText(body)
@@ -4688,7 +4878,7 @@ export function DshDeepSeekHubDialog(props: {
           const parsed = JSON.parse(textOut.trim()) as unknown
           if (isRecord(parsed)) {
             showStructuredRows(label, parsed, rawJson, usageLine)
-            return
+            return { ok: true }
           }
         } catch {
           // Fall through to clean text dialog if upstream output is plain text
@@ -4696,26 +4886,32 @@ export function DshDeepSeekHubDialog(props: {
       }
       const headerParts = [modelLabel ? `模型：${modelLabel}` : '', usageLine].filter(Boolean)
       const content = headerParts.length > 0 ? `${textOut}\n\n${headerParts.join('\n')}` : textOut
-      dialog.replace(() => (
+      dialog.push(() => (
         <DshTextResultDialog
           title={label}
-          subtitle={`接口：${url.replace('http://dsh.local', '')} · 按 j 可查看进阶原始 JSON`}
+          subtitle={`接口：${url.replace('http://dsh.local', '')} · 按 Ctrl+O 切换原始数据`}
           content={content}
           rawJson={rawJson}
-          onBack={() => dialog.replace(() => <DshDeepSeekHubDialog customFetch={props.customFetch} />)}
         />
       ))
+      return { ok: true }
     } catch (err) {
-      toast.show({ variant: 'error', title: label, message: err instanceof Error ? err.message : '请求异常' })
+      if (signal?.aborted || isAbortError(err)) return { ok: true }
+      const msg = err instanceof Error ? err.message : '请求异常'
+      if (!signal) toast.show({ variant: 'error', title: label, message: msg })
+      return { ok: false, error: msg }
+    } finally {
+      if (!signal) setHubBusyText(null)
     }
   }
 
   const openPrefixMenu = () => {
-    dialog.replace(() => (
+    dialog.push(() => (
       <DialogSelect
         title="前缀续写（Prefix）"
-        description="选择自定义输入或快速体验"
+        description={hubBusyText() || '选择自定义输入或快速体验'}
         placeholder="选择运行方式"
+        locked={Boolean(hubBusyText())}
         options={[
           { title: '  ├─ 自定义输入提示词与续写前缀', value: 'custom', description: '交互式两步输入提示词与助手前缀', footer: 'Enter' },
           { title: '  └─ 使用预设示例快速体验', value: 'sample', description: '调用官方前缀续写接口验证连通性', footer: '快速' },
@@ -4729,30 +4925,31 @@ export function DshDeepSeekHubDialog(props: {
             })
             return
           }
-          dialog.replace(() => (
+          dialog.push(() => (
             <DialogPrompt
               title="前缀续写 · 第 1 步（用户提示词）"
               subtitle="输入需要续写的任务说明"
               placeholder="输入任务提示词"
               submitLabel="下一步"
-              onCancel={openPrefixMenu}
+              onCancel={() => dialog.pop()}
               onConfirm={(rawPrompt) => {
                 const userText = rawPrompt.trim()
                 if (!userText) return
-                dialog.replace(() => (
-                  <DialogPrompt
+                dialog.push(() => (
+                  <DshAsyncPromptDialog
                     title="前缀续写 · 第 2 步（助手前缀）"
                     subtitle="输入期望模型接着续写的开头文本"
                     placeholder="输入助手续写前缀"
                     submitLabel="开始续写"
-                    onCancel={openPrefixMenu}
-                    onConfirm={(rawPrefix) => {
-                      void runCompatRequest('prefix', '前缀续写结果', {
+                    allowEmpty
+                    loadingText={() => '正在执行前缀续写（按 Esc 取消）'}
+                    run={(rawPrefix, signal) =>
+                      runCompatRequest('prefix', '前缀续写结果', {
                         messages: [{ role: 'user', content: userText }],
                         prefix: rawPrefix,
                         max_tokens: 256,
-                      })
-                    }}
+                      }, signal)
+                    }
                   />
                 ))
               }}
@@ -4764,11 +4961,12 @@ export function DshDeepSeekHubDialog(props: {
   }
 
   const openStructuredOutputMenu = () => {
-    dialog.replace(() => (
+    dialog.push(() => (
       <DialogSelect
         title="结构化字段提取"
-        description="无需手写 JSON，按字段名交互式提取并以列表展示"
+        description={hubBusyText() || '无需手写 JSON，按字段名交互式提取并以列表展示'}
         placeholder="选择提取方式"
+        locked={Boolean(hubBusyText())}
         options={[
           { title: '  ├─ 交互式提取指定字段', value: 'interactive', category: '推荐方式', description: '两步输入待提取文本与逗号分隔的字段名', footer: 'Enter' },
           { title: '  └─ 预设模板：提取任务清单与优先级', value: 'template', category: '推荐方式', description: '一键验证结构化输出并以行项目展示', footer: '模板' },
@@ -4783,49 +4981,48 @@ export function DshDeepSeekHubDialog(props: {
             return
           }
           if (picked.value === 'raw') {
-            dialog.replace(() => (
-              <DialogPrompt
+            dialog.push(() => (
+              <DshAsyncPromptDialog
                 title="进阶：自定义原始 JSON 提示词"
                 subtitle="输入包含 JSON 字段要求的用户提示词"
                 placeholder="输入自定义提示词"
                 submitLabel="执行请求"
-                onCancel={openStructuredOutputMenu}
-                onConfirm={(rawPrompt) => {
-                  const text = rawPrompt.trim()
-                  if (!text) return
-                  void runCompatRequest('json', '结构化字段提取结果', {
+                loadingText={() => '正在执行结构化请求（按 Esc 取消）'}
+                run={(text, signal) =>
+                  runCompatRequest('json', '结构化字段提取结果', {
                     messages: [{ role: 'user', content: text }],
                     max_tokens: 256,
-                  })
-                }}
+                  }, signal)
+                }
               />
             ))
             return
           }
-          dialog.replace(() => (
+          dialog.push(() => (
             <DialogPrompt
               title="结构化字段提取 · 第 1 步（待提取文本）"
               subtitle="输入需要抽取信息的原始文本"
               placeholder="输入待提取的文本内容"
               submitLabel="下一步"
-              onCancel={openStructuredOutputMenu}
+              onCancel={() => dialog.pop()}
               onConfirm={(rawSource) => {
                 const sourceText = rawSource.trim()
                 if (!sourceText) return
-                dialog.replace(() => (
-                  <DialogPrompt
+                dialog.push(() => (
+                  <DshAsyncPromptDialog
                     title="结构化字段提取 · 第 2 步（字段名称）"
                     subtitle="使用逗号分隔需要提取的字段名称"
                     placeholder="输入逗号分隔的字段名"
                     submitLabel="开始提取"
-                    onCancel={openStructuredOutputMenu}
-                    onConfirm={(rawFields) => {
+                    allowEmpty
+                    loadingText={() => '正在提取结构化字段（按 Esc 取消）'}
+                    run={(rawFields, signal) => {
                       const fields = rawFields
                         .split(/[,，]+/u)
                         .map((s) => s.trim())
                         .filter(Boolean)
                       const fieldSpec = fields.length > 0 ? fields.join('、') : '摘要、结论'
-                      void runCompatRequest('json', '结构化字段提取结果', {
+                      return runCompatRequest('json', '结构化字段提取结果', {
                         messages: [
                           {
                             role: 'user',
@@ -4833,7 +5030,7 @@ export function DshDeepSeekHubDialog(props: {
                           },
                         ],
                         max_tokens: 512,
-                      })
+                      }, signal)
                     }}
                   />
                 ))
@@ -4847,11 +5044,12 @@ export function DshDeepSeekHubDialog(props: {
 
   const openSimpleCompatMenu = (kind: 'responses' | 'messages') => {
     const label = kind === 'responses' ? 'Responses 兼容对话' : 'Messages 兼容对话'
-    dialog.replace(() => (
+    dialog.push(() => (
       <DialogSelect
         title={label}
-        description="选择自定义对话内容或快速连通性核验"
+        description={hubBusyText() || '选择自定义对话内容或快速连通性核验'}
         placeholder="选择运行方式"
+        locked={Boolean(hubBusyText())}
         options={[
           { title: '  ├─ 输入自定义对话内容', value: 'custom', description: '向官方兼容接口发送自定义消息', footer: 'Enter' },
           { title: '  └─ 一键连通性快速核验', value: 'quick', description: '验证接口状态与模型返回文本', footer: '快速' },
@@ -4867,24 +5065,23 @@ export function DshDeepSeekHubDialog(props: {
             )
             return
           }
-          dialog.replace(() => (
-            <DialogPrompt
+          dialog.push(() => (
+            <DshAsyncPromptDialog
               title={label}
               subtitle="输入需要发送的文本内容"
               placeholder="输入对话内容"
               submitLabel="发送请求"
-              onCancel={() => openSimpleCompatMenu(kind)}
-              onConfirm={(rawText) => {
-                const text = rawText.trim()
-                if (!text) return
-                void runCompatRequest(
+              loadingText={() => `正在调用 ${label}（按 Esc 取消）`}
+              run={(text, signal) =>
+                runCompatRequest(
                   kind,
                   `${label}结果`,
                   kind === 'responses'
                     ? { input: text, max_output_tokens: 512 }
                     : { messages: [{ role: 'user', content: text }], max_tokens: 512 },
+                  signal,
                 )
-              }}
+              }
             />
           ))
         }}
@@ -4895,8 +5092,9 @@ export function DshDeepSeekHubDialog(props: {
   return (
     <DialogSelect
       title="DeepSeek 官方能力工具箱"
-      description="统一访问官方余额查询、云端文件、OCR、语音、搜索、代码补全与兼容接口"
+      description={hubBusyText() || '统一访问官方余额查询、云端文件、OCR、语音、搜索、代码补全与兼容接口'}
       placeholder="选择官方能力或输入命令名"
+      locked={Boolean(hubBusyText())}
       options={[
         {
           title: '  ├─ 账户余额查询（/balance）',
@@ -4987,28 +5185,28 @@ export function DshDeepSeekHubDialog(props: {
       onSelect={(opt) => {
         switch (opt.value) {
           case 'balance':
-            dialog.replace(() => <DshBalanceDialog customFetch={props.customFetch} />)
+            dialog.push(() => <DshBalanceDialog customFetch={props.customFetch} />)
             break
           case 'files':
-            dialog.replace(() => <DshFilesDialog customFetch={props.customFetch} />)
+            dialog.push(() => <DshFilesDialog customFetch={props.customFetch} />)
             break
           case 'ocr':
-            dialog.replace(() => <DshOcrDialog customFetch={props.customFetch} />)
+            dialog.push(() => <DshOcrDialog customFetch={props.customFetch} />)
             break
           case 'tts':
-            dialog.replace(() => <DshTtsDialog customFetch={props.customFetch} />)
+            dialog.push(() => <DshTtsDialog customFetch={props.customFetch} />)
             break
           case 'asr':
-            dialog.replace(() => <DshAsrDialog customFetch={props.customFetch} />)
+            dialog.push(() => <DshAsrDialog customFetch={props.customFetch} />)
             break
           case 'search':
-            dialog.replace(() => <DshSearchDialog customFetch={props.customFetch} />)
+            dialog.push(() => <DshSearchDialog customFetch={props.customFetch} />)
             break
           case 'fetch':
-            dialog.replace(() => <DshFetchDialog customFetch={props.customFetch} />)
+            dialog.push(() => <DshFetchDialog customFetch={props.customFetch} />)
             break
           case 'fim':
-            dialog.replace(() => <DshFimDialog customFetch={props.customFetch} />)
+            dialog.push(() => <DshFimDialog customFetch={props.customFetch} />)
             break
           case 'compat-prefix':
             openPrefixMenu()
@@ -5298,8 +5496,9 @@ function DshPluginCommands(props: { context: Plugin.Context }) {
         slash: { name: 'fetch', aliases: ['抓取'] },
         palette: true as const,
         enabled: true,
-        run() {
-          props.context.ui.dialog.show(() => <DshFetchDialog />)
+        run(input?: string) {
+          const initialUrl = typeof input === 'string' && input.trim() ? input.trim() : undefined
+          props.context.ui.dialog.show(() => <DshFetchDialog initialUrl={initialUrl} />)
         },
       },
     ].filter((cmd) => cmd.enabled)

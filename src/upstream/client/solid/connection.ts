@@ -51,6 +51,7 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
   let api = initialApi
   let pending: OpenCodeEvent[] = []
   let flushTimer: ReturnType<typeof setTimeout> | undefined
+  let microtaskQueued = false
   let stream: AbortController | undefined
   let current: AbortController | undefined
   let run: Promise<void> | undefined
@@ -64,15 +65,42 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
     if (history.length > connectionHistoryLimit) history.shift()
   }
 
+  function flushPending() {
+    if (flushTimer) {
+      clearTimeout(flushTimer)
+      flushTimer = undefined
+    }
+    microtaskQueued = false
+    if (pending.length === 0) return
+    const events = pending
+    pending = []
+    batch(() => events.forEach(options.onEvent))
+  }
+
+  function isImmediateStreamEvent(event: OpenCodeEvent): boolean {
+    return (
+      event.type === "session.text.delta"
+      || event.type === "session.reasoning.delta"
+      || event.type === "session.text.started"
+      || event.type === "session.reasoning.started"
+    )
+  }
+
   function publish(event: OpenCodeEvent) {
     pending.push(event)
-    if (flushTimer) return
-    flushTimer = setTimeout(() => {
-      flushTimer = undefined
-      const events = pending
-      pending = []
-      batch(() => events.forEach(options.onEvent))
-    }, options.flushInterval ?? 10)
+    if (isImmediateStreamEvent(event)) {
+      if (flushTimer) {
+        clearTimeout(flushTimer)
+        flushTimer = undefined
+      }
+      if (!microtaskQueued) {
+        microtaskQueued = true
+        queueMicrotask(flushPending)
+      }
+      return
+    }
+    if (flushTimer || microtaskQueued) return
+    flushTimer = setTimeout(flushPending, options.flushInterval ?? 10)
   }
 
   async function connect(signal: AbortSignal, attempt: number) {

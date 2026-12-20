@@ -1,7 +1,7 @@
 {
   "name": "@local/dsh-opencode-tui",
   "description": "DeepSeek Harness 交互式终端界面",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",

@@ -139,6 +139,10 @@ async function discoverConfigurableKeyProviders(shared: DshAdapterSharedContext)
   const entries: DynamicKeyProviderEntry[] = []
   const seenRefs = new Set<string>()
   const seenIds = new Set<string>()
+  const formatKeyLabel = (labelName: string): string => {
+    const trimmed = labelName.trim()
+    return /\bapi$/i.test(trimmed) ? `${trimmed} 密钥` : `${trimmed} API 密钥`
+  }
   const pushEntry = (rawId: string, rawName: string, rawRef: string, keyLabel?: string): void => {
     const isDsApi = isDeepSeekApiProviderAlias(rawId, rawRef)
     const cleanId = isDsApi ? 'deepseek-official' : rawId.trim()
@@ -151,7 +155,7 @@ async function discoverConfigurableKeyProviders(shared: DshAdapterSharedContext)
       integrationID: cleanId,
       name,
       credentialRef: upperRef,
-      keyLabel: keyLabel?.trim() || `${name} API 密钥`,
+      keyLabel: keyLabel?.trim() || formatKeyLabel(name),
     })
   }
 
@@ -169,6 +173,8 @@ async function discoverConfigurableKeyProviders(shared: DshAdapterSharedContext)
               ? raw.providerId
               : (typeof raw.settingsNs === 'string' ? raw.settingsNs : '')))
         if (!id) continue
+        const cleanId = id.trim().toLowerCase()
+        if (id === 'deepseek-account' || cleanId === 'deepseek-account') continue
         const ref = typeof raw.apiKeyEnv === 'string' && raw.apiKeyEnv.trim().length > 0
           ? raw.apiKeyEnv
           : (typeof raw.credentialRef === 'string' && raw.credentialRef.trim().length > 0
@@ -341,9 +347,21 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
     return Boolean(svc)
   }
 
+  const formatKeyLabel = (labelName: string): string => {
+    const trimmed = labelName.trim()
+    return /\bapi$/i.test(trimmed) ? `${trimmed} 密钥` : `${trimmed} API 密钥`
+  }
+
   const buildIntegrationsList = async (): Promise<IntegrationInfo[]> => {
     const account = readAccountState()
     const integrations: IntegrationInfo[] = []
+    const emittedIntegrationIds = new Set<string>()
+    const pushIntegration = (info: IntegrationInfo): void => {
+      const key = info.id.trim().toLowerCase()
+      if (!key || emittedIntegrationIds.has(key)) return
+      emittedIntegrationIds.add(key)
+      integrations.push(info)
+    }
     const handledRefs = new Set<string>()
     const dynamicProviders = await discoverConfigurableKeyProviders(shared)
 
@@ -380,7 +398,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
           experimental: { identity: label },
         })
       }
-      integrations.push({
+      pushIntegration({
         id: 'deepseek-account',
         name: 'DeepSeek 官方账号',
         methods: [
@@ -425,7 +443,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
         })
       }
 
-      integrations.push({
+      pushIntegration({
         id: provider.integrationID,
         name: provider.name,
         methods: [
@@ -462,11 +480,11 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
               },
             ]
         : []
-      integrations.push({
+      pushIntegration({
         id: integrationID,
         name: displayName,
         methods: [
-          { type: 'key', label: displayName },
+          { type: 'key', label: formatKeyLabel(displayName) },
           { type: 'env', names: [canonicalRef] },
         ],
         connections,
@@ -482,18 +500,18 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
       const integrationID = slug === 'deepseek' ? 'deepseek-official' : slug
       const displayName = integrationID === 'deepseek-official' ? 'DeepSeek 官方 API' : integrationID
       const credId = `cred_key_${upperRef}`
-      integrations.push({
+      pushIntegration({
         id: integrationID,
         name: displayName,
         methods: [
-          { type: 'key', label: `${displayName} API 密钥` },
+          { type: 'key', label: formatKeyLabel(displayName) },
           { type: 'env', names: [upperRef] },
         ],
         connections: [
           {
             type: 'credential',
             id: credId,
-            label: customCredentialLabels.get(credId) ?? `${displayName} API 密钥`,
+            label: customCredentialLabels.get(credId) ?? formatKeyLabel(displayName),
             method: 'key',
           },
         ],
@@ -519,7 +537,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
             ]
           : []
 
-      integrations.push({
+      pushIntegration({
         id: integrationID,
         name: connector.title,
         metadata: {
@@ -554,7 +572,7 @@ export function createAuthRoutes(shared: DshAdapterSharedContext): {
         srv.state === 'connected' && hasOauth
           ? [{ type: 'credential', id: credId, label: srv.name, method: 'oauth' }]
           : []
-      integrations.push({
+      pushIntegration({
         id: integrationID,
         name: `MCP: ${srv.name}`,
         metadata: { source: 'mcp', server: srv.name },

@@ -3,11 +3,13 @@
  * `GET /api/experimental/media/:hash` + `GET /api/dsh/media/:hash` (`Uint8Array` responses)
  * for `document_render`, `read`, `present` raster deliverables, and `@image` user attachments.
  */
+import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import mimeTypes from 'mime-types'
+import { precompositePngForTerminal, type PngCompositeVariant, type PngViewerBgMode } from '../upstream/tui/util/media.ts'
 import { jsonResponse, type DshMediaStore, type RouteHandler } from './shared-types.ts'
 
 export interface ParsedImageDimensions {
@@ -349,14 +351,29 @@ export function createDshMediaStore(): ExtendedDshMediaStore {
         { status: 404 },
       )
     }
+    const rawVariant = url.searchParams.get('variant')
+    const rawBg = url.searchParams.get('bg')
+    const isPng = entry.mime === 'image/png'
+    let payload = entry.bytes
+    if (isPng && (rawVariant === 'tile' || rawVariant === 'viewer')) {
+      const variant: PngCompositeVariant = rawVariant
+      const bgMode: PngViewerBgMode | undefined =
+        rawBg === 'checker' || rawBg === 'black' || rawBg === 'white' ? rawBg : undefined
+      payload = precompositePngForTerminal(entry.bytes, {
+        variant,
+        bgMode,
+        cacheKeyHash: hash,
+      })
+    }
     const headers: Record<string, string> = {
       'content-type': entry.mime,
-      'content-length': String(entry.bytes.byteLength),
+      'content-length': String(payload.byteLength),
       'cache-control': 'private, max-age=3600',
     }
     if (entry.width !== undefined && entry.width > 0) headers['x-image-width'] = String(entry.width)
     if (entry.height !== undefined && entry.height > 0) headers['x-image-height'] = String(entry.height)
-    return new Response(new Uint8Array(entry.bytes), {
+    const body = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength)
+    return new Response(body, {
       status: 200,
       headers,
     })

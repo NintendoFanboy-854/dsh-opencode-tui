@@ -425,11 +425,18 @@ describe('v0.9.4 T-19 DeepSeek 官方 6 大类 API 功能与脱敏全矩阵测�
     expect(bal1.balance_infos[0]?.total_balance).toBe('128.50')
     expect(bal1.source).toBe('ctx.credentials')
 
-    const balRes2 = await env.adapter.fetch('http://dsh.local/api/dsh/deepseek/balance')
+    const balResCached = await env.adapter.fetch('http://dsh.local/api/dsh/deepseek/balance')
+    const balCached = (await balResCached.json()) as { ok: boolean; available: boolean; is_available: boolean }
+    expect(balCached.ok).toBe(true)
+    expect(balCached.available).toBe(true)
+    expect(balanceCallCount).toBe(1)
+
+    const balRes2 = await env.adapter.fetch('http://dsh.local/api/dsh/deepseek/balance?refresh=1')
     const bal2 = (await balRes2.json()) as { ok: boolean; available: boolean; is_available: boolean }
     expect(bal2.ok).toBe(true)
     expect(bal2.available).toBe(false)
     expect(bal2.is_available).toBe(false)
+    expect(balanceCallCount).toBe(2)
 
     const modelRes = await env.adapter.fetch('http://dsh.local/api/dsh/deepseek/models')
     expect(modelRes.status).toBe(200)

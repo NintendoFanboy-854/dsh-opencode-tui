@@ -2083,6 +2083,27 @@ function SessionEntryView(props: { row: SessionEntry; message: SessionRowViewPro
   )
 }
 
+function formatTurnFinish(finish: string | undefined): string {
+  switch (finish) {
+    case "tool-call":
+    case "tool-calls":
+    case "tool_calls":
+      return "工具调用"
+    case "stop":
+    case "end_turn":
+      return "完成回复"
+    case "length":
+    case "max_tokens":
+      return "长度截断"
+    case "content-filter":
+      return "内容过滤"
+    case "error":
+      return "异常中止"
+    default:
+      return "其他"
+  }
+}
+
 function TurnTokenUsage(props: {
   messageIDs: string[]
   previousCache?: CacheUsage
@@ -2112,9 +2133,11 @@ function TurnTokenUsage(props: {
       const currentCache = { read: message.tokens.cache.read, model: message.model }
       const reuseDrop = cacheReuseDrop(previousCache, currentCache)
       previousCache = currentCache
+      const finish = message.finish === "tool-calls" ? "tool-call" : (message.finish ?? "unknown")
       return [
         {
-          finish: message.finish === "tool-calls" ? "tool-call" : (message.finish ?? "unknown"),
+          finish,
+          finishLabel: formatTurnFinish(finish),
           tools: verbose() ? message.content.filter((part) => part.type === "tool") : [],
           newTokens,
           cached: message.tokens.cache.read,
@@ -2127,7 +2150,7 @@ function TurnTokenUsage(props: {
   const padRightWidth = (value: string, target: number) => value + " ".repeat(Math.max(0, target - stringWidth(value)))
   const padLeftWidth = (value: string, target: number) => " ".repeat(Math.max(0, target - stringWidth(value))) + value
   const columns = createMemo(() => ({
-    step: Math.max(4, ...steps().map((item) => stringWidth(item.finish))),
+    step: Math.max(4, ...steps().map((item) => stringWidth(item.finishLabel))),
     newTokens: Math.max(4, ...steps().map((item) => item.newTokens.toLocaleString().length)),
     cached: Math.max(4, ...steps().map((item) => item.cached.toLocaleString().length)),
     total: Math.max(4, ...steps().map((item) => item.total.toLocaleString().length)),
@@ -2144,7 +2167,7 @@ function TurnTokenUsage(props: {
     }
   })
   return (
-    <Show when={Boolean(config.data.debug?.turn_tokens) && steps().length > 0}>
+    <Show when={(Boolean(config.data.debug?.turn_tokens) && steps().length > 1) || summary().reuseDrops > 0}>
       <box paddingLeft={3} flexDirection="column">
         <box
           flexDirection="row"
@@ -2165,7 +2188,7 @@ function TurnTokenUsage(props: {
             <Show when={summary().reuseDrops > 0}>
               <span style={{ fg: theme.text.feedback.warning.base }}>
                 {" "}
-                · ! {summary().reuseDrops} 次疑似缓存失效
+                · ▲ {summary().reuseDrops} 次疑似缓存失效
               </span>
             </Show>
           </text>
@@ -2185,19 +2208,19 @@ function TurnTokenUsage(props: {
             {(item) => (
               <box paddingLeft={INLINE_TOOL_ICON_WIDTH} flexDirection="column">
                 <text fg={verbose() && item.finish === "tool-call" ? undefined : theme.text.muted}>
-                  {item.finish.padEnd(columns().step + 2)}
+                  {padRightWidth(item.finishLabel, columns().step + 2)}
                   <span style={{ attributes: TextAttributes.BOLD }}>
-                    {item.newTokens.toLocaleString().padStart(columns().newTokens)}
+                    {padLeftWidth(item.newTokens.toLocaleString(), columns().newTokens)}
                   </span>
                   {"  "}
-                  {item.cached.toLocaleString().padStart(columns().cached)}
+                  {padLeftWidth(item.cached.toLocaleString(), columns().cached)}
                   {"  "}
-                  {item.total.toLocaleString().padStart(columns().total)}
+                  {padLeftWidth(item.total.toLocaleString(), columns().total)}
                 </text>
                 <TurnTokenToolCalls tools={item.tools} />
                 <Show when={item.reuseDrop !== undefined}>
                   <text fg={theme.text.feedback.warning.base}>
-                    ! 疑似缓存失效：较上一步减少 {item.reuseDrop?.toLocaleString()} 个缓存 Token
+                    ▲ 疑似缓存失效：较上一步减少 {item.reuseDrop?.toLocaleString()} 个缓存 Token
                   </text>
                 </Show>
               </box>

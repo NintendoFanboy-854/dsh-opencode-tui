@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js"
+import { createMemo, createSignal, Index, Match, Show, Switch } from "solid-js"
 import { RGBA, TextAttributes, type MouseEvent } from "@opentui/core"
 import { useRenderer, type JSX } from "@opentui/solid"
 import type {
@@ -88,7 +88,13 @@ export function ReasoningPart(props: {
               toggleable={inMinimal()}
               open={!inMinimal() || expanded()}
               done={isDone()}
-              title={inMinimal() && !expanded() ? summary().title : null}
+              title={
+                inMinimal() && !expanded()
+                  ? !isDone()
+                    ? (reasoningTailPreview(content(), Math.max(16, Math.min(56, ctx.width - 20))) ?? summary().title)
+                    : summary().title
+                  : null
+              }
               duration={isDone() ? Locale.duration(duration()) : undefined}
             />
           </box>
@@ -119,34 +125,48 @@ export function ReasoningBody(props: { content: string; streaming: boolean; sour
     generateThinkingSyntax(syntax(), theme.text.muted, renderer.nativeScene),
   )
   return (
-    <Show
-      when={ctx.markdownMode() === "rendered"}
-      fallback={
-        <code
-          filetype="markdown"
-          drawUnstyledText={false}
-          streaming={props.sourceStreaming}
+      <Show
+        when={ctx.markdownMode() === "rendered"}
+        fallback={
+          <code
+            filetype="markdown"
+            drawUnstyledText={true}
+            streaming={props.sourceStreaming}
+            syntaxStyle={thinkingSyntax()}
+            content={props.content}
+            conceal={false}
+            fg={theme.text.muted}
+          />
+        }
+      >
+        <markdown
+          // @opentui/core@0.9.18 holds undecided trailing lines and disables drawUnstyledText on code blocks when streaming=true.
+          streaming={false}
           syntaxStyle={thinkingSyntax()}
           content={props.content}
-          conceal={false}
+          tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.border.base }}
+          conceal={true}
           fg={theme.text.muted}
         />
-      }
-    >
-      <markdown
-        streaming={props.streaming}
-        syntaxStyle={thinkingSyntax()}
-        content={props.content}
-        tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.border.base }}
-        conceal={true}
-        fg={theme.text.muted}
-      />
-    </Show>
+      </Show>
   )
 }
 
 export function reasoningContent(part: SessionMessageAssistantReasoning) {
   return part.text.replace("[REDACTED]", "").trim()
+}
+
+export function reasoningTailPreview(text: string, maxWidth = 48): string | null {
+  const lines = text.split("\n")
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const cleaned = lines[i]!
+      .replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)/, "")
+      .replace(/[*_~`]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+    if (cleaned) return Locale.truncateWidth(cleaned, maxWidth)
+  }
+  return null
 }
 
 function ReasoningHeader(props: {
@@ -232,7 +252,9 @@ function TextMarkdownSegment(props: {
           syntaxStyle={syntax()}
           renderBlock={plugins.markdown()}
           content={props.content}
-          streaming={props.streaming}
+          // @opentui/core@0.9.18 holds undecided trailing lines and disables drawUnstyledText on code blocks when streaming=true.
+          // Setting streaming=false keeps incremental block reuse in apply()/update() while emitting every token and code block immediately.
+          streaming={false}
           tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.border.base }}
           conceal={ctx.markdownMode() === "rendered"}
           fg={theme.markdown.text}
@@ -305,22 +327,22 @@ export function TextPart(props: {
           </>
         }
       >
-        <For each={blocks()}>
+        <Index each={blocks()}>
           {(block, index) => (
             <Switch>
-              <Match when={block.kind === "markdown" ? block : undefined}>
+              <Match when={(() => { const b = block(); return b.kind === "markdown" ? b : undefined })()}>
                 {(mdBlock) => (
                   <TextMarkdownSegment
                     content={mdBlock().content}
-                    streaming={streaming() && index() === blocks().length - 1}
-                    enableFind={index() === firstMarkdownBlockIndex()}
+                    streaming={streaming() && index === blocks().length - 1}
+                    enableFind={index === firstMarkdownBlockIndex()}
                     messageID={props.message.id}
                     partID={props.partID}
                     fullText={props.part.text.trim()}
                   />
                 )}
               </Match>
-              <Match when={block.kind === "images" ? block : undefined}>
+              <Match when={(() => { const b = block(); return b.kind === "images" ? b : undefined })()}>
                 {(imgBlock) => {
                   const matchedItems = createMemo(() => resolveBlockItems(imgBlock().occurrenceIndices))
                   return (
@@ -346,7 +368,7 @@ export function TextPart(props: {
               </Match>
             </Switch>
           )}
-        </For>
+        </Index>
         <SessionMedia
           match={(item) => inPart(props.message.id, props.partID)(item) && !renderedInlineIds().has(item.id)}
         />

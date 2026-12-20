@@ -941,8 +941,8 @@ describe('v0.9.4 Layer C: Real Mounted testRender DeepSeek Tools Interaction Tes
       await app.mockInput.typeText('摘要, 结论')
       await app.flush(40)
       app.mockInput.pressEnter()
-      const rowsFrame = await app.waitForFrame((f) => f.includes('系统运行稳定') || f.includes('进阶：查看原始 JSON'))
-      expect(rowsFrame).toContain('进阶：查看原始 JSON')
+      const rowsFrame = await app.waitForFrame((f) => f.includes('系统运行稳定') || f.includes('按 Ctrl+O 切换原始数据'))
+      expect(rowsFrame).toContain('按 Ctrl+O 切换原始数据')
       expect(rowsFrame).not.toContain('{"')
       saveFrame('deepseek_structured', '120x36', rowsFrame)
     } finally {

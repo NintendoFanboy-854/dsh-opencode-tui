@@ -481,20 +481,74 @@ export function createDeepSeekApiRoutes(shared: DshAdapterSharedContext): {
     })
   }
 
-  const handleBalance = async (): Promise<Response> => {
+  const BALANCE_CACHE_TTL_MS = 60_000
+  let balanceCache: {
+    readonly payload: Record<string, unknown>
+    readonly cachedAt: number
+    readonly lowBalanceAlert: boolean
+  } | null = null
+
+  const computeLowBalanceAlert = (isAvailable: boolean, balanceInfos: readonly unknown[]): boolean => {
+    if (!isAvailable) return true
+    for (const raw of balanceInfos) {
+      if (!isPlainRecord(raw)) continue
+      const currency = typeof raw.currency === 'string' ? raw.currency.trim().toUpperCase() : ''
+      const total = Number(raw.total_balance)
+      if (!Number.isFinite(total)) continue
+      if (currency === 'CNY' && total < 5) return true
+      if (currency === 'USD' && total < 1) return true
+    }
+    return false
+  }
+
+  const syncLowBalanceAlertFlag = (flag: boolean): void => {
+    const st = shared.bridge.state as unknown as Record<string, unknown>
+    st.lowBalanceAlert = flag
+  }
+
+  const handleBalance = async (url?: URL): Promise<Response> => {
+    const forceRefresh = url?.searchParams.get('refresh') === '1' || url?.searchParams.get('refresh') === 'true'
+    const now = Date.now()
+    if (!forceRefresh && balanceCache !== null && now - balanceCache.cachedAt < BALANCE_CACHE_TTL_MS) {
+      syncLowBalanceAlertFlag(balanceCache.lowBalanceAlert)
+      return jsonResponse({
+        ...balanceCache.payload,
+        cached: true,
+        cachedAt: balanceCache.cachedAt,
+        lowBalanceAlert: balanceCache.lowBalanceAlert,
+      })
+    }
     const creds = await resolveDeepSeekCredentials(shared)
     const res = await requestJsonUpstream(creds, '/user/balance', { method: 'GET' })
-    if (!res.ok) return jsonResponse({ ok: false, error: res.error, source: creds.source }, { status: res.status })
+    if (!res.ok) {
+      if (balanceCache !== null) {
+        syncLowBalanceAlertFlag(balanceCache.lowBalanceAlert)
+        return jsonResponse({
+          ...balanceCache.payload,
+          cached: true,
+          cachedAt: balanceCache.cachedAt,
+          stale: true,
+          lowBalanceAlert: balanceCache.lowBalanceAlert,
+          warning: res.error.message,
+        })
+      }
+      return jsonResponse({ ok: false, error: res.error, source: creds.source }, { status: res.status })
+    }
     const data = isPlainRecord(res.data) ? res.data : {}
     const isAvailable = Boolean(data.is_available)
     const balanceInfos = Array.isArray(data.balance_infos) ? data.balance_infos : []
-    return jsonResponse({
+    const lowBalanceAlert = computeLowBalanceAlert(isAvailable, balanceInfos)
+    const payload: Record<string, unknown> = {
       ok: true,
       available: isAvailable,
       is_available: isAvailable,
       balance_infos: balanceInfos,
+      lowBalanceAlert,
       source: creds.source,
-    })
+    }
+    balanceCache = { payload, cachedAt: Date.now(), lowBalanceAlert }
+    syncLowBalanceAlertFlag(lowBalanceAlert)
+    return jsonResponse(payload)
   }
 
   const handleModels = async (): Promise<Response> => {
@@ -901,7 +955,7 @@ export function createDeepSeekApiRoutes(shared: DshAdapterSharedContext): {
     if (!pathname.startsWith('/api/dsh/deepseek/')) return undefined
     const method = request.method.toUpperCase()
 
-    if (method === 'GET' && pathname === '/api/dsh/deepseek/balance') return handleBalance()
+    if (method === 'GET' && pathname === '/api/dsh/deepseek/balance') return handleBalance(url)
     if (method === 'GET' && pathname === '/api/dsh/deepseek/models') return handleModels()
     if (method === 'POST' && pathname === '/api/dsh/deepseek/fim') return handleFim(await readJsonBody(request))
     if (method === 'POST' && pathname === '/api/dsh/deepseek/prefix') return handlePrefix(await readJsonBody(request))

@@ -12,9 +12,11 @@ import {
   fetchExternalImageBytes,
   isDshLocalUrl,
   isExternalHttpUrl,
+  precompositePngForTerminal,
   shouldResolveToBytes,
   sniffImageDimensions,
   type ImageDimensions,
+  type PngPrecompositeOptions,
 } from "../../util/media"
 import { locationPath, MEDIA_EXTENSIONS, mediaMime, pathFlavor, type MediaItem } from "./model"
 
@@ -152,7 +154,7 @@ function recordDecodedBytes(item: MediaItem, bytes: Uint8Array, sources: MediaSo
   return bytes
 }
 
-export async function resolveImageSource(item: MediaItem, sources: MediaSources): Promise<string | Uint8Array> {
+export async function resolveRawImageSource(item: MediaItem, sources: MediaSources): Promise<string | Uint8Array> {
   if (item.path) {
     const directBytes = await readLocalBytes(item.path)
     if (directBytes) return recordDecodedBytes(item, directBytes, sources)
@@ -184,6 +186,25 @@ export async function resolveImageSource(item: MediaItem, sources: MediaSources)
     return local
   }
   return recordDecodedBytes(item, await readServerFile(item, sources), sources)
+}
+
+export async function resolveImageSource(
+  item: MediaItem,
+  sources: MediaSources,
+  options?: PngPrecompositeOptions,
+): Promise<string | Uint8Array> {
+  const raw = await resolveRawImageSource(item, sources)
+  if (raw instanceof Uint8Array) {
+    return precompositePngForTerminal(raw, {
+      variant: options?.variant ?? "tile",
+      bgMode: options?.bgMode,
+      bgRgb: options?.bgRgb,
+      maxWidth: options?.maxWidth,
+      maxHeight: options?.maxHeight,
+      cacheKeyHash: options?.cacheKeyHash,
+    })
+  }
+  return raw
 }
 
 async function readLocalBytes(filePath: string): Promise<Uint8Array | undefined> {

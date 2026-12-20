@@ -1,9 +1,11 @@
 import { mediaHashFromUri, type OpenCodeClient } from "@opencode/client"
 import { Buffer } from "node:buffer"
+import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { deflateSync, inflateSync } from "node:zlib"
 
 export type MediaCache = ReturnType<typeof createMediaCache>
 
@@ -323,7 +325,7 @@ export function singleImageBudget(safeWidth: number, termHeight: number): { maxW
 }
 
 export function multiImageRowHeight(termHeight: number): number {
-  return Math.max(5, Math.min(10, Math.floor(termHeight / 3.5)))
+  return Math.max(4, Math.min(6, Math.floor(termHeight / 6)))
 }
 
 export function sniffImageMagicMime(bytes: Uint8Array): string | undefined {
@@ -662,4 +664,549 @@ export function createMediaCache(
 /** The server answered that the blob is gone (404), as opposed to a failure where it may still exist. */
 export function isMissingMedia(error: unknown) {
   return error instanceof Error && error.name === "FileNotFoundError"
+}
+
+export type PngCompositeVariant = "tile" | "viewer"
+export type PngViewerBgMode = "checker" | "black" | "white"
+
+export const PNG_VIEWER_BG_LABELS: Readonly<Record<PngViewerBgMode, string>> = {
+  checker: "棋盘格",
+  black: "纯黑",
+  white: "纯白",
+}
+
+export const PNG_TILE_MAX_WIDTH = 320
+export const PNG_TILE_MAX_HEIGHT = 200
+export const DEFAULT_TILE_BG_RGB: readonly [number, number, number] = [0x0f, 0x11, 0x17]
+export const CHECKER_BG_DARK_RGB: readonly [number, number, number] = [0x14, 0x17, 0x1f]
+export const CHECKER_BG_LIGHT_RGB: readonly [number, number, number] = [0x1e, 0x22, 0x2d]
+
+export type PngPrecompositeOptions = Readonly<{
+  variant?: PngCompositeVariant
+  bgMode?: PngViewerBgMode
+  bgRgb?: readonly [number, number, number]
+  maxWidth?: number
+  maxHeight?: number
+  cacheKeyHash?: string
+}>
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const
+const MAX_PNG_PIXELS = 64_000_000
+const PNG_LRU_MAX_ENTRIES = 64
+const PNG_LRU_MAX_BYTES = 32 * 1024 * 1024
+
+const pngLruCache = new Map<string, Uint8Array>()
+let pngLruBytes = 0
+
+function pngCacheGet(key: string): Uint8Array | undefined {
+  const hit = pngLruCache.get(key)
+  if (!hit) return undefined
+  pngLruCache.delete(key)
+  pngLruCache.set(key, hit)
+  return hit
+}
+
+function pngCacheSet(key: string, value: Uint8Array): void {
+  const prev = pngLruCache.get(key)
+  if (prev) {
+    pngLruBytes -= prev.byteLength
+    pngLruCache.delete(key)
+  }
+  pngLruCache.set(key, value)
+  pngLruBytes += value.byteLength
+  while (pngLruCache.size > PNG_LRU_MAX_ENTRIES || pngLruBytes > PNG_LRU_MAX_BYTES) {
+    const oldest = pngLruCache.keys().next()
+    if (oldest.done) break
+    const removed = pngLruCache.get(oldest.value)
+    pngLruCache.delete(oldest.value)
+    if (removed) pngLruBytes -= removed.byteLength
+  }
+}
+
+export function clearPngCompositeCache(): void {
+  pngLruCache.clear()
+  pngLruBytes = 0
+}
+
+export function getPngCompositeCacheStats(): { entries: number; bytes: number } {
+  return { entries: pngLruCache.size, bytes: pngLruBytes }
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let n = 0; n < 256; n++) {
+    let c = n
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    }
+    table[n] = c >>> 0
+  }
+  return table
+})()
+
+function crc32(buf: Uint8Array, start = 0, end = buf.byteLength): number {
+  let c = 0xffffffff
+  for (let i = start; i < end; i++) {
+    c = (CRC32_TABLE[(c ^ (buf[i] ?? 0)) & 0xff] ?? 0) ^ (c >>> 8)
+  }
+  return (c ^ 0xffffffff) >>> 0
+}
+
+function writeU32BE(out: Uint8Array, offset: number, value: number): void {
+  out[offset] = (value >>> 24) & 0xff
+  out[offset + 1] = (value >>> 16) & 0xff
+  out[offset + 2] = (value >>> 8) & 0xff
+  out[offset + 3] = value & 0xff
+}
+
+function makePngChunk(type: string, data: Uint8Array): Uint8Array {
+  const len = data.byteLength
+  const chunk = new Uint8Array(12 + len)
+  writeU32BE(chunk, 0, len)
+  chunk[4] = type.charCodeAt(0)
+  chunk[5] = type.charCodeAt(1)
+  chunk[6] = type.charCodeAt(2)
+  chunk[7] = type.charCodeAt(3)
+  if (len > 0) chunk.set(data, 8)
+  const crc = crc32(chunk, 4, 8 + len)
+  writeU32BE(chunk, 8 + len, crc)
+  return chunk
+}
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c
+  const pa = Math.abs(p - a)
+  const pb = Math.abs(p - b)
+  const pc = Math.abs(p - c)
+  if (pa <= pb && pa <= pc) return a
+  if (pb <= pc) return b
+  return c
+}
+
+function isPngSignature(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 24) return false
+  for (let i = 0; i < 8; i++) {
+    if (bytes[i] !== PNG_SIGNATURE[i]) return false
+  }
+  return true
+}
+
+function encodeRgbPng(width: number, height: number, rgb: Uint8Array): Uint8Array {
+  const stride = width * 3
+  const raw = new Uint8Array((stride + 1) * height)
+  for (let y = 0; y < height; y++) {
+    const rowOut = y * (stride + 1)
+    raw[rowOut] = 0
+    const rowIn = y * stride
+    raw.set(rgb.subarray(rowIn, rowIn + stride), rowOut + 1)
+  }
+  const compressed = deflateSync(raw, { level: 3 })
+  const idatData = new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength)
+
+  const ihdrData = new Uint8Array(13)
+  writeU32BE(ihdrData, 0, width)
+  writeU32BE(ihdrData, 4, height)
+  ihdrData[8] = 8
+  ihdrData[9] = 2
+  ihdrData[10] = 0
+  ihdrData[11] = 0
+  ihdrData[12] = 0
+
+  const ihdr = makePngChunk("IHDR", ihdrData)
+  const idat = makePngChunk("IDAT", idatData)
+  const iend = makePngChunk("IEND", new Uint8Array(0))
+
+  const out = new Uint8Array(8 + ihdr.byteLength + idat.byteLength + iend.byteLength)
+  out.set(PNG_SIGNATURE, 0)
+  let pos = 8
+  out.set(ihdr, pos)
+  pos += ihdr.byteLength
+  out.set(idat, pos)
+  pos += idat.byteLength
+  out.set(iend, pos)
+  return out
+}
+
+function downsampleRgbaPremultiplied(
+  src: Uint8Array,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): Uint8Array {
+  if (srcW === dstW && srcH === dstH) return src
+  const dst = new Uint8Array(dstW * dstH * 4)
+  const scaleX = srcW / dstW
+  const scaleY = srcH / dstH
+
+  for (let y = 0; y < dstH; y++) {
+    const y0 = Math.floor(y * scaleY)
+    const y1 = Math.min(srcH, Math.max(y0 + 1, Math.floor((y + 1) * scaleY)))
+    for (let x = 0; x < dstW; x++) {
+      const x0 = Math.floor(x * scaleX)
+      const x1 = Math.min(srcW, Math.max(x0 + 1, Math.floor((x + 1) * scaleX)))
+
+      let sumR = 0
+      let sumG = 0
+      let sumB = 0
+      let sumA = 0
+      let count = 0
+
+      for (let sy = y0; sy < y1; sy++) {
+        const rowBase = sy * srcW * 4
+        for (let sx = x0; sx < x1; sx++) {
+          const i = rowBase + sx * 4
+          const a = src[i + 3] ?? 0
+          sumR += (src[i] ?? 0) * a
+          sumG += (src[i + 1] ?? 0) * a
+          sumB += (src[i + 2] ?? 0) * a
+          sumA += a
+          count += 1
+        }
+      }
+
+      const outIdx = (y * dstW + x) * 4
+      if (sumA > 0 && count > 0) {
+        dst[outIdx] = Math.min(255, Math.round(sumR / sumA))
+        dst[outIdx + 1] = Math.min(255, Math.round(sumG / sumA))
+        dst[outIdx + 2] = Math.min(255, Math.round(sumB / sumA))
+        dst[outIdx + 3] = Math.min(255, Math.round(sumA / count))
+      } else {
+        dst[outIdx] = 0
+        dst[outIdx + 1] = 0
+        dst[outIdx + 2] = 0
+        dst[outIdx + 3] = 0
+      }
+    }
+  }
+  return dst
+}
+
+function resolveBgKey(options: {
+  variant: PngCompositeVariant
+  bgMode?: PngViewerBgMode
+  bgRgb?: readonly [number, number, number]
+  maxWidth: number
+  maxHeight: number
+}): string {
+  if (options.bgRgb) {
+    return `rgb:${options.bgRgb[0]},${options.bgRgb[1]},${options.bgRgb[2]}:${options.maxWidth}x${options.maxHeight}`
+  }
+  if (options.variant === "tile") {
+    return `dark:${DEFAULT_TILE_BG_RGB[0]},${DEFAULT_TILE_BG_RGB[1]},${DEFAULT_TILE_BG_RGB[2]}:${options.maxWidth}x${options.maxHeight}`
+  }
+  const mode = options.bgMode ?? "checker"
+  return `mode:${mode}`
+}
+
+/**
+ * Pure-Node zero-dependency PNG alpha pre-compositor and thumbnail downsampler.
+ * Converts transparent-capable PNGs (RGBA, Gray+Alpha, Indexed/RGB/Gray with tRNS)
+ * into strictly opaque 24-bit RGB PNGs (colorType = 2) to eliminate Windows Terminal
+ * Sixel P2 = 1 ghosting bleed-through. Also downsamples `variant = "tile"` PNGs to
+ * `<= maxWidth x maxHeight` (default 320 x 200) using premultiplied-alpha box averaging.
+ */
+export function precompositePngForTerminal(bytes: Uint8Array, options?: PngPrecompositeOptions): Uint8Array {
+  if (!isPngSignature(bytes)) return bytes
+  const variant: PngCompositeVariant = options?.variant ?? "tile"
+  const maxWidth = Math.max(1, Math.floor(options?.maxWidth ?? PNG_TILE_MAX_WIDTH))
+  const maxHeight = Math.max(1, Math.floor(options?.maxHeight ?? PNG_TILE_MAX_HEIGHT))
+  const bgMode: PngViewerBgMode = options?.bgMode ?? (variant === "viewer" ? "checker" : "black")
+  const customBg = options?.bgRgb
+  const sha = options?.cacheKeyHash ?? createHash("sha256").update(bytes).digest("hex")
+  const bgKey = resolveBgKey({
+    variant,
+    bgMode: variant === "viewer" ? bgMode : undefined,
+    bgRgb: customBg,
+    maxWidth,
+    maxHeight,
+  })
+  const cacheKey = `${sha}:${variant}:${bgKey}`
+  const cached = pngCacheGet(cacheKey)
+  if (cached) return cached
+
+  try {
+    let offset = 8
+    let width = 0
+    let height = 0
+    let bitDepth = 0
+    let colorType = 0
+    let interlace = 0
+    let plte: Uint8Array | undefined
+    let trns: Uint8Array | undefined
+    const idatChunks: Uint8Array[] = []
+
+    while (offset + 8 <= bytes.byteLength) {
+      const length = readU32BE(bytes, offset)
+      const type = String.fromCharCode(
+        bytes[offset + 4] ?? 0,
+        bytes[offset + 5] ?? 0,
+        bytes[offset + 6] ?? 0,
+        bytes[offset + 7] ?? 0,
+      )
+      const dataStart = offset + 8
+      const dataEnd = dataStart + length
+      if (dataEnd + 4 > bytes.byteLength) return bytes
+      const data = bytes.subarray(dataStart, dataEnd)
+
+      if (type === "IHDR") {
+        if (length < 13) return bytes
+        width = readU32BE(data, 0)
+        height = readU32BE(data, 4)
+        bitDepth = data[8] ?? 0
+        colorType = data[9] ?? 0
+        interlace = data[12] ?? 0
+      } else if (type === "PLTE") {
+        plte = data
+      } else if (type === "tRNS") {
+        trns = data
+      } else if (type === "IDAT") {
+        idatChunks.push(data)
+      } else if (type === "IEND") {
+        break
+      }
+      offset = dataEnd + 4
+    }
+
+    if (width <= 0 || height <= 0 || width * height > MAX_PNG_PIXELS) return bytes
+    if (interlace !== 0 || idatChunks.length === 0) return bytes
+
+    const canHaveAlpha = colorType === 6 || colorType === 4 || (trns !== undefined && trns.byteLength > 0)
+    const needsResize = variant === "tile" && (width > maxWidth || height > maxHeight)
+    if (!canHaveAlpha && !needsResize) {
+      pngCacheSet(cacheKey, bytes)
+      return bytes
+    }
+
+    let channels = 0
+    if (colorType === 0) channels = 1
+    else if (colorType === 2) channels = 3
+    else if (colorType === 3) channels = 1
+    else if (colorType === 4) channels = 2
+    else if (colorType === 6) channels = 4
+    else return bytes
+
+    if (colorType === 3 && (bitDepth !== 1 && bitDepth !== 2 && bitDepth !== 4 && bitDepth !== 8)) return bytes
+    if (colorType !== 3 && bitDepth !== 8 && bitDepth !== 16) return bytes
+
+    let idatTotal = 0
+    for (const c of idatChunks) idatTotal += c.byteLength
+    const idatBuf = new Uint8Array(idatTotal)
+    let idatPos = 0
+    for (const c of idatChunks) {
+      idatBuf.set(c, idatPos)
+      idatPos += c.byteLength
+    }
+
+    const inflated = inflateSync(idatBuf)
+    const inflatedBytes = new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength)
+    const stride = Math.ceil((width * channels * bitDepth) / 8)
+    const bpp = Math.max(1, Math.floor((channels * bitDepth) / 8))
+    const expectedLen = (stride + 1) * height
+    if (inflatedBytes.byteLength < expectedLen) return bytes
+
+    const rgba = new Uint8Array(width * height * 4)
+    let prevRow = new Uint8Array(stride)
+    let currRow = new Uint8Array(stride)
+
+    const trnsGray = colorType === 0 && trns && trns.byteLength >= 2 ? readU16BE(trns, 0) : undefined
+    const trnsR = colorType === 2 && trns && trns.byteLength >= 6 ? readU16BE(trns, 0) : undefined
+    const trnsG = colorType === 2 && trns && trns.byteLength >= 6 ? readU16BE(trns, 2) : undefined
+    const trnsB = colorType === 2 && trns && trns.byteLength >= 6 ? readU16BE(trns, 4) : undefined
+
+    for (let y = 0; y < height; y++) {
+      const rowOffset = y * (stride + 1)
+      const filterType = inflatedBytes[rowOffset] ?? 0
+      const srcRow = inflatedBytes.subarray(rowOffset + 1, rowOffset + 1 + stride)
+
+      if (filterType === 0) {
+        currRow.set(srcRow)
+      } else if (filterType === 1) {
+        for (let i = 0; i < stride; i++) {
+          const left = i >= bpp ? (currRow[i - bpp] ?? 0) : 0
+          currRow[i] = ((srcRow[i] ?? 0) + left) & 0xff
+        }
+      } else if (filterType === 2) {
+        for (let i = 0; i < stride; i++) {
+          const up = prevRow[i] ?? 0
+          currRow[i] = ((srcRow[i] ?? 0) + up) & 0xff
+        }
+      } else if (filterType === 3) {
+        for (let i = 0; i < stride; i++) {
+          const left = i >= bpp ? (currRow[i - bpp] ?? 0) : 0
+          const up = prevRow[i] ?? 0
+          currRow[i] = ((srcRow[i] ?? 0) + ((left + up) >> 1)) & 0xff
+        }
+      } else if (filterType === 4) {
+        for (let i = 0; i < stride; i++) {
+          const a = i >= bpp ? (currRow[i - bpp] ?? 0) : 0
+          const b = prevRow[i] ?? 0
+          const c = i >= bpp ? (prevRow[i - bpp] ?? 0) : 0
+          currRow[i] = ((srcRow[i] ?? 0) + paethPredictor(a, b, c)) & 0xff
+        }
+      } else {
+        return bytes
+      }
+
+      const dstRowBase = y * width * 4
+      if (colorType === 6 && bitDepth === 8) {
+        rgba.set(currRow.subarray(0, width * 4), dstRowBase)
+      } else if (colorType === 6 && bitDepth === 16) {
+        for (let x = 0; x < width; x++) {
+          const s = x * 8
+          const d = dstRowBase + x * 4
+          rgba[d] = currRow[s] ?? 0
+          rgba[d + 1] = currRow[s + 2] ?? 0
+          rgba[d + 2] = currRow[s + 4] ?? 0
+          rgba[d + 3] = currRow[s + 6] ?? 0
+        }
+      } else if (colorType === 4 && bitDepth === 8) {
+        for (let x = 0; x < width; x++) {
+          const g = currRow[x * 2] ?? 0
+          const a = currRow[x * 2 + 1] ?? 0
+          const d = dstRowBase + x * 4
+          rgba[d] = g
+          rgba[d + 1] = g
+          rgba[d + 2] = g
+          rgba[d + 3] = a
+        }
+      } else if (colorType === 4 && bitDepth === 16) {
+        for (let x = 0; x < width; x++) {
+          const g = currRow[x * 4] ?? 0
+          const a = currRow[x * 4 + 2] ?? 0
+          const d = dstRowBase + x * 4
+          rgba[d] = g
+          rgba[d + 1] = g
+          rgba[d + 2] = g
+          rgba[d + 3] = a
+        }
+      } else if (colorType === 2 && bitDepth === 8) {
+        for (let x = 0; x < width; x++) {
+          const s = x * 3
+          const r = currRow[s] ?? 0
+          const g = currRow[s + 1] ?? 0
+          const b = currRow[s + 2] ?? 0
+          const isTrans = trnsR !== undefined && r === trnsR && g === trnsG && b === trnsB
+          const d = dstRowBase + x * 4
+          rgba[d] = r
+          rgba[d + 1] = g
+          rgba[d + 2] = b
+          rgba[d + 3] = isTrans ? 0 : 255
+        }
+      } else if (colorType === 2 && bitDepth === 16) {
+        for (let x = 0; x < width; x++) {
+          const s = x * 6
+          const r16 = readU16BE(currRow, s)
+          const g16 = readU16BE(currRow, s + 2)
+          const b16 = readU16BE(currRow, s + 4)
+          const isTrans = trnsR !== undefined && r16 === trnsR && g16 === trnsG && b16 === trnsB
+          const d = dstRowBase + x * 4
+          rgba[d] = (r16 >>> 8) & 0xff
+          rgba[d + 1] = (g16 >>> 8) & 0xff
+          rgba[d + 2] = (b16 >>> 8) & 0xff
+          rgba[d + 3] = isTrans ? 0 : 255
+        }
+      } else if (colorType === 0 && bitDepth === 8) {
+        for (let x = 0; x < width; x++) {
+          const g = currRow[x] ?? 0
+          const isTrans = trnsGray !== undefined && g === trnsGray
+          const d = dstRowBase + x * 4
+          rgba[d] = g
+          rgba[d + 1] = g
+          rgba[d + 2] = g
+          rgba[d + 3] = isTrans ? 0 : 255
+        }
+      } else if (colorType === 0 && bitDepth === 16) {
+        for (let x = 0; x < width; x++) {
+          const g16 = readU16BE(currRow, x * 2)
+          const g = (g16 >>> 8) & 0xff
+          const isTrans = trnsGray !== undefined && g16 === trnsGray
+          const d = dstRowBase + x * 4
+          rgba[d] = g
+          rgba[d + 1] = g
+          rgba[d + 2] = g
+          rgba[d + 3] = isTrans ? 0 : 255
+        }
+      } else if (colorType === 3) {
+        if (!plte) return bytes
+        const mask = (1 << bitDepth) - 1
+        const pixelsPerByte = Math.floor(8 / bitDepth)
+        for (let x = 0; x < width; x++) {
+          const byteIdx = Math.floor(x / pixelsPerByte)
+          const shift = 8 - bitDepth - (x % pixelsPerByte) * bitDepth
+          const palIdx = ((currRow[byteIdx] ?? 0) >>> shift) & mask
+          const pOff = palIdx * 3
+          const d = dstRowBase + x * 4
+          rgba[d] = plte[pOff] ?? 0
+          rgba[d + 1] = plte[pOff + 1] ?? 0
+          rgba[d + 2] = plte[pOff + 2] ?? 0
+          rgba[d + 3] = trns && palIdx < trns.byteLength ? (trns[palIdx] ?? 255) : 255
+        }
+      }
+
+      const swap = prevRow
+      prevRow = currRow
+      currRow = swap
+    }
+
+    let outW = width
+    let outH = height
+    if (needsResize) {
+      const scale = Math.min(maxWidth / width, maxHeight / height, 1)
+      outW = Math.max(1, Math.round(width * scale))
+      outH = Math.max(1, Math.round(height * scale))
+    }
+
+    const working = outW !== width || outH !== height ? downsampleRgbaPremultiplied(rgba, width, height, outW, outH) : rgba
+    const rgbOut = new Uint8Array(outW * outH * 3)
+    const useChecker = !customBg && variant === "viewer" && bgMode === "checker"
+    const checkerSize = Math.max(8, Math.round(Math.min(outW, outH) / 32))
+    const solidBg: readonly [number, number, number] =
+      customBg ?? (variant === "tile" ? DEFAULT_TILE_BG_RGB : bgMode === "white" ? [255, 255, 255] : [0, 0, 0])
+
+    for (let y = 0; y < outH; y++) {
+      const cy = Math.floor(y / checkerSize)
+      for (let x = 0; x < outW; x++) {
+        const i = (y * outW + x) * 4
+        const o = (y * outW + x) * 3
+        const r = working[i] ?? 0
+        const g = working[i + 1] ?? 0
+        const b = working[i + 2] ?? 0
+        const a = working[i + 3] ?? 255
+
+        if (a === 255) {
+          rgbOut[o] = r
+          rgbOut[o + 1] = g
+          rgbOut[o + 2] = b
+        } else {
+          let br = solidBg[0]
+          let bg = solidBg[1]
+          let bb = solidBg[2]
+          if (useChecker) {
+            const isLight = ((Math.floor(x / checkerSize) + cy) & 1) === 1
+            const cell = isLight ? CHECKER_BG_LIGHT_RGB : CHECKER_BG_DARK_RGB
+            br = cell[0]
+            bg = cell[1]
+            bb = cell[2]
+          }
+          if (a === 0) {
+            rgbOut[o] = br
+            rgbOut[o + 1] = bg
+            rgbOut[o + 2] = bb
+          } else {
+            const inv = 255 - a
+            rgbOut[o] = Math.round((r * a + br * inv) / 255)
+            rgbOut[o + 1] = Math.round((g * a + bg * inv) / 255)
+            rgbOut[o + 2] = Math.round((b * a + bb * inv) / 255)
+          }
+        }
+      }
+    }
+
+    const encoded = encodeRgbPng(outW, outH, rgbOut)
+    pngCacheSet(cacheKey, encoded)
+    return encoded
+  } catch {
+    return bytes
+  }
 }

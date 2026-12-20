@@ -356,26 +356,37 @@ export function reduceSessionRows(
   const isInput = (message: SessionMessageInfo) => inputs.has(message.id)
   const pendingCompactions = messages.filter((message) => message.type === "compaction" && message.status === "running")
   const pending = new Set([...pendingCompactions.map((message) => message.id), ...inputs])
-  const usage = turnTokens
-    ? { steps: [] as SessionMessageAssistant[], previousTurnCache: undefined as CacheUsage | undefined }
-    : undefined
+  const usage = { steps: [] as SessionMessageAssistant[], previousTurnCache: undefined as CacheUsage | undefined }
   // Without any idle marker, history predates markers and a turn ends with its terminal step.
   // With markers, steers keep the turn open, so usage accumulates until the marker closes it.
   const legacy = !messages.some((message) => message.type === "idle")
   const flushTurn = (rows: ProjectionEntry[]) => {
-    if (!usage) return
     const steps = usage.steps.filter(hasTokenUsage)
     const last = steps.at(-1)
     usage.steps.length = 0
     if (!last) return
+    const previousTurnCache = usage.previousTurnCache
+    let hasDrop = false
+    let prev = previousTurnCache
+    for (const step of steps) {
+      const current = { read: step.tokens.cache.read, model: step.model }
+      if (cacheReuseDrop(prev, current) !== undefined) {
+        hasDrop = true
+      }
+      prev = current
+    }
+    usage.previousTurnCache = { read: last.tokens.cache.read, model: last.model }
+    // KISS rule: never emit turn-usage for single-step turns without a cache reuse drop.
+    // Surface only when debug.turn_tokens is enabled on multi-step turns, or when a cache drop occurs.
+    const shouldShow = (turnTokens && steps.length > 1) || hasDrop
+    if (!shouldShow) return
     rows.push({
       entry: {
         type: "turn-usage",
         messageIDs: steps.map((step) => step.id),
-        ...(usage.previousTurnCache === undefined ? {} : { previousCache: usage.previousTurnCache }),
+        ...(previousTurnCache === undefined ? {} : { previousCache: previousTurnCache }),
       },
     })
-    usage.previousTurnCache = { read: last.tokens.cache.read, model: last.model }
   }
   // An execution failure that repeats the error of the turn's last step or compaction is already on screen.
   let shownError: SessionMessageAssistant["error"]

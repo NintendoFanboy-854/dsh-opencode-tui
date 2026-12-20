@@ -1,4 +1,4 @@
-import type { BoxRenderable, MouseEvent, TimerHandle, VideoRenderable } from "@opentui/core"
+import { RGBA, type BoxRenderable, type MouseEvent, type TimerHandle, type VideoRenderable } from "@opentui/core"
 import { useRenderer } from "@opentui/solid"
 import { createEffect, createSignal, createUniqueId, Match, onCleanup, Show, Switch } from "solid-js"
 import { useMedia } from "../../context/media"
@@ -14,21 +14,28 @@ const KIND_LABELS: Record<MediaItem["kind"], string> = {
   other: "文件",
 }
 
-export function MediaTile(props: { item: MediaItem; width: number; height: number; onOpen?: () => void }) {
+function opaque(color: RGBA) {
+  return color.a === 1 ? color : RGBA.fromValues(color.r, color.g, color.b, 1)
+}
+
+export function MediaTile(props: {
+  item: MediaItem
+  width: number
+  height: number
+  inViewerFilmstrip?: boolean
+  onOpen?: () => void
+}) {
   const media = useMedia()
   const theme = useTheme()
   const renderer = useRenderer()
   const key = createUniqueId()
   const click = createMediaClick(() => props.onOpen?.())
   const poster = () => isPlayableVideo(props.item)
+  const isImage = () => props.item.kind === "image"
   const active = () => media.activeTile() === key
   const tileWidth = () => Math.max(2, Math.round(props.width || 16))
   const tileHeight = () => Math.max(2, Math.round(props.height || 6))
-  const [imageReady, setImageReady] = createSignal(false)
-  createEffect(() => {
-    void props.item.uri
-    setImageReady(false)
-  })
+  const [trackedMounted, setTrackedMounted] = createSignal(false)
   let box: BoxRenderable | undefined
   let hovered = false
   let rest: TimerHandle | undefined
@@ -46,9 +53,23 @@ export function MediaTile(props: { item: MediaItem; width: number; height: numbe
   }
 
   createEffect(() => {
-    if (poster() && box) onCleanup(media.trackPoster(key, box))
+    const shouldTrack = (poster() || (isImage() && !props.inViewerFilmstrip)) && Boolean(box)
+    if (shouldTrack && box) {
+      setTrackedMounted(true)
+      onCleanup(() => {
+        setTrackedMounted(false)
+      })
+      onCleanup(media.trackPoster(key, box))
+    }
   })
   onCleanup(release)
+
+  const overlayOpen = () => Boolean(media.viewer()) || media.dialogImagePreviewOpen()
+  const scrollPaused = () => media.protocol() === "sixel" && media.scrolling()
+  const imagePaused = () =>
+    isImage() &&
+    !props.inViewerFilmstrip &&
+    (overlayOpen() || scrollPaused() || (trackedMounted() && media.protocol() === "sixel" && !media.posterShown(key)))
 
   return (
     <box
@@ -57,12 +78,11 @@ export function MediaTile(props: { item: MediaItem; width: number; height: numbe
       height={tileHeight()}
       flexShrink={0}
       position="relative"
-      backgroundColor={props.item.kind === "image" && imageReady() ? undefined : theme.background.raised.base}
+      backgroundColor={opaque(theme.background.raised.base)}
       onMouseOver={() => {
         hovered = true
         if (poster() && !active() && !rest) arm()
       }}
-      onMouseMove={() => rest && arm()}
       onMouseOut={() => {
         hovered = false
         queueMicrotask(() => !hovered && release())
@@ -70,14 +90,17 @@ export function MediaTile(props: { item: MediaItem; width: number; height: numbe
       {...click}
     >
       <Switch fallback={<TileLabel item={props.item} />}>
-        <Match when={props.item.kind === "image"}>
-          <TileImage
-            item={props.item}
+        <Match when={isImage() && imagePaused()}>
+          <box
             width={tileWidth()}
             height={tileHeight()}
-            onLoad={() => setImageReady(true)}
-            onError={() => setImageReady(false)}
-          />
+            backgroundColor={opaque(theme.background.raised.base)}
+          >
+            <TileLabel item={props.item} />
+          </box>
+        </Match>
+        <Match when={isImage()}>
+          <TileImage item={props.item} width={tileWidth()} height={tileHeight()} />
         </Match>
         <Match when={poster() && (active() || media.posterOpen(key))}>
           <TileVideo item={props.item} active={active()} width={tileWidth()} height={tileHeight()} />

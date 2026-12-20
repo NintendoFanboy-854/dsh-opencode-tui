@@ -1,9 +1,9 @@
-import { createMemo, For, Show } from "solid-js"
+import { createMemo, createSignal, For, Show } from "solid-js"
 import { useMedia } from "../../context/media"
 import { useTheme } from "../../context/theme"
 import { computeFittedMediaCells } from "../../util/media"
 import { stringWidth } from "../../util/string-width"
-import type { MediaItem } from "./model"
+import { mediaName, type MediaItem } from "./model"
 import { createMediaClick, MediaTile } from "./tile"
 
 export type StripTileSize = Readonly<{ width: number; height: number }>
@@ -129,10 +129,18 @@ export function MediaStrip(props: {
   width: number
   height: number
   singleImage?: boolean
+  inViewerFilmstrip?: boolean
   onOpen: (index: number) => void
 }) {
   const media = useMedia()
   const theme = useTheme()
+  const [expanded, setExpanded] = createSignal(false)
+  const isSixelOrWt = () =>
+    media.protocol() === "sixel" || (media.protocol() !== "kitty" && Boolean(process.env.WT_SESSION))
+  const shouldDefaultCollapse = () =>
+    !props.inViewerFilmstrip && (props.items.length >= 3 || (props.items.length >= 2 && isSixelOrWt()))
+  const collapsed = () => shouldDefaultCollapse() && !expanded()
+
   const safeHeight = () => Math.max(2, props.height || 6)
   const layout = createMemo(() =>
     stripLayout(props.items, props.width, safeHeight(), {
@@ -143,36 +151,82 @@ export function MediaStrip(props: {
   )
   const count = () => layout().length
   const moreClick = createMediaClick(() => props.onOpen(count()))
+  const previewClick = createMediaClick(() => props.onOpen(0))
+  const expandClick = createMediaClick(() => setExpanded(true))
+  const collapseClick = createMediaClick(() => setExpanded(false))
   const more = () => `+${props.items.length - count()} 张`
   const badgeHeight = () => Math.max(2, Math.min(safeHeight(), ...layout().map((tile) => tile.height)))
+  const previewNames = () => {
+    const sample = props.items.slice(0, 2).map(mediaName).join("、")
+    return props.items.length > 2 ? `${sample}…` : sample
+  }
 
   return (
-    <box flexDirection="row" flexShrink={0} gap={1} alignItems="center">
-      <For each={props.items.slice(0, count())}>
-        {(item, index) => (
-          <MediaTile
-            item={item}
-            width={layout()[index()]!.width}
-            height={layout()[index()]!.height}
-            onOpen={() => props.onOpen(index())}
-          />
-        )}
-      </For>
-      <Show when={count() < props.items.length}>
+    <Show
+      when={!collapsed()}
+      fallback={
         <box
-          width={stringWidth(more()) + 2}
-          height={badgeHeight()}
+          flexDirection="row"
           flexShrink={0}
           alignItems="center"
-          justifyContent="center"
+          gap={2}
+          paddingX={1}
+          height={1}
+          maxWidth={Math.max(12, props.width)}
           backgroundColor={theme.background.raised.base}
-          {...moreClick}
         >
-          <text fg={theme.text.muted} wrapMode="none" selectable={false}>
-            {more()}
+          <text fg={theme.text.base} wrapMode="none" truncate flexShrink={1} selectable={false} {...previewClick}>
+            {`▣ 图片画廊（共 ${props.items.length} 张：${previewNames()}）`}
+          </text>
+          <text fg={theme.text.action.primary.base} wrapMode="none" flexShrink={0} selectable={false} {...previewClick}>
+            [点击预览画廊]
+          </text>
+          <text fg={theme.text.muted} wrapMode="none" flexShrink={0} selectable={false} {...expandClick}>
+            [展开缩略图]
           </text>
         </box>
-      </Show>
-    </box>
+      }
+    >
+      <box flexDirection="column" flexShrink={0} gap={0}>
+        <Show when={shouldDefaultCollapse()}>
+          <box flexDirection="row" alignItems="center" justifyContent="space-between" height={1} paddingX={1}>
+            <text fg={theme.text.muted} wrapMode="none" selectable={false}>
+              {`▣ 图片画廊（共 ${props.items.length} 张）`}
+            </text>
+            <text fg={theme.text.muted} wrapMode="none" selectable={false} {...collapseClick}>
+              [收起缩略图]
+            </text>
+          </box>
+        </Show>
+        <box flexDirection="row" flexShrink={0} gap={1} alignItems="center">
+          <For each={props.items.slice(0, count())}>
+            {(item, index) => (
+              <MediaTile
+                item={item}
+                width={layout()[index()]!.width}
+                height={layout()[index()]!.height}
+                inViewerFilmstrip={props.inViewerFilmstrip}
+                onOpen={() => props.onOpen(index())}
+              />
+            )}
+          </For>
+          <Show when={count() < props.items.length}>
+            <box
+              width={stringWidth(more()) + 2}
+              height={badgeHeight()}
+              flexShrink={0}
+              alignItems="center"
+              justifyContent="center"
+              backgroundColor={theme.background.raised.base}
+              {...moreClick}
+            >
+              <text fg={theme.text.muted} wrapMode="none" selectable={false}>
+                {more()}
+              </text>
+            </box>
+          </Show>
+        </box>
+      </box>
+    </Show>
   )
 }

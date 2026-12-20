@@ -789,6 +789,7 @@ export interface PluginUpdateSettings {
   readonly updateCheckIntervalHours: number
   readonly updateSource: PluginUpdateSource
   readonly upstreamRepo: string
+  readonly showBalanceInSidebar?: boolean
 }
 
 export const PLUGIN_UPDATE_SETTINGS_NS = 'dsh-opencode-tui.update'
@@ -798,6 +799,7 @@ export const DEFAULT_PLUGIN_UPDATE_SETTINGS: PluginUpdateSettings = {
   updateCheckIntervalHours: 24,
   updateSource: 'registry',
   upstreamRepo: 'anomalyco/opencode',
+  showBalanceInSidebar: false,
 }
 
 export interface UpstreamLockSnapshot {
@@ -1005,6 +1007,12 @@ export function buildPluginUpdateSettingsDescriptor(settings: PluginUpdateSettin
           description: '上游源码同步跟踪仓库',
           default: DEFAULT_PLUGIN_UPDATE_SETTINGS.upstreamRepo,
         },
+        showBalanceInSidebar: {
+          type: 'boolean',
+          title: '侧边栏显示余额摘要',
+          description: '在侧边栏显示账户余额摘要（默认关闭以保护截屏隐私并免除后台轮询）',
+          default: DEFAULT_PLUGIN_UPDATE_SETTINGS.showBalanceInSidebar ?? false,
+        },
       },
     },
     value: {
@@ -1012,6 +1020,7 @@ export function buildPluginUpdateSettingsDescriptor(settings: PluginUpdateSettin
       updateCheckIntervalHours: settings.updateCheckIntervalHours,
       updateSource: settings.updateSource,
       upstreamRepo: settings.upstreamRepo,
+      showBalanceInSidebar: settings.showBalanceInSidebar ?? false,
     },
     secrets: [],
   }

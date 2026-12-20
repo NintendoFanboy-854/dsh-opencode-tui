@@ -520,9 +520,9 @@ export async function mountUpstreamOpenCodeTui(
   const rawPlainConfigRecord = plainConfig as Record<string, unknown>
   const rawPlainDebug = isPlainRecord(rawPlainConfigRecord.debug) ? rawPlainConfigRecord.debug : undefined
   const initialTurnTokens: boolean | 'verbose' =
-    rawPlainDebug?.turn_tokens === false || rawPlainConfigRecord.turn_tokens === false
-      ? false
-      : (rawPlainDebug?.turn_tokens === 'verbose' ? 'verbose' : true)
+    rawPlainDebug?.turn_tokens === 'verbose'
+      ? 'verbose'
+      : (rawPlainDebug?.turn_tokens === true || rawPlainConfigRecord.turn_tokens === true)
 
   let currentConfigInfo: UpstreamConfig.Info = {
     highlights: false,

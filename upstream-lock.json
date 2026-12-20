@@ -70,7 +70,7 @@
     {
       "path": "src/upstream/tui/util/media.ts",
       "reason": "二进制魔数与 EXIF 5..8 方向修正媒体管线",
-      "sha256": "985dc7179407d620c41d47590c1b4d3e32896e4a00cc760c332834287d8f0ce5"
+      "sha256": "6f5da8efcf60d728cccae85999a9405199a7ae6bc1f9cb9d6f46d4c98f4d0013"
     },
     {
       "path": "src/upstream/tui/component/media/model.ts",
@@ -80,7 +80,7 @@
     {
       "path": "src/upstream/tui/component/media/file.ts",
       "reason": "媒体文件渲染与多图预算保护",
-      "sha256": "157c74f904beb5dd7a8038d707b52fc88627616ad4d3904f8001ca68104cc947"
+      "sha256": "8fdac2bd639923e8d52540534baaf69b707122f814b36c95712e38290166a7ed"
     },
     {
       "path": "src/upstream/tui/routes/session/gallery.ts",
@@ -90,7 +90,7 @@
     {
       "path": "src/upstream/tui/routes/session/message-parts.tsx",
       "reason": "消息渲染、READ_INSPECTION_TOOLS 过滤与 Harness 元数据卡片",
-      "sha256": "35c1327261b59eaa6b9fc803c7f14d3ead74d64e5cdeee6cba3f5c0f4888dd87"
+      "sha256": "06b0d272810856bddec8c0b7f0a177e06d6f280afb33ac49a95d50b2cfc37916"
     },
     {
       "path": "src/upstream/tui/util/tool-display.ts",

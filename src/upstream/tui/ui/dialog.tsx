@@ -128,9 +128,18 @@ export function DialogHeader(
   const theme = useTheme().surface("dialog")
   const newDesigns = useNewDesigns()
   const row = () => (
-    <box flexDirection="row" justifyContent="space-between" gap={props.gap}>
+    <box flexDirection="row" justifyContent="space-between" gap={props.gap ?? 2}>
       {props.titleView ?? (
-        <text attributes={newDesigns() ? undefined : TextAttributes.BOLD} fg={theme.text.base}>
+        <text
+          attributes={newDesigns() ? undefined : TextAttributes.BOLD}
+          fg={theme.text.base}
+          flexShrink={1}
+          flexGrow={1}
+          minWidth={0}
+          overflow="hidden"
+          wrapMode="none"
+          truncate
+        >
           {props.title}
         </text>
       )}
@@ -371,6 +380,7 @@ function init() {
       element: () => JSX.Element
       onClose?: () => void
       key?: unknown
+      size?: DialogSize
     }[],
     size: "medium" as DialogSize,
     centered: false,
@@ -406,6 +416,23 @@ function init() {
     }, 1)
   }
 
+  function popTop() {
+    if (store.stack.length === 0) return
+    const current = store.stack.at(-1)
+    const nextStack = store.stack.slice(0, -1)
+    const nextTop = nextStack.at(-1)
+    current?.onClose?.()
+    batch(() => {
+      setStore("centered", false)
+      setStore("fit", false)
+      setStore("tight", false)
+      if (nextTop) setStore("size", nextTop.size ?? "medium")
+      else setStore("size", "medium")
+      setStore("stack", nextStack)
+    })
+    refocus()
+  }
+
   Keymap.createLayer(() => ({
     mode: "modal",
     enabled: store.stack.length > 0,
@@ -419,10 +446,7 @@ function init() {
             renderer.clearSelection()
             return
           }
-          const current = store.stack.at(-1)
-          current?.onClose?.()
-          setStore("stack", store.stack.slice(0, -1))
-          refocus()
+          popTop()
         },
       },
       {
@@ -440,10 +464,7 @@ function init() {
             else editor.setText("")
             return
           }
-          const current = store.stack.at(-1)
-          current?.onClose?.()
-          setStore("stack", store.stack.slice(0, -1))
-          refocus()
+          popTop()
         },
       },
     ],
@@ -463,6 +484,31 @@ function init() {
       })
       refocus()
     },
+    push(input: () => JSX.Element, onClose?: () => void, options?: { key?: unknown; size?: DialogSize }) {
+      if (store.stack.length === 0) {
+        focus = renderer.currentFocusedRenderable
+        focus?.blur()
+      }
+      const nextSize = options?.size ?? "medium"
+      batch(() => {
+        setStore("size", nextSize)
+        setStore("centered", false)
+        setStore("fit", false)
+        setStore("tight", false)
+        setStore("stack", [
+          ...store.stack,
+          {
+            element: input,
+            onClose,
+            key: options?.key,
+            size: nextSize,
+          },
+        ])
+      })
+    },
+    pop() {
+      popTop()
+    },
     replace(input: () => JSX.Element, onClose?: () => void, options?: { key?: unknown; size?: DialogSize }) {
       if (store.stack.length === 0) {
         focus = renderer.currentFocusedRenderable
@@ -471,8 +517,9 @@ function init() {
       for (const item of store.stack) {
         if (item.onClose) item.onClose()
       }
+      const nextSize = options?.size ?? "medium"
       batch(() => {
-        setStore("size", options?.size ?? "medium")
+        setStore("size", nextSize)
         setStore("centered", false)
         setStore("fit", false)
         setStore("tight", false)
@@ -481,6 +528,7 @@ function init() {
             element: input,
             onClose,
             key: options?.key,
+            size: nextSize,
           },
         ])
       })
@@ -498,7 +546,12 @@ function init() {
       return store.stack.at(-1)?.key
     },
     setSize(size: "medium" | "large" | "xlarge") {
-      setStore("size", size)
+      batch(() => {
+        setStore("size", size)
+        if (store.stack.length > 0) {
+          setStore("stack", store.stack.length - 1, "size", size)
+        }
+      })
     },
     setCentered(centered: boolean) {
       setStore("centered", centered)

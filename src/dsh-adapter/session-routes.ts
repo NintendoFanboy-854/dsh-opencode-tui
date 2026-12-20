@@ -232,7 +232,7 @@ const PACKAGE_RUNTIME_VERSION: string = (() => {
       // Try next candidate path across bundled dist/index.js and source tree.
     }
   }
-  return '0.9.3'
+  return '0.9.5'
 })()
 
 interface ToolPresentationClassification {
@@ -1466,7 +1466,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
           if (!tracker.reasoningStarted) {
             tracker.reasoningStarted = true
             tracker.reasoningCreatedAt = tracker.firstTokenAt ?? tracker.startedAt
-            tracker.reasoningOrdinal = tracker.nextOrdinal++
+            tracker.reasoningOrdinal = 0
             tracker.partOrder.push({ kind: 'reasoning' })
             if (emitEvents) {
               emitSse('session.reasoning.started', {
@@ -1508,7 +1508,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         if (item.text.length > 0) {
           if (!tracker.textStarted) {
             tracker.textStarted = true
-            tracker.textOrdinal = tracker.nextOrdinal++
+            tracker.textOrdinal = 0
             tracker.partOrder.push({ kind: 'text' })
             if (emitEvents) {
               emitSse('session.text.started', {
@@ -1765,7 +1765,13 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
 
       if (item.kind === 'system-notice') {
         if (ledger.noticeItemToMsgId.has(item.id)) continue
-        const isCompactionBanner = /compaction checkpoint|会话历史已压缩/iu.test(item.text)
+        const localizedNoticeText =
+          item.text === 'The user switched this session to plan mode.'
+            ? '已将当前会话切换至规划模式。'
+            : item.text === 'The user switched this session back to the default mode.'
+              ? '已将当前会话切回默认构建模式。'
+              : item.text
+        const isCompactionBanner = /compaction checkpoint|会话历史已压缩/iu.test(localizedNoticeText)
         if (isCompactionBanner) {
           // Handled via dedicated compaction messages when `/compact` runs; hydrate on cold boot if needed
           if (!emitEvents) {
@@ -1797,8 +1803,8 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
         upsertLedgerMessage(ledger, {
           id: syntheticMsgId,
           type: 'synthetic',
-          text: item.text,
-          description: item.text,
+          text: localizedNoticeText,
+          description: localizedNoticeText,
           metadata: syntheticMetadata,
           time: { created: item.timestamp || Date.now() },
         })
@@ -1807,8 +1813,8 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
             'session.synthetic',
             {
               sessionID: wireSessionId,
-              text: item.text,
-              description: item.text,
+              text: localizedNoticeText,
+              description: localizedNoticeText,
               metadata: syntheticMetadata,
             },
             syntheticEvtId,
@@ -2185,8 +2191,9 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     }
   }
 
-  const STREAM_SYNC_BATCH_MS = 16
+  const STREAM_SYNC_BATCH_MS = 0
   let batchSyncTimer: ReturnType<typeof setTimeout> | null = null
+  let batchSyncMicrotaskQueued = false
   let batchSyncPromise: Promise<void> | null = null
   let resolveBatchSync: (() => void) | null = null
   let pendingBatchEmitEvents = false
@@ -2196,6 +2203,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       clearTimeout(batchSyncTimer)
       batchSyncTimer = null
     }
+    batchSyncMicrotaskQueued = false
     const effectiveEmit = emitEvents || pendingBatchEmitEvents
     pendingBatchEmitEvents = false
     const waiter = resolveBatchSync
@@ -2223,6 +2231,16 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     batchSyncPromise = new Promise<void>((resolve) => {
       resolveBatchSync = resolve
     })
+    if (STREAM_SYNC_BATCH_MS <= 0) {
+      if (!batchSyncMicrotaskQueued) {
+        batchSyncMicrotaskQueued = true
+        queueMicrotask(() => {
+          batchSyncMicrotaskQueued = false
+          void flushBridgeSyncNow(pendingBatchEmitEvents)
+        })
+      }
+      return batchSyncPromise
+    }
     batchSyncTimer = setTimeout(() => {
       batchSyncTimer = null
       void flushBridgeSyncNow(pendingBatchEmitEvents)
@@ -5034,6 +5052,18 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
       return dispose
     })
 
+    // 1b. Zero-hold live assistant-stream hook for same-turn microtask flushing
+    const bridgeWithStreamHook = shared.bridge as unknown as {
+      onLiveStreamUpdate?: (listener: () => void) => () => void
+    }
+    const disposeLiveStreamHook =
+      typeof bridgeWithStreamHook.onLiveStreamUpdate === 'function'
+        ? bridgeWithStreamHook.onLiveStreamUpdate(() => {
+            if (disposed) return
+            void queueBridgeSync(true, false)
+          })
+        : undefined
+
     // 2. Lightweight unref'd poll fallback gated on `readBridgeMutationSeq(shared.bridge)` (`O(1)` skip when idle/unchanged,
     // while plain non-Solid mock bridges with `seq === 0` continue to sync automatically).
     const pollTimer = setInterval(() => {
@@ -5050,6 +5080,7 @@ export function createSessionRoutes(shared: DshAdapterSharedContext): SessionRou
     return () => {
       if (disposed) return
       disposed = true
+      disposeLiveStreamHook?.()
       clearInterval(pollTimer)
       if (batchSyncTimer !== null) {
         clearTimeout(batchSyncTimer)

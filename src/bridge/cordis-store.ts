@@ -151,7 +151,7 @@ export function formatFriendlyBridgeError(
   if (status === 402 || /\b402\b/.test(cleanRaw) || lower.includes('insufficient balance') || lower.includes('insufficient_balance')) {
     return {
       type: 'provider.insufficient-balance',
-      message: `余额不足 (HTTP 402)：当前 DeepSeek API 密钥可用余额不足，请输入 /balance 查看余额或前往开放平台充值${suffix}`,
+      message: `账户余额不足（HTTP 402），请输入 /balance 查询余额或通过 /account 切换密钥${suffix}`,
       ...commonExtra,
       status: status ?? 402,
     }
@@ -1535,8 +1535,24 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
     )
     bumpMutationSeq()
   }
+  const liveStreamListeners = new Set<() => void>()
+  const seenStreamFrames = new WeakSet<object>()
+  const notifyLiveStreamListeners = (): void => {
+    for (const listener of liveStreamListeners) {
+      safeTry(() => listener(), undefined)
+    }
+  }
+  const localizePlanModeNotice = (raw: string): string => {
+    if (raw === 'The user switched this session to plan mode.') {
+      return '已将当前会话切换至规划模式。'
+    }
+    if (raw === 'The user switched this session back to the default mode.') {
+      return '已将当前会话切回默认构建模式。'
+    }
+    return raw
+  }
   const pushSystemNotice = (level: 'info' | 'warning' | 'error', text: string, timestamp = Date.now()): void => {
-    const sanitized = hostServices.redactText(text.trim())
+    const sanitized = localizePlanModeNotice(hostServices.redactText(text.trim()))
     if (sanitized.length > 0) mutateTranscript(items => [...items, { kind: 'system-notice', id: `notice-${String(++noticeCounter)}`, level, text: sanitized, timestamp }])
   }
   const extractErrorMeta = (
@@ -1610,6 +1626,9 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       const telemetryEntry = getOrCreateStepTelemetry(String(sid), curTurn, curStep)
       telemetryEntry.error = structuredError
       telemetryEntry.retry = undefined
+    }
+    if (formatted.type === 'provider.insufficient-balance' || formatted.status === 402) {
+      ;(state as unknown as Record<string, unknown>).lowBalanceAlert = true
     }
     setState('statusMessage', formatted.message)
     bumpMutationSeq()
@@ -2283,6 +2302,10 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
   }
 
   const handleStreamFrame = (agent: Agent, frame: AssistantStreamFrame): void => {
+    if (frame && typeof frame === 'object') {
+      if (seenStreamFrames.has(frame as unknown as object)) return
+      seenStreamFrames.add(frame as unknown as object)
+    }
     if (frame.type === 'start') {
       const telemetryEntry = getOrCreateStepTelemetry(String(agent.session.id), frame.turn, frame.step)
       if (telemetryEntry.startedAt === undefined) {
@@ -2295,6 +2318,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       mutateTranscript(items => (items.some(it => it.id === id) ? items : [
         ...items, { kind: 'assistant', id, attemptId: frame.attemptId, turn: frame.turn, step: frame.step, text: '', reasoning: '', streaming: true },
       ]))
+      notifyLiveStreamListeners()
       return
     }
     if (frame.type === 'chunk') {
@@ -2370,6 +2394,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
         (it) => it.kind === 'assistant' && it.attemptId === targetAttemptId,
         updatedItem,
       )
+      notifyLiveStreamListeners()
       return
     }
     if (frame.type === 'end') {
@@ -2565,6 +2590,24 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
           ),
         ),
       )
+      const registerGlobalAssistantStream = (): (() => void) | undefined => {
+        const ctxOn = ctx.on as unknown as (
+          event: string,
+          listener: (payload: { readonly agent?: Agent; readonly frame?: AssistantStreamFrame }) => void,
+          options?: { readonly global?: boolean },
+        ) => () => void
+        const listener = (payload: { readonly agent?: Agent; readonly frame?: AssistantStreamFrame }): void => {
+          if (state.inspectingSubagentId !== null) return
+          if (!payload || !payload.frame) return
+          if (payload.agent && payload.agent.session.id !== agent.session.id) return
+          handleStreamFrame(agent, payload.frame)
+        }
+        return safeTry(() => ctxOn.call(ctx, 'agent/assistant-stream', listener, { global: true }), undefined)
+      }
+      const globalStreamDisposer = registerGlobalAssistantStream()
+      if (typeof globalStreamDisposer === 'function') {
+        perAgentDisposers.push(globalStreamDisposer)
+      }
     }
     if (agent.ctx !== undefined && typeof agent.ctx.on === 'function') {
       const onDynamicAgentEvent = agent.ctx.on.bind(agent.ctx) as unknown as (
@@ -3933,7 +3976,7 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
 
   const refreshPluginsAndFleet = async (): Promise<void> => { await Promise.all([refreshFleet(), refreshPluginConfigs()]) }
 
-  const bridgeInstance: CordisTuiBridge & { setWorkingDirectory(nextCwd: string): Promise<void> | void } = {
+  const bridgeInstance: CordisTuiBridge & { setWorkingDirectory(nextCwd: string): Promise<void> | void; onLiveStreamUpdate(listener: () => void): () => void } = {
     state, submitInput, selectModel, refreshAvailableModels, refreshSessions, refreshPluginConfigs,
     setActiveDialog, openModalWithRoute, setCollaborationMode, togglePlanMode, cycleReasoningEffort, setReasoningEffort,
     refreshFleet, pushToast, dismissToast, setInlineError, clearInlineError, switchSession,
@@ -4194,6 +4237,12 @@ export async function createCordisTuiBridge(options: CreateCordisTuiBridgeOption
       }
       invalidateFleetSnapshotCache()
       void refreshFleet()
+    },
+    onLiveStreamUpdate(listener: () => void): () => void {
+      liveStreamListeners.add(listener)
+      return () => {
+        liveStreamListeners.delete(listener)
+      }
     },
     async dispose(): Promise<void> {
       if (disposed) return

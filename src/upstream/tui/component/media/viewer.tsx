@@ -18,12 +18,14 @@ import { useTheme } from "../../context/theme"
 import { useDialog } from "../../ui/dialog"
 import { usePathActions } from "../../ui/working-directory-actions"
 import { Locale } from "../../util/locale"
+import { PNG_VIEWER_BG_LABELS, precompositePngForTerminal, type PngViewerBgMode } from "../../util/media"
 import { stringWidth } from "../../util/string-width"
 import { statSync } from "node:fs"
 import path from "node:path"
+import { resolveRawImageSource } from "./file"
 import { isPlayableVideo, mediaName, mediaPath, type MediaItem } from "./model"
 import { Control, createTransport, TransportControls } from "./seek-bar"
-import { createImageSource, createVideoFile } from "./source"
+import { createVideoFile, useMediaSources } from "./source"
 import { createMediaClick, formatDuration, TileImage } from "./tile"
 import { actualZoom, fillZoom, initialView, layoutView, panBy, zoomAt, type Size, type ZoomView } from "./zoom"
 
@@ -61,6 +63,7 @@ const KEYS = [
       ["⇧← ⇧→", "平移已放大的画面"],
       ["拖拽", "平移已放大的画面"],
       ["i", "查看媒体详情"],
+      ["b", "切换背景底色 (棋盘格/纯黑/纯白)"],
       ["c", "复制文件路径"],
       ["?", "快捷键帮助"],
     ],
@@ -180,11 +183,39 @@ export function MediaViewer(props: { request: MediaViewerRequest }) {
   }
   onCleanup(() => osdTimer && renderer.clock.clearTimeout(osdTimer))
 
+  const [bgMode, setBgMode] = createSignal<PngViewerBgMode>("checker")
+  const [clearing, setClearing] = createSignal(false)
+  let clearTimer: TimerHandle | undefined
+  const scheduleWipe = () => {
+    setClearing(true)
+    if (clearTimer) renderer.clock.clearTimeout(clearTimer)
+    const done = () => {
+      if (clearTimer) renderer.clock.clearTimeout(clearTimer)
+      clearTimer = undefined
+      setClearing(false)
+    }
+    renderer.once(CliRenderEvents.FRAME, done)
+    clearTimer = renderer.clock.setTimeout(done, 40)
+  }
+  onCleanup(() => {
+    if (clearTimer) renderer.clock.clearTimeout(clearTimer)
+  })
+  scheduleWipe()
+
+  function cycleBg() {
+    const order: readonly PngViewerBgMode[] = ["checker", "black", "white"]
+    const next = order[(order.indexOf(bgMode()) + 1) % order.length]!
+    setBgMode(next)
+    flash(`背景: ${PNG_VIEWER_BG_LABELS[next]}`)
+  }
+  const bgClick = createMediaClick(cycleBg)
+
   function go(next: number) {
     if (items.length < 2) return
     const target = (next + items.length) % items.length
     if (target === index()) return
     start = {}
+    scheduleWipe()
     batch(() => {
       setIndex(target)
       setImage(undefined)
@@ -304,6 +335,7 @@ export function MediaViewer(props: { request: MediaViewerRequest }) {
         )
       }),
       command("i", "媒体详情", () => setInfo((value) => !value)),
+      command("b", "切换背景底色", cycleBg),
       command("c", "复制路径", () => (mediaPath(current()) ? fileActions.copy() : flash("无可复制的文件路径"))),
       command("?,shift+?,shift+/", "快捷键说明", () => {
         setKeyScroll(0)
@@ -418,26 +450,51 @@ export function MediaViewer(props: { request: MediaViewerRequest }) {
   }
 
   function ImageStage(stageProps: { item: MediaItem }) {
-    const source = createImageSource(() => stageProps.item)
+    const sources = useMediaSources()
+    const [rawState, setRawState] = createSignal<{ value?: string | Uint8Array; failed: boolean }>({ failed: false })
+    createEffect(
+      on(
+        () => stageProps.item,
+        (item) => {
+          setRawState({ failed: false })
+          let active = true
+          onCleanup(() => {
+            active = false
+          })
+          resolveRawImageSource(item, sources).then(
+            (value) => active && setRawState({ value, failed: false }),
+            () => active && setRawState({ failed: true }),
+          )
+        },
+      ),
+    )
+    const displaySource = createMemo(() => {
+      const raw = rawState().value
+      if (raw instanceof Uint8Array) {
+        return precompositePngForTerminal(raw, { variant: "viewer", bgMode: bgMode() })
+      }
+      return raw
+    })
     createEffect(() => {
-      if (source.failed()) setError(["无法加载图片预览"])
+      if (rawState().failed) setError(["无法加载图片预览"])
     })
     return (
       <image
         id="media-viewer-image"
-        source={source.source()}
+        source={displaySource()}
         fit="fit"
         crop={layout()?.crop}
         protocol="auto"
         width={effectiveStage().width}
         height={effectiveStage().height}
         onLoad={(loaded) => setImage({ width: loaded.width, height: loaded.height })}
-        onError={source.onError}
+        onError={() => setRawState({ failed: true })}
       />
     )
   }
 
   let drag: { x: number; y: number; view?: ZoomView; moved: boolean } | undefined
+  const wipeRow = createMemo(() => " ".repeat(Math.max(1, effectiveStage().width)))
 
   return (
     <box
@@ -469,6 +526,11 @@ export function MediaViewer(props: { request: MediaViewerRequest }) {
           {`图片预览 (第 ${index() + 1} / ${items.length} 张) · ${mediaName(current())}`}
         </text>
         <box flexDirection="row" gap={2} flexShrink={0}>
+          <Show when={current().kind === "image"}>
+            <text fg={theme.text.muted} selectable={false} {...bgClick}>
+              {`背景: ${PNG_VIEWER_BG_LABELS[bgMode()]} (b)`}
+            </text>
+          </Show>
           <Show when={items.length > 1}>
             <text fg={theme.text.muted} selectable={false} {...prevClick}>
               ← 上一张
@@ -489,6 +551,7 @@ export function MediaViewer(props: { request: MediaViewerRequest }) {
         minHeight={4}
         marginTop={roomy() ? 1 : 0}
         position="relative"
+        backgroundColor={opaque(theme.background.base)}
         onSizeChange={function (this: BoxRenderable) {
           if (this.width > 0 && this.height > 0) {
             setStage({ width: this.width, height: this.height })
@@ -518,22 +581,36 @@ export function MediaViewer(props: { request: MediaViewerRequest }) {
         }}
       >
         <Show
-          when={failure()}
+          when={!clearing()}
           fallback={
-            <Show when={current()} keyed>
-              {(item) => (
-                <Switch>
-                  <Match when={item.kind === "image"}>
-                    <ImageStage item={item} />
-                  </Match>
-                  <Match when={item.kind === "video"}>
-                    <VideoStage item={item} />
-                  </Match>
-                </Switch>
-              )}
-            </Show>
+            <box
+              width={effectiveStage().width}
+              height={effectiveStage().height}
+              backgroundColor={opaque(theme.background.base)}
+            >
+              <text bg={opaque(theme.background.base)} fg={theme.text.base} selectable={false}>
+                {wipeRow()}
+              </text>
+            </box>
           }
         >
+          <Show
+            when={failure()}
+            fallback={
+              <Show when={current()} keyed>
+                {(item) => (
+                  <Switch>
+                    <Match when={item.kind === "image"}>
+                      <ImageStage item={item} />
+                    </Match>
+                    <Match when={item.kind === "video"}>
+                      <VideoStage item={item} />
+                    </Match>
+                  </Switch>
+                )}
+              </Show>
+            }
+          >
           {(value) => (
             <box width="100%" height="100%" alignItems="center" justifyContent="center" padding={1}>
               <box
@@ -557,6 +634,7 @@ export function MediaViewer(props: { request: MediaViewerRequest }) {
               </box>
             </box>
           )}
+        </Show>
         </Show>
         <Show when={osd()}>
           {(message) => (

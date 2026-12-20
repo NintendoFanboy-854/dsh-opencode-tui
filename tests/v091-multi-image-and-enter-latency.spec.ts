@@ -47,6 +47,7 @@ import {
   MEDIA_FILE_LIMITS,
   pruneMediaFiles,
   resolveImageSource,
+  resolveRawImageSource,
   type MediaSources,
 } from '../src/upstream/tui/component/media/file.ts'
 import {
@@ -61,6 +62,7 @@ import { inPart } from '../src/upstream/tui/routes/session/gallery.ts'
 import {
   decodeUniversalImageUri,
   fetchExternalImageBytes,
+  precompositePngForTerminal,
   sniffImageMagicMime,
 } from '../src/upstream/tui/util/media.ts'
 import { contextUsage } from '../src/upstream/tui/util/session.ts'
@@ -813,12 +815,16 @@ describe('v0.9.1 Suite 1 — Multi-Image Markdown Positional Rendering & Interna
 
       const mediaFiles = createMediaFiles(cacheDir)
       const sources: MediaSources = { files: mediaFiles, localServer: true }
+      const raw1 = await resolveRawImageSource(extItems[0]!, sources)
       const resolved1 = await resolveImageSource(extItems[0]!, sources)
       const resolved2 = await resolveImageSource(extItems[1]!, sources)
 
+      expect(raw1).toBeInstanceOf(Uint8Array)
       expect(resolved1).toBeInstanceOf(Uint8Array)
       expect(resolved2).toBeInstanceOf(Uint8Array)
-      expect(Buffer.from(resolved1 as Uint8Array).equals(Buffer.from(remotePng))).toBe(true)
+      expect(Buffer.from(raw1 as Uint8Array).equals(Buffer.from(remotePng))).toBe(true)
+      const expectedPrecomp1 = precompositePngForTerminal(remotePng, { variant: 'tile' })
+      expect(Buffer.from(resolved1 as Uint8Array).equals(Buffer.from(expectedPrecomp1))).toBe(true)
       expect(Buffer.from(resolved2 as Uint8Array).equals(Buffer.from(remoteJpeg))).toBe(true)
       expect(fetchCalls).toEqual([
         'https://cdn.example.test/populus.png',

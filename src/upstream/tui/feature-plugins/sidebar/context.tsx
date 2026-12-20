@@ -38,7 +38,7 @@ export function SidebarContext(props: { context: Plugin.Context; sessionID: stri
               </Show>
               <Show when={value().promptTotal > 0}>
                 <text fg={theme.text.muted}>
-                  缓存命中 {value().cacheHitPercent ?? 0}%（{formatCompactTokens(value().cacheRead)}）
+                  当前缓存命中 {value().cacheHitPercent ?? 0}%（{formatCompactTokens(value().cacheRead)}）
                 </text>
               </Show>
             </>

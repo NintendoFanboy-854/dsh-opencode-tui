@@ -99,9 +99,17 @@ function formatMethodLabel(method: ConnectMethod): string {
 }
 
 export function integrationOptions(list: IntegrationInfo[]) {
-  return list
+  const seenIds = new Set<string>()
+  const deduped: IntegrationInfo[] = []
+  for (const integration of list) {
+    const key = integration.id.trim().toLowerCase()
+    if (!key || seenIds.has(key)) continue
+    seenIds.add(key)
+    deduped.push(integration)
+  }
+  return deduped
     .filter((integration) => integration.id !== "opencode" && integration.id !== "opencode-go")
-    .filter((integration) => !list.some((item) => item.id === LISTED_UNDER[integration.id]))
+    .filter((integration) => !deduped.some((item) => item.id === LISTED_UNDER[integration.id]))
     .toSorted(
       (a, b) =>
         (INTEGRATION_PRIORITY[a.id] ?? 99) - (INTEGRATION_PRIORITY[b.id] ?? 99) ||
@@ -137,8 +145,10 @@ export function connectionSummary(integration: Pick<IntegrationInfo, "connection
   if (connections.length > 1) return `已连接 (${connections.length} 项)`
   const connection = connections[0]
   if (!connection) return ""
-  const detail = connection.type === "credential" ? connection.label : `环境变量 $${connection.name}`
-  return detail ? `已连接 · ${detail}` : "已连接"
+  if (connection.type === "env") return `已连接 · 环境变量 $${connection.name}`
+  if (connection.method === "oauth") return "已连接 · 官方账号"
+  if (connection.method === "key") return "已连接 · API 密钥"
+  return "已连接"
 }
 
 export function DialogIntegration(

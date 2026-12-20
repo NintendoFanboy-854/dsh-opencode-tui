@@ -1064,7 +1064,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       })
       await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('0.9.4') && f.includes('构建') && f.includes('DeepSeek Reasoner'),
+        (f) => f.includes('0.9.5') && f.includes('构建') && f.includes('DeepSeek Reasoner'),
         12_000,
       )
     }, 20_000)
@@ -1123,13 +1123,13 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       testSetup.resize(100, 30)
       const frame = await waitForRenderedFrame(
         testSetup,
-        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('0.9.4'),
+        (f) => f.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && f.includes('0.9.5'),
       )
       const sameLine = frame
         .split('\n')
         .some((line) => line.includes('█▀▀▄ █▀▀▀ █▀▀▀ █▀▀▄') && line.includes('▄▀▀▀ █▀▀▀ █▀▀▀ █ ▄▀'))
       expect(sameLine).toBe(true)
-      expect(frame).toContain('0.9.4')
+      expect(frame).toContain('0.9.5')
     })
 
     it('1.04 renders <Home /> Prompt placeholder and swaps to Shell mode on leading ! prefix', async () => {
@@ -1288,7 +1288,7 @@ describe('1. Upstream OpenCode Core UI & Dialog Mechanics', () => {
       )
       expect(sessionsFrame).toContain('Root engineering session')
       testSetup.mockInput.pressEscape()
-      await waitForRenderedFrame(testSetup, (f) => f.includes('0.9.4'))
+      await waitForRenderedFrame(testSetup, (f) => f.includes('0.9.5'))
     })
 
     it('1.11 opens @file mention Autocomplete popup from live filesystem catalog and inserts mention on Enter', async () => {

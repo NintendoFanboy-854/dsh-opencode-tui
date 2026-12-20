@@ -795,10 +795,10 @@ describe('v0.9.4 UX 交互工作流全覆盖 (A1-A6, D2, D3)', () => {
     }
   })
 
-  it('D2 + D3: 默认 debug.turn_tokens === true，精确映射 DeepSeek prompt_cache_hit/miss_tokens', async () => {
+  it('D2 + D3: 默认 debug.turn_tokens === false (KISS)，精确映射 DeepSeek prompt_cache_hit/miss_tokens', async () => {
     const adapterIndexSrc = readFileSync(path.resolve(process.cwd(), 'src/dsh-adapter/index.ts'), 'utf8')
     expect(adapterIndexSrc).toContain('turn_tokens: initialTurnTokens')
-    expect(adapterIndexSrc).toContain("rawPlainDebug?.turn_tokens === 'verbose' ? 'verbose' : true")
+    expect(adapterIndexSrc).toContain("(rawPlainDebug?.turn_tokens === true || rawPlainConfigRecord.turn_tokens === true)")
 
     const env = createFakeAgentContext('dsh-d2-1')
     const bridge = await createCordisTuiBridge({

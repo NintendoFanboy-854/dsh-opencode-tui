@@ -936,6 +936,7 @@ function DialogSelectRow(props: {
       </Show>
       <text
         flexGrow={1}
+        minWidth={props.description ? 18 : undefined}
         fg={text()}
         attributes={props.active && !newDesigns() ? TextAttributes.BOLD : undefined}
         overflow="hidden"
@@ -953,7 +954,13 @@ function DialogSelectRow(props: {
       </text>
       <Show when={props.footer}>
         <box flexShrink={0} marginRight={props.footerOverhang ? -props.footerOverhang : undefined}>
-          <text fg={props.active || !props.footerColor ? secondary() : props.footerColor}>{props.footer}</text>
+          <text
+            fg={props.active || !props.footerColor ? secondary() : props.footerColor}
+            wrapMode="none"
+            overflow="hidden"
+          >
+            {props.footer}
+          </text>
         </box>
       </Show>
     </box>

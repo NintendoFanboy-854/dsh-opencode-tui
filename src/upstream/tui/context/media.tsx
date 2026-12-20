@@ -28,6 +28,7 @@ export const MEDIA_VIEWER_Z_INDEX = 2500
 const THUMBNAIL_FPS = { kitty: 15, sixel: 10, blocks: 12 }
 const POSTER_LIMIT = 4
 const POSTER_GRACE_MS = 2_000
+const SCROLL_DEBOUNCE_MS = 120
 
 const MediaContext = createContext<ReturnType<typeof init>>()
 
@@ -35,6 +36,8 @@ function init(directory: string) {
   const renderer = useRenderer()
   const richMedia = useRichMedia()
   const [viewer, setViewer] = createSignal<MediaViewerRequest>()
+  const [dialogImagePreviewOpen, setDialogImagePreviewOpen] = createSignal(false)
+  const [scrolling, setScrolling] = createSignal(false)
   const [activeTile, setActiveTile] = createSignal<string>()
   const [pip, setPip] = createSignal<MediaPipRequest>()
   const [shown, setShown] = createSignal<ReadonlySet<string>>(new Set(), { equals: sameKeys })
@@ -106,14 +109,28 @@ function init(directory: string) {
   const relayout = () => (relaid = true)
   let measuring = false
   let expiry: TimerHandle | undefined
+  let scrollTimer: TimerHandle | undefined
+  const markScrolling = () => {
+    setScrolling(true)
+    if (scrollTimer) renderer.clock.clearTimeout(scrollTimer)
+    scrollTimer = renderer.clock.setTimeout(() => {
+      scrollTimer = undefined
+      setScrolling(false)
+      invalidate()
+    }, SCROLL_DEBOUNCE_MS)
+  }
   const invalidate = () => {
     if (measuring) return
     measuring = true
     renderer.once(CliRenderEvents.FRAME, place)
   }
+  const onScrollChange = () => {
+    markScrolling()
+    invalidate()
+  }
   const watch = (box: ScrollBoxRenderable, method: "on" | "off") => {
-    box.verticalScrollBar[method]("change", invalidate)
-    box.horizontalScrollBar[method]("change", invalidate)
+    box.verticalScrollBar[method]("change", onScrollChange)
+    box.horizontalScrollBar[method]("change", onScrollChange)
     box.viewport[method]("resize", invalidate)
     box.content[method]("resize", invalidate)
   }
@@ -180,6 +197,7 @@ function init(directory: string) {
     renderer.root.off(LayoutEvents.LAYOUT_CHANGED, relayout)
     for (const box of boxes) watch(box, "off")
     if (expiry) renderer.clock.clearTimeout(expiry)
+    if (scrollTimer) renderer.clock.clearTimeout(scrollTimer)
   })
 
   createEffect(
@@ -198,6 +216,9 @@ function init(directory: string) {
 
   return {
     files: createMediaFiles(directory),
+    scrolling,
+    dialogImagePreviewOpen,
+    setDialogImagePreviewOpen,
     protocol: () => terminal().protocol,
     protocolDiagnostic: () => terminal().protocolDiagnostic,
     hasResolution: () => terminal().hasValidResolution,
@@ -304,6 +325,10 @@ export function useMedia() {
   const value = useContext(MediaContext)
   if (!value) throw new Error("MediaProvider is missing")
   return value
+}
+
+export function useOptionalMedia() {
+  return useContext(MediaContext)
 }
 
 function measure(element: Renderable, screen: { width: number; height: number }, boxes: Set<ScrollBoxRenderable>) {

@@ -12,7 +12,7 @@ import { EntryAnchor, GroupAnchor, visitEntries } from "./anchor-view"
 import { groupID } from "./anchors"
 import { instructionPaths, type PartRef, type SessionEntry, type SessionGroup, type SessionNode } from "./grouping/session"
 import { summarizeActivity } from "./activity-summary"
-import { InlineToolRow, ReasoningBody, reasoningContent, toolDisplay } from "./message-parts"
+import { InlineToolRow, ReasoningBody, reasoningContent, reasoningTailPreview, toolDisplay } from "./message-parts"
 import { use } from "./render-context"
 import { resolvePart } from "./rows"
 import { useRichMedia } from "../../config/flag"
@@ -101,6 +101,12 @@ function GroupContent(props: GroupProps) {
     if (item.part.time?.completed !== undefined || item.message.time.completed !== undefined) return null
     return previous
   }, null)
+  const streamingTail = createMemo(() => {
+    if (props.node.kind !== "reasoning" || props.completed) return null
+    const item = thoughts().at(-1)
+    if (!item) return null
+    return reasoningTailPreview(reasoningContent(item.part), Math.max(16, Math.min(56, ctx.width - 20)))
+  })
   const duration = createMemo(() =>
     thoughts().reduce((total, item) => {
       const start = item.part.time?.created
@@ -181,13 +187,21 @@ function GroupContent(props: GroupProps) {
                       )
               }
               complete={props.completed}
-              pending={latest() ? `思考中：${latest()}` : "思考中"}
+              pending={
+                streamingTail() ? `思考中 · ${streamingTail()}` : latest() ? `思考中 · ${latest()}` : "思考中"
+              }
               spinner={!props.completed}
               onMouseOver={() => setHover(true)}
               onMouseOut={() => setHover(false)}
               onMouseUp={toggle}
             >
-              {props.completed ? "已思考" : latest() ? `思考中：${latest()}` : "思考中"}
+              {props.completed
+                ? "已思考"
+                : streamingTail()
+                  ? `思考中 · ${streamingTail()}`
+                  : latest()
+                    ? `思考中 · ${latest()}`
+                    : "思考中"}
               <Show when={props.completed && !expanded() && latest()}>：{latest()}</Show>
               <Show when={props.completed && thoughts().length > 1}> · {thoughts().length} 段思考</Show>
               <Show when={props.completed && duration()}> · {Locale.duration(duration())}</Show>

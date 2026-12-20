@@ -25,9 +25,11 @@ export type DialogPromptProps = {
   submitLabel?: string
   busy?: boolean
   busyText?: string
+  errorMessage?: string
   actions?: DialogPromptAction[]
   onConfirm?: (value: string) => void
   onCancel?: () => void
+  onCancelBusy?: () => void
 }
 
 export function DialogPrompt(props: DialogPromptProps) {
@@ -46,7 +48,11 @@ export function DialogPrompt(props: DialogPromptProps) {
   }
 
   const cancel = () => {
-    if (!props.busy) (props.onCancel ?? dialog.clear)()
+    if (props.busy) {
+      props.onCancelBusy?.()
+      return
+    }
+    ;(props.onCancel ?? dialog.clear)()
   }
 
   const handle = {
@@ -87,19 +93,23 @@ export function DialogPrompt(props: DialogPromptProps) {
 
   Keymap.createLayer(() => ({
     mode: "modal",
-    enabled: props.onCancel !== undefined,
+    enabled: props.onCancel !== undefined || Boolean(props.busy),
     priority: 1,
     commands: [
       {
         bind: "escape",
-        title: "取消",
+        title: props.busy ? "取消请求" : "取消",
         group: "对话框",
         run: () => {
           if (renderer.getSelection()) {
             renderer.clearSelection()
             return
           }
-          if (!props.busy) props.onCancel?.()
+          if (props.busy) {
+            props.onCancelBusy?.()
+            return
+          }
+          ;(props.onCancel ?? dialog.pop)()
         },
       },
     ],
@@ -149,12 +159,30 @@ export function DialogPrompt(props: DialogPromptProps) {
           <DialogButtons
             buttons={[{ label: props.submitLabel ?? "确认", run: confirm }]}
             active={0}
-            hints={[...extraActions(), { title: "关闭", key: "esc", disabled: props.busy, onTrigger: cancel }]}
+            hints={[
+              ...extraActions(),
+              props.busy && props.onCancelBusy
+                ? { title: "取消请求", key: "esc", onTrigger: cancel }
+                : { title: "关闭", key: "esc", disabled: props.busy, onTrigger: cancel },
+            ]}
           />
         ) : undefined
       }
       legacyFooter={
-        <Show when={!props.busy} fallback={<text fg={theme.text.muted}>正在处理…</text>}>
+        <Show
+          when={!props.busy}
+          fallback={
+            props.onCancelBusy ? (
+              <DialogFooter
+                actions={{
+                  secondary: [{ title: "取消请求", key: "esc", onTrigger: cancel }],
+                }}
+              />
+            ) : (
+              <text fg={theme.text.muted}>正在处理…</text>
+            )
+          }
+        >
           <DialogFooter
             actions={{
               secondary: [
@@ -198,6 +226,11 @@ export function DialogPrompt(props: DialogPromptProps) {
             </box>
           </Show>
         </box>
+        <Show when={!props.busy && props.errorMessage}>
+          <text fg={theme.text.feedback.error.base} wrapMode="none" truncate>
+            {props.errorMessage}
+          </text>
+        </Show>
         <Show when={props.busy}>
           <Spinner color={theme.text.muted}>{props.busyText ?? "正在处理…"}</Spinner>
         </Show>
